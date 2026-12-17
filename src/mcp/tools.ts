@@ -1,0 +1,459 @@
+import { z } from "zod";
+import type { TriageRepository } from "../db/repository.ts";
+import type { DecisionsRunner } from "../decisions/client.ts";
+import type { ImapEngineInterface } from "../imap/types.ts";
+import type {
+  ActionType,
+  DecisionRubric,
+  DecisionTier,
+  SearchCriteria,
+  SenderRuleType,
+  TriageStatus,
+} from "../shared/types.ts";
+
+export interface McpServiceDeps {
+  repo: TriageRepository;
+  imap: ImapEngineInterface;
+  decisions: DecisionsRunner;
+  onEvent?: (event: string, payload: unknown) => void;
+}
+
+export const SearchCriteriaSchema = z
+  .object({
+    from: z.string().optional(),
+    to: z.string().optional(),
+    subject: z.string().optional(),
+    text: z.string().optional(),
+    since: z.string().optional(),
+    before: z.string().optional(),
+    unseen: z.boolean().optional(),
+    larger_bytes: z.number().int().positive().optional(),
+    gmail_raw: z.string().optional(),
+  })
+  .optional();
+
+export const MCP_TOOL_NAMES = [
+  "list_accounts",
+  "imap_count_messages",
+  "sync_headers_batch",
+  "cluster_senders",
+  "inspect_thread_history",
+  "evaluate_with_decisions",
+  "fetch_ephemeral_snippets",
+  "manage_sender_rule",
+  "stage_action_batch",
+  "get_staged_batches",
+  "purge_ephemeral_cache",
+] as const;
+
+export type McpToolName = (typeof MCP_TOOL_NAMES)[number];
+
+/**
+ * Executes a named MCP tool directly against the daemon services.
+ * IMPORTANT: Direct deletion / IMAP mutation is intentionally NOT part of the MCP surface.
+ * Only the local human Review UI can execute staged batches.
+ */
+export async function invokeMcpTool(
+  deps: McpServiceDeps,
+  toolName: string,
+  rawArgs: Record<string, unknown>,
+  clientName = "mcp-client"
+): Promise<unknown> {
+  const accountIdArg =
+    typeof rawArgs["account_id"] === "string" ? rawArgs["account_id"] : null;
+
+  switch (toolName) {
+    case "list_accounts": {
+      const accounts = deps.repo.listAccounts().map((a) => ({
+        id: a.id,
+        label: a.label,
+        username: a.username,
+        imap_host: a.imap_host,
+        provider_kind: a.provider_kind,
+        trash_folder: a.trash_folder,
+        sent_folder: a.sent_folder,
+        archive_folder: a.archive_folder,
+        last_connected_at: a.last_connected_at,
+        folders: deps.repo.listFolderStates(a.id),
+        today_metrics: deps.repo.getTodayMetrics(a.id),
+      }));
+      deps.repo.logMcpActivity({
+        client_name: clientName,
+        tool_name: toolName,
+        summary: `Listed ${accounts.length} account(s)`,
+      });
+      deps.onEvent?.("mcp_activity", { toolName, clientName });
+      return { accounts };
+    }
+
+    case "imap_count_messages": {
+      const schema = z.object({
+        account_id: z.string().min(1),
+        folder: z.string().default("INBOX"),
+        search_criteria: SearchCriteriaSchema,
+      });
+      const args = schema.parse(rawArgs);
+      const res = await deps.imap.countMessages(
+        args.account_id,
+        args.folder,
+        args.search_criteria as SearchCriteria | undefined
+      );
+      deps.repo.logMcpActivity({
+        client_name: clientName,
+        tool_name: toolName,
+        account_id: args.account_id,
+        summary: `Counted ${res.count} messages in ${args.folder}`,
+      });
+      deps.onEvent?.("mcp_activity", { toolName, clientName });
+      return res;
+    }
+
+    case "sync_headers_batch": {
+      const schema = z.object({
+        account_id: z.string().min(1),
+        folder: z.string().default("INBOX"),
+        batch_size: z.number().int().min(1).max(1000).default(500),
+        cursor_uid: z.number().int().nonnegative().nullable().optional(),
+        search_criteria: SearchCriteriaSchema,
+      });
+      const args = schema.parse(rawArgs);
+      const res = await deps.imap.syncHeadersBatch(args.account_id, args.folder, {
+        batch_size: args.batch_size,
+        cursor_uid: args.cursor_uid ?? null,
+        criteria: args.search_criteria as SearchCriteria | undefined,
+      });
+      deps.repo.logMcpActivity({
+        client_name: clientName,
+        tool_name: toolName,
+        account_id: args.account_id,
+        summary: `Synced ${res.fetched_count} headers from ${args.folder} (${res.bytes_downloaded} B)`,
+      });
+      deps.onEvent?.("metrics_updated", { account_id: args.account_id });
+      return res;
+    }
+
+    case "cluster_senders": {
+      const schema = z.object({
+        account_id: z.string().min(1),
+        folder: z.string().default("INBOX"),
+        min_count: z.number().int().min(1).default(1),
+        status_filter: z
+          .enum([
+            "unprocessed",
+            "clustered",
+            "scored",
+            "staged",
+            "whitelisted",
+            "executed",
+          ])
+          .optional(),
+        limit: z.number().int().min(1).max(500).default(100),
+      });
+      const args = schema.parse(rawArgs);
+      const clusters = deps.repo.clusterSenders(args.account_id, {
+        folder: args.folder,
+        min_count: args.min_count,
+        status_filter: args.status_filter as TriageStatus | undefined,
+        limit: args.limit,
+      });
+      deps.repo.logMcpActivity({
+        client_name: clientName,
+        tool_name: toolName,
+        account_id: args.account_id,
+        summary: `Clustered ${clusters.length} senders in ${args.folder}`,
+      });
+      deps.onEvent?.("mcp_activity", { toolName, clientName });
+      return { clusters };
+    }
+
+    case "inspect_thread_history": {
+      const schema = z.object({
+        account_id: z.string().min(1),
+        thread_key: z.string().min(1),
+      });
+      const args = schema.parse(rawArgs);
+      const history = deps.repo.inspectThreadHistory(
+        args.account_id,
+        args.thread_key
+      );
+      deps.repo.logMcpActivity({
+        client_name: clientName,
+        tool_name: toolName,
+        account_id: args.account_id,
+        summary: `Inspected thread ${args.thread_key} (${history.message_count} msgs, user_reply=${history.has_user_reply})`,
+      });
+      deps.onEvent?.("mcp_activity", { toolName, clientName });
+      return history;
+    }
+
+    case "evaluate_with_decisions": {
+      const schema = z.object({
+        account_id: z.string().min(1),
+        folder: z.string().default("INBOX"),
+        uids: z.array(z.number().int().positive()).min(1).max(500),
+        include_body: z.boolean().default(true),
+        max_chars: z.number().int().min(100).max(2000).default(1500),
+        ttl_minutes: z.number().int().min(1).max(2880).default(1440),
+        rubric: z.object({
+          name: z.string().min(1),
+          goal: z.string().min(1),
+          high_certainty_threshold: z.number().min(0.5).max(1).optional(),
+          low_certainty_threshold: z.number().min(0).max(0.95).optional(),
+          questions: z
+            .array(
+              z.object({
+                id: z.string().min(1),
+                type: z.enum(["noul", "score", "choice"]),
+                instructions: z.string().min(1),
+                criteria: z
+                  .union([
+                    z.array(z.string()),
+                    z.record(z.string(), z.string()),
+                  ])
+                  .optional(),
+              })
+            )
+            .min(1),
+        }),
+      });
+      const args = schema.parse(rawArgs);
+
+      let fetchStats = {
+        bytes_downloaded: 0,
+        paused_for_bandwidth: false,
+      };
+      if (args.include_body) {
+        const fetched = await deps.imap.fetchEphemeralSnippets(
+          args.account_id,
+          args.folder,
+          args.uids,
+          {
+            max_chars: args.max_chars,
+            ttl_minutes: args.ttl_minutes,
+          }
+        );
+        fetchStats = {
+          bytes_downloaded: fetched.bytes_downloaded,
+          paused_for_bandwidth: fetched.paused_for_bandwidth,
+        };
+      }
+
+      const report = await deps.decisions.evaluateBatch({
+        account_id: args.account_id,
+        folder: args.folder,
+        uids: args.uids,
+        rubric: args.rubric as DecisionRubric,
+        include_body: args.include_body,
+      });
+
+      deps.repo.logMcpActivity({
+        client_name: clientName,
+        tool_name: toolName,
+        account_id: args.account_id,
+        summary: `Evaluated ${report.evaluated_count} msgs (${report.high_certainty_uids.length} high, ${report.escalate_tier2_uids.length} tier2, ${report.protected_uids.length} protected)`,
+      });
+      deps.onEvent?.("metrics_updated", { account_id: args.account_id });
+      return {
+        ...report,
+        body_fetch: fetchStats,
+      };
+    }
+
+    case "fetch_ephemeral_snippets": {
+      const schema = z.object({
+        account_id: z.string().min(1),
+        folder: z.string().default("INBOX"),
+        uids: z.array(z.number().int().positive()).min(1).max(100),
+        max_chars: z.number().int().min(100).max(2000).default(1500),
+        ttl_minutes: z.number().int().min(1).max(2880).default(1440),
+      });
+      const args = schema.parse(rawArgs);
+      const res = await deps.imap.fetchEphemeralSnippets(
+        args.account_id,
+        args.folder,
+        args.uids,
+        {
+          max_chars: args.max_chars,
+          ttl_minutes: args.ttl_minutes,
+        }
+      );
+      deps.repo.logMcpActivity({
+        client_name: clientName,
+        tool_name: toolName,
+        account_id: args.account_id,
+        summary: `Fetched ${res.snippets.length} Tier-2 snippet(s) from ${args.folder}`,
+      });
+      deps.onEvent?.("metrics_updated", { account_id: args.account_id });
+      return {
+        snippets: res.snippets.map((s) => ({
+          uid: s.uid,
+          folder: s.folder,
+          plain_snippet: s.plain_snippet,
+          blocked_image_count: s.blocked_image_count,
+          expires_at: s.expires_at,
+        })),
+        bytes_downloaded: res.bytes_downloaded,
+        daily_bytes_remaining: res.daily_bytes_remaining,
+        paused_for_bandwidth: res.paused_for_bandwidth,
+      };
+    }
+
+    case "manage_sender_rule": {
+      const schema = z.object({
+        action: z.enum(["add", "remove", "list"]),
+        account_id: z.string().nullable().optional(),
+        rule_id: z.number().int().positive().optional(),
+        pattern: z.string().optional(),
+        rule_type: z
+          .enum(["whitelist", "auto_stage_marketing", "note"])
+          .default("whitelist"),
+        note: z.string().optional(),
+      });
+      const args = schema.parse(rawArgs);
+      if (args.action === "list") {
+        const rules = deps.repo.listSenderRules(args.account_id);
+        return { rules };
+      }
+      if (args.action === "remove") {
+        if (!args.rule_id) {
+          throw new Error("rule_id is required when action is 'remove'.");
+        }
+        const removed = deps.repo.removeSenderRule(args.rule_id);
+        deps.onEvent?.("rules_updated", {});
+        return { rule_id: args.rule_id, status: removed ? "removed" : "not_found" };
+      }
+      if (!args.pattern) {
+        throw new Error("pattern is required when action is 'add'.");
+      }
+      const created = deps.repo.addSenderRule({
+        account_id: args.account_id ?? null,
+        pattern: args.pattern,
+        rule_type: args.rule_type as SenderRuleType,
+        note: args.note ?? "",
+        created_by: "agent",
+      });
+      deps.repo.logMcpActivity({
+        client_name: clientName,
+        tool_name: toolName,
+        account_id: args.account_id ?? null,
+        summary: `Added ${args.rule_type} rule for ${args.pattern}`,
+      });
+      deps.onEvent?.("rules_updated", { rule: created });
+      return { rule_id: created.id, status: "active", rule: created };
+    }
+
+    case "stage_action_batch": {
+      const schema = z.object({
+        account_id: z.string().min(1),
+        title: z.string().min(1),
+        action_type: z
+          .enum(["trash", "archive", "label", "label_and_archive"])
+          .default("trash"),
+        target_label: z.string().nullable().optional(),
+        summary_reason: z.string().min(1),
+        folder: z.string().default("INBOX"),
+        items: z
+          .array(
+            z.object({
+              uid: z.number().int().positive(),
+              folder: z.string().optional(),
+              confidence: z.number().min(0).max(1),
+              tier: z
+                .enum(["tier1_decisions", "tier2_agent", "rule"])
+                .optional(),
+              category: z.string().optional(),
+              reason: z.string().min(1),
+            })
+          )
+          .min(1),
+      });
+      const args = schema.parse(rawArgs);
+      const res = deps.repo.stageActionBatch({
+        account_id: args.account_id,
+        title: args.title,
+        action_type: args.action_type as ActionType,
+        target_label: args.target_label ?? null,
+        summary_reason: args.summary_reason,
+        folder: args.folder,
+        created_by: "agent",
+        items: args.items.map((it) => ({
+          ...it,
+          tier: it.tier as DecisionTier | undefined,
+        })),
+      });
+      deps.repo.logMcpActivity({
+        client_name: clientName,
+        tool_name: toolName,
+        account_id: args.account_id,
+        summary: `Staged "${args.title}" (${res.staged_count} msgs -> ${args.action_type})`,
+      });
+      deps.onEvent?.("batch_staged", {
+        batch_id: res.batch.id,
+        account_id: args.account_id,
+      });
+      return {
+        batch_id: res.batch.id,
+        title: res.batch.title,
+        action_type: res.batch.action_type,
+        staged_count: res.staged_count,
+        skipped_whitelisted_count: res.skipped_whitelisted_count,
+        skipped_replied_trash_count: res.skipped_replied_trash_count,
+        skipped_missing_count: res.skipped_missing_count,
+        awaiting_ui_approval: true,
+      };
+    }
+
+    case "get_staged_batches": {
+      const schema = z.object({
+        account_id: z.string().optional(),
+        status: z.enum(["pending", "executed", "undone", "dismissed"]).optional(),
+      });
+      const args = schema.parse(rawArgs);
+      const batches = deps.repo.listActionBatches(args.account_id, args.status);
+      return {
+        total_batches: batches.length,
+        total_staged_items: batches
+          .filter((b) => b.status === "pending")
+          .reduce((acc, b) => acc + b.active_count, 0),
+        awaiting_ui_approval: batches.some((b) => b.status === "pending"),
+        batches: batches.map((b) => ({
+          id: b.id,
+          account_id: b.account_id,
+          title: b.title,
+          action_type: b.action_type,
+          target_label: b.target_label,
+          status: b.status,
+          active_count: b.active_count,
+          excluded_count: b.excluded_count,
+          primary_sender: b.primary_sender,
+          uidvalidity_verified: b.uidvalidity_verified,
+          created_at: b.created_at,
+        })),
+      };
+    }
+
+    case "purge_ephemeral_cache": {
+      const schema = z.object({
+        account_id: z.string().nullable().optional(),
+        mode: z.enum(["expired", "all_bodies"]).default("expired"),
+      });
+      const args = schema.parse(rawArgs);
+      const purged = deps.repo.purgeEphemeralBodies(
+        args.account_id ?? null,
+        args.mode
+      );
+      deps.repo.logMcpActivity({
+        client_name: clientName,
+        tool_name: toolName,
+        account_id: accountIdArg,
+        summary: `Purged ${purged} ephemeral body row(s) (${args.mode})`,
+      });
+      return { purged_rows: purged };
+    }
+
+    default:
+      throw new Error(
+        `Unknown or forbidden MCP tool: "${toolName}". Direct IMAP deletion is strictly reserved for human approval in the local Review UI.`
+      );
+  }
+}

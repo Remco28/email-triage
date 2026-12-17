@@ -1,0 +1,1275 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Email-Triage — Utilitarian UI Studio (Round 2)</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --s-fg: var(--foreground, #111113);
+    --s-muted: var(--muted-foreground, #52525b);
+    --s-card: var(--card, #ffffff);
+    --s-subtle: var(--secondary, #f4f4f5);
+    --s-border: var(--border, #d4d4d8);
+    --s-accent: var(--primary, #18181b);
+    --s-accent-fg: var(--primary-foreground, #ffffff);
+    --s-accent-soft: rgba(24, 24, 27, 0.08);
+    --s-ok: var(--success, #15803d);
+    --s-ok-soft: rgba(21, 128, 61, 0.12);
+    --s-warn: var(--warning, #b45309);
+    --s-warn-soft: rgba(180, 83, 9, 0.12);
+    --s-font: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif);
+    --s-mono: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace);
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --s-fg: var(--foreground, #f4f4f5);
+      --s-muted: var(--muted-foreground, #a1a1aa);
+      --s-card: var(--card, #141416);
+      --s-subtle: var(--secondary, #1f1f23);
+      --s-border: var(--border, #323238);
+      --s-accent: var(--primary, #f4f4f5);
+      --s-accent-fg: var(--primary-foreground, #09090b);
+      --s-accent-soft: rgba(244, 244, 245, 0.1);
+      --s-ok: var(--success, #4ade80);
+      --s-ok-soft: rgba(74, 222, 128, 0.14);
+      --s-warn: var(--warning, #fbbf24);
+      --s-warn-soft: rgba(251, 191, 36, 0.14);
+    }
+  }
+
+  * { box-sizing: border-box; }
+
+  body {
+    margin: 0;
+    font-family: var(--s-font);
+    color: var(--s-fg);
+    font-size: 13.5px;
+    line-height: 1.42;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .studio {
+    max-width: 1120px;
+    margin: 0 auto;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .icon { width: 14px; height: 14px; flex-shrink: 0; display: inline-block; vertical-align: middle; }
+
+  /* Studio Chrome */
+  .studio-bar {
+    background: var(--s-card);
+    border: 1px solid var(--s-border);
+    border-radius: 4px;
+    padding: 9px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .studio-top {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .studio-title { font-weight: 700; font-size: 14px; letter-spacing: -0.01em; }
+  .studio-prog { font-size: 12px; font-weight: 600; color: var(--s-muted); }
+
+  .btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+    font-family: inherit; font-size: 12px; font-weight: 600;
+    padding: 5px 10px; border-radius: 3px;
+    border: 1px solid var(--s-border); background: var(--s-card); color: var(--s-fg);
+    cursor: pointer;
+    transition: background-color 0.15s ease-out, border-color 0.15s ease-out;
+  }
+  .btn:hover { background: var(--s-subtle); }
+  .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+  .btn-solid {
+    background: var(--s-accent); border-color: var(--s-accent); color: var(--s-accent-fg);
+  }
+  .btn-solid:hover { opacity: 0.9; background: var(--s-accent); }
+  .btn-text { border-color: transparent; background: transparent; color: var(--s-muted); }
+  .btn-text:hover { color: var(--s-fg); background: var(--s-subtle); }
+
+  .steps {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 6px;
+  }
+  @media (max-width: 600px) { .steps { grid-template-columns: 1fr; } }
+
+  .step-btn {
+    font-family: inherit; font-size: 12px; font-weight: 600;
+    padding: 6px 9px; border-radius: 3px;
+    border: 1px solid var(--s-border); background: var(--s-subtle); color: var(--s-muted);
+    cursor: pointer; display: flex; align-items: center; justify-content: space-between; gap: 6px;
+    text-align: left;
+  }
+  .step-btn:hover { color: var(--s-fg); border-color: var(--s-fg); }
+  .step-btn.active { background: var(--s-card); color: var(--s-fg); border-color: var(--s-fg); }
+  .step-mark {
+    width: 7px; height: 7px; border-radius: 50%; background: var(--s-border); flex-shrink: 0;
+  }
+  .step-btn.decided .step-mark { background: var(--s-ok); }
+
+  /* Workspace Frame */
+  .ws {
+    background: var(--s-card);
+    border: 1px solid var(--s-border);
+    border-radius: 4px;
+    padding: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .ws-head {
+    display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 8px;
+  }
+  .ws-title { margin: 0; font-size: 15px; font-weight: 700; letter-spacing: -0.01em; }
+  .ws-sub { margin: 2px 0 0; font-size: 12.5px; color: var(--s-muted); }
+  .ws-state { font-size: 12px; font-weight: 600; color: var(--s-muted); }
+  .ws-state.decided { color: var(--s-ok); }
+
+  /* Option Selector */
+  .opt-strip {
+    display: grid;
+    gap: 7px;
+  }
+  .opt-strip.cols-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .opt-strip.cols-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  @media (max-width: 640px) { .opt-strip.cols-3, .opt-strip.cols-2 { grid-template-columns: 1fr; } }
+
+  .opt-btn {
+    font-family: inherit; text-align: left;
+    padding: 9px 10px; border-radius: 3px;
+    border: 1px solid var(--s-border); background: var(--s-subtle); color: var(--s-fg);
+    cursor: pointer; display: flex; flex-direction: column; gap: 3px;
+  }
+  .opt-btn:hover { border-color: var(--s-fg); }
+  .opt-btn.previewing { border-style: dashed; border-color: var(--s-muted); }
+  .opt-btn.picked {
+    background: var(--s-card); border: 2px solid var(--s-fg); padding: 8px 9px;
+  }
+  .opt-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .opt-name { font-weight: 700; font-size: 12.5px; }
+  .opt-rec { font-size: 11px; font-weight: 600; color: var(--s-ok); }
+  .opt-desc { font-size: 11.5px; color: var(--s-muted); line-height: 1.35; }
+
+  .bar-meta {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 5px 9px; border: 1px solid var(--s-border); border-radius: 3px; background: var(--s-subtle);
+    font-size: 12px;
+  }
+
+  .seg { display: inline-flex; border: 1px solid var(--s-border); border-radius: 3px; overflow: hidden; }
+  .seg button {
+    border: 0; background: var(--s-card); color: var(--s-muted);
+    font-family: inherit; font-size: 11.5px; font-weight: 600; padding: 3px 8px; cursor: pointer;
+  }
+  .seg button.active { background: var(--s-accent); color: var(--s-accent-fg); }
+
+  /* =====================================================================
+     UTILITARIAN APP PROTOTYPE (ZERO AI-SAAS CLICHES)
+     - No cards inside cards (1px structural hairlines only)
+     - No left colored accent bar on active items
+     - No decorative pill soup
+     - Sharp 2px-3px utilitarian geometry & tabular figures
+     ===================================================================== */
+  .app {
+    /* Option A: Gallery Paper & Carbon Ink (Light) */
+    --a-bg: #ffffff;
+    --a-pane: #f8f8f9;
+    --a-row-hover: #f2f2f4;
+    --a-sel-bg: #18181b;
+    --a-sel-fg: #ffffff;
+    --a-sel-muted: #d4d4d8;
+    --a-border: #d4d4d8;
+    --a-border-strong: #a1a1aa;
+    --a-fg: #09090b;
+    --a-muted: #52525b;
+    --a-trash: #b91c1c;
+    --a-trash-bg: #fef2f2;
+    --a-archive: #1e40af;
+    --a-ok: #15803d;
+    --a-warn: #b45309;
+    --a-meter-bg: #e4e4e7;
+    --a-rad: 2px;
+
+    background: var(--a-bg);
+    color: var(--a-fg);
+    border: 1px solid var(--a-border-strong);
+    border-radius: var(--a-rad);
+    overflow: hidden;
+    font-size: 13px;
+    line-height: 1.4;
+  }
+
+  /* Option A Dark */
+  .app[data-dir="A"][data-mode="dark"] {
+    --a-bg: #111113;
+    --a-pane: #18181b;
+    --a-row-hover: #222226;
+    --a-sel-bg: #f4f4f5;
+    --a-sel-fg: #09090b;
+    --a-sel-muted: #52525b;
+    --a-border: #2e2e33;
+    --a-border-strong: #52525b;
+    --a-fg: #f4f4f5;
+    --a-muted: #a1a1aa;
+    --a-trash: #f87171;
+    --a-trash-bg: #2a1517;
+    --a-archive: #93c5fd;
+    --a-ok: #4ade80;
+    --a-warn: #fbbf24;
+    --a-meter-bg: #2e2e33;
+  }
+
+  /* Option B: Technical Graphite Instrument (Light) */
+  .app[data-dir="B"][data-mode="light"] {
+    --a-bg: #eef0f3;
+    --a-pane: #ffffff;
+    --a-row-hover: #e5e8ed;
+    --a-sel-bg: #1e293b;
+    --a-sel-fg: #f8fafc;
+    --a-sel-muted: #cbd5e1;
+    --a-border: #c5ccd6;
+    --a-border-strong: #64748b;
+    --a-fg: #0f172a;
+    --a-muted: #475569;
+    --a-trash: #c2410c;
+    --a-trash-bg: #fff7ed;
+    --a-archive: #0369a1;
+    --a-ok: #047857;
+    --a-warn: #b45309;
+    --a-meter-bg: #d7dde5;
+    --a-rad: 0px;
+  }
+
+  /* Option B Dark */
+  .app[data-dir="B"][data-mode="dark"] {
+    --a-bg: #0f1318;
+    --a-pane: #161b22;
+    --a-row-hover: #1f2630;
+    --a-sel-bg: #334155;
+    --a-sel-fg: #f8fafc;
+    --a-sel-muted: #cbd5e1;
+    --a-border: #2a3340;
+    --a-border-strong: #475569;
+    --a-fg: #edf2f7;
+    --a-muted: #94a3b8;
+    --a-trash: #fb923c;
+    --a-trash-bg: #271a12;
+    --a-archive: #7dd3fc;
+    --a-ok: #34d399;
+    --a-warn: #fbbf24;
+    --a-meter-bg: #2a3340;
+    --a-rad: 0px;
+  }
+
+  /* Option C: Quiet Monochrome Steel (Light) */
+  .app[data-dir="C"][data-mode="light"] {
+    --a-bg: #fafafa;
+    --a-pane: #f2f2f2;
+    --a-row-hover: #ebebeb;
+    --a-sel-bg: #e2e2e4;
+    --a-sel-fg: #111111;
+    --a-sel-muted: #525252;
+    --a-border: #dcdcdc;
+    --a-border-strong: #a3a3a3;
+    --a-fg: #171717;
+    --a-muted: #666666;
+    --a-trash: #991b1b;
+    --a-trash-bg: #f7ecec;
+    --a-archive: #404040;
+    --a-ok: #262626;
+    --a-warn: #92400e;
+    --a-meter-bg: #d4d4d4;
+    --a-rad: 3px;
+  }
+
+  /* Option C Dark */
+  .app[data-dir="C"][data-mode="dark"] {
+    --a-bg: #161616;
+    --a-pane: #1e1e1e;
+    --a-row-hover: #262626;
+    --a-sel-bg: #323232;
+    --a-sel-fg: #f5f5f5;
+    --a-sel-muted: #bdbdbd;
+    --a-border: #2e2e2e;
+    --a-border-strong: #525252;
+    --a-fg: #ececec;
+    --a-muted: #9e9e9e;
+    --a-trash: #f87171;
+    --a-trash-bg: #2b1a1a;
+    --a-archive: #d4d4d4;
+    --a-ok: #d4d4d4;
+    --a-warn: #f59e0b;
+    --a-meter-bg: #363636;
+    --a-rad: 3px;
+  }
+
+  /* Top Command Bar */
+  .a-topbar {
+    background: var(--a-pane);
+    border-bottom: 1px solid var(--a-border);
+    padding: 0 12px;
+    min-height: 40px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+
+  .a-brand-wrap { display: flex; align-items: center; gap: 10px; }
+  .a-wordmark { font-weight: 700; font-size: 13.5px; letter-spacing: -0.02em; display: inline-flex; align-items: center; gap: 6px; }
+  .a-select {
+    font-family: inherit; font-size: 12px; font-weight: 600;
+    padding: 3px 6px; border: 1px solid var(--a-border); border-radius: var(--a-rad);
+    background: var(--a-bg); color: var(--a-fg);
+  }
+
+  .a-nav { display: flex; align-items: stretch; gap: 2px; flex-wrap: wrap; }
+  .a-nav-btn {
+    border: 0; border-bottom: 2px solid transparent; background: transparent;
+    color: var(--a-muted); font-family: inherit; font-size: 12px; font-weight: 600;
+    padding: 10px 9px 8px; cursor: pointer;
+  }
+  .a-nav-btn:hover { color: var(--a-fg); }
+  .a-nav-btn.active { color: var(--a-fg); border-bottom-color: var(--a-fg); }
+
+  /* Live Stats Telemetry Strip */
+  .a-stats {
+    background: var(--a-bg);
+    border-bottom: 1px solid var(--a-border);
+    padding: 6px 12px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    font-size: 12px;
+  }
+  .a-stats-group { display: flex; flex-wrap: wrap; align-items: center; gap: 14px; }
+  .a-stat { display: inline-flex; align-items: baseline; gap: 5px; }
+  .a-stat-k { color: var(--a-muted); }
+  .a-stat-v { font-weight: 700; color: var(--a-fg); }
+  .a-ok-txt { color: var(--a-ok); font-weight: 600; }
+
+  /* Main Structural Grid: No nested cards, strict 1px borders */
+  .a-grid-bottom {
+    display: grid;
+    grid-template-columns: 205px 1fr;
+    min-height: 410px;
+  }
+  .a-grid-right {
+    display: grid;
+    grid-template-columns: 180px 1fr 250px;
+    min-height: 410px;
+  }
+  @media (max-width: 680px) {
+    .a-grid-bottom, .a-grid-right { grid-template-columns: 1fr; }
+  }
+
+  .a-rail {
+    background: var(--a-pane);
+    border-right: 1px solid var(--a-border);
+    display: flex;
+    flex-direction: column;
+  }
+  .a-rail-hdr {
+    padding: 8px 10px;
+    border-bottom: 1px solid var(--a-border);
+    font-size: 12px;
+    font-weight: 700;
+    display: flex;
+    justify-content: space-between;
+    color: var(--a-muted);
+  }
+
+  /* Chunk List Items: Clean flat tonal inversion, ZERO left accent stripe */
+  .a-chunk {
+    width: 100%; text-align: left; font-family: inherit;
+    border: 0; border-bottom: 1px solid var(--a-border);
+    background: transparent; color: var(--a-fg);
+    padding: 9px 10px; cursor: pointer;
+    display: flex; flex-direction: column; gap: 3px;
+  }
+  .a-chunk:hover { background: var(--a-row-hover); }
+  .a-chunk.active { background: var(--a-sel-bg); color: var(--a-sel-fg); }
+  .a-chunk-row1 { display: flex; justify-content: space-between; align-items: baseline; gap: 6px; }
+  .a-chunk-title { font-weight: 700; font-size: 12.5px; }
+  .a-chunk-cnt { font-weight: 700; font-size: 12px; flex-shrink: 0; }
+  .a-chunk-meta { font-size: 11.5px; color: var(--a-muted); display: flex; justify-content: space-between; gap: 6px; }
+  .a-chunk.active .a-chunk-meta { color: var(--a-sel-muted); }
+
+  .a-op-trash { color: var(--a-trash); font-weight: 700; }
+  .a-op-archive { color: var(--a-archive); font-weight: 700; }
+  .a-op-label { color: var(--a-ok); font-weight: 700; }
+  .a-chunk.active .a-op-trash,
+  .a-chunk.active .a-op-archive,
+  .a-chunk.active .a-op-label { color: var(--a-sel-fg); text-decoration: underline; text-underline-offset: 2px; }
+
+  /* Center Column */
+  .a-main {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    background: var(--a-bg);
+  }
+
+  .a-chunk-hdr {
+    padding: 10px 12px;
+    border-bottom: 1px solid var(--a-border);
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+
+  .a-chunk-hdr-top {
+    display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 8px;
+  }
+  .a-h2 { margin: 0; font-size: 14px; font-weight: 700; letter-spacing: -0.01em; }
+  .a-subline { font-size: 12px; color: var(--a-muted); }
+
+  .a-invariants {
+    display: flex; flex-wrap: wrap; gap: 12px;
+    font-size: 11.5px; color: var(--a-muted);
+  }
+  .a-invariants strong { color: var(--a-fg); font-weight: 600; }
+
+  .a-reason-line {
+    font-size: 12px; color: var(--a-fg);
+    padding: 6px 8px;
+    background: var(--a-pane);
+    border: 1px solid var(--a-border);
+    border-radius: var(--a-rad);
+  }
+
+  /* Chunk-level Confidence Bar */
+  .a-conf-wrap {
+    display: flex; align-items: center; gap: 10px; font-size: 11.5px;
+  }
+  .a-conf-track {
+    flex: 1; height: 6px; background: var(--a-meter-bg); display: flex; overflow: hidden;
+  }
+  .a-conf-hi { background: var(--a-ok); }
+  .a-conf-mid { background: var(--a-warn); }
+
+  /* Table Toolbar */
+  .a-tbl-bar {
+    padding: 6px 12px;
+    border-bottom: 1px solid var(--a-border);
+    background: var(--a-pane);
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
+  }
+  .a-search {
+    font-family: inherit; font-size: 12px;
+    padding: 4px 8px; width: min(260px, 100%);
+    border: 1px solid var(--a-border); border-radius: var(--a-rad);
+    background: var(--a-bg); color: var(--a-fg);
+  }
+
+  /* Compact Searchable Table with Stylized Scannable Score Meter */
+  .a-tbl-wrap { overflow-x: auto; }
+  .a-tbl {
+    width: 100%; border-collapse: collapse; font-size: 12px;
+  }
+  .a-tbl th {
+    text-align: left; font-weight: 600; color: var(--a-muted);
+    padding: 6px 10px; border-bottom: 1px solid var(--a-border);
+    background: var(--a-pane); white-space: nowrap;
+  }
+  .a-tbl td {
+    padding: 6px 10px; border-bottom: 1px solid var(--a-border);
+    vertical-align: middle;
+  }
+  .a-tbl tbody tr { cursor: pointer; }
+  .a-tbl tbody tr:hover { background: var(--a-row-hover); }
+  .a-tbl tbody tr.selected { background: var(--a-sel-bg); color: var(--a-sel-fg); }
+  .a-tbl tbody tr.excluded { opacity: 0.45; text-decoration: line-through; }
+
+  .score-cell {
+    display: inline-flex; align-items: center; gap: 7px; white-space: nowrap;
+  }
+  .score-num { font-weight: 700; width: 32px; text-align: right; }
+  .score-num.warn { color: var(--a-warn); }
+  .a-tbl tbody tr.selected .score-num.warn { color: var(--a-sel-fg); }
+  .score-meter {
+    width: 38px; height: 5px; background: var(--a-meter-bg); display: inline-block; position: relative;
+  }
+  .score-fill { display: block; height: 100%; background: var(--a-ok); }
+  .score-fill.warn { background: var(--a-warn); }
+  .a-tbl tbody tr.selected .score-meter { background: rgba(128,128,128,0.35); }
+  .a-tbl tbody tr.selected .score-fill { background: var(--a-sel-fg); }
+
+  .row-act {
+    border: 1px solid var(--a-border); background: transparent; color: inherit;
+    font-family: inherit; font-size: 11px; font-weight: 600;
+    padding: 2px 6px; border-radius: var(--a-rad); cursor: pointer;
+  }
+  .row-act:hover { border-color: currentColor; }
+
+  /* Permanent Reading Preview Pane */
+  .a-preview-bottom {
+    border-top: 2px solid var(--a-border-strong);
+    background: var(--a-pane);
+    padding: 10px 12px;
+    display: flex; flex-direction: column; gap: 7px;
+  }
+  .a-preview-right {
+    border-left: 1px solid var(--a-border);
+    background: var(--a-pane);
+    padding: 10px;
+    display: flex; flex-direction: column; gap: 7px;
+  }
+
+  .a-prev-hdr { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
+  .a-prev-subj { font-weight: 700; font-size: 13px; }
+  .a-prev-meta { font-size: 11.5px; color: var(--a-muted); }
+
+  .a-tracker-strip {
+    padding: 5px 8px; border: 1px dashed var(--a-border-strong);
+    background: var(--a-bg); font-size: 11.5px; color: var(--a-muted);
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px;
+  }
+
+  .a-email-body {
+    padding: 9px 10px; background: var(--a-bg); border: 1px solid var(--a-border);
+    font-size: 12.5px; line-height: 1.5;
+  }
+
+  /* Execute Bar */
+  .a-exec-bar {
+    padding: 8px 12px;
+    border-top: 1px solid var(--a-border);
+    background: var(--a-bg);
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
+  }
+
+  .a-btn {
+    font-family: inherit; font-size: 12px; font-weight: 600;
+    padding: 5px 10px; border-radius: var(--a-rad);
+    border: 1px solid var(--a-border-strong); background: var(--a-bg); color: var(--a-fg);
+    cursor: pointer;
+  }
+  .a-btn:hover { background: var(--a-row-hover); }
+  .a-btn-trash {
+    background: var(--a-trash); border-color: var(--a-trash); color: #ffffff;
+  }
+  .a-btn-trash:hover { opacity: 0.9; background: var(--a-trash); }
+  .a-btn-solid {
+    background: var(--a-fg); border-color: var(--a-fg); color: var(--a-bg);
+  }
+
+  /* Connect Agent (MCP) & Accounts Views */
+  .a-doc-view {
+    padding: 12px;
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+    gap: 12px;
+    background: var(--a-bg);
+  }
+  .a-section {
+    border: 1px solid var(--a-border);
+    background: var(--a-pane);
+    padding: 11px;
+    display: flex; flex-direction: column; gap: 8px;
+  }
+  .a-code {
+    margin: 0; padding: 8px 9px;
+    background: var(--a-bg); border: 1px solid var(--a-border);
+    font-family: var(--s-mono); font-size: 11px; overflow-x: auto; white-space: pre;
+  }
+
+  .a-toast {
+    padding: 8px 12px;
+    border-top: 1px solid var(--a-border-strong);
+    background: var(--a-sel-bg); color: var(--a-sel-fg);
+    font-size: 12px;
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  }
+
+  /* Studio Decision Footer */
+  .d-foot {
+    display: flex; flex-direction: column; gap: 8px;
+    padding-top: 8px; border-top: 1px solid var(--s-border);
+  }
+  .d-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+  .d-alts { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+  .alt-btn {
+    font-family: inherit; font-size: 11.5px; font-weight: 600;
+    padding: 4px 8px; border-radius: 3px;
+    border: 1px solid var(--s-border); background: var(--s-card); color: var(--s-muted); cursor: pointer;
+  }
+  .alt-btn.selected { border-color: var(--s-warn); background: var(--s-warn-soft); color: var(--s-fg); }
+
+  .blend-row {
+    display: flex; flex-wrap: wrap; gap: 10px; padding: 6px 9px;
+    border: 1px dashed var(--s-warn); background: var(--s-subtle); font-size: 12px;
+  }
+  .note-in {
+    width: 100%; font-family: inherit; font-size: 12px;
+    padding: 6px 9px; border-radius: 3px;
+    border: 1px solid var(--s-border); background: var(--s-card); color: var(--s-fg);
+  }
+
+  details.json-box { border: 1px solid var(--s-border); background: var(--s-subtle); padding: 7px 9px; border-radius: 3px; }
+  details.json-box summary { cursor: pointer; font-size: 12px; font-weight: 600; color: var(--s-muted); }
+  pre.json-pre {
+    margin: 7px 0 0; padding: 8px; background: var(--s-card); border: 1px solid var(--s-border);
+    font-family: var(--s-mono); font-size: 11px; overflow-x: auto; max-height: 210px;
+  }
+</style>
+</head>
+<body>
+<div class="studio" id="root"></div>
+
+<script>
+(function () {
+  "use strict";
+
+  var STORAGE_KEY = "decision-board:email-triage:ui-round-2";
+
+  var DECISIONS = [
+    {
+      id: "visual-direction",
+      stepLabel: "1. Utilitarian Visual Direction",
+      title: "Utilitarian Visual Direction",
+      subtitle: "Zero bubbly pills, zero nested cards, zero left colored accent bars. Switch A, B, or C to compare how each feels on real triage data.",
+      recommended: "A",
+      cols: 3,
+      options: {
+        A: { label: "Paper & Carbon Ink", desc: "Stark white and cool chalk separated by 1px graphite rules, inverted ink selection, surgical red only for Trash." },
+        B: { label: "Graphite Instrument", desc: "Squared 0px Braun-like frame, cool architectural stone ground, slate-ink selection, high-precision technical feel." },
+        C: { label: "Monochrome Steel", desc: "Near-monochrome neutral gray palette; color disappears except on destructive confirm and caution scores." }
+      }
+    },
+    {
+      id: "preview-placement",
+      stepLabel: "2. Permanent Preview Placement",
+      title: "Permanent Reading Pane Placement",
+      subtitle: "Compare how your Compact Searchable Table breathes with the permanent preview below the table vs. in a right third column.",
+      recommended: "A",
+      cols: 2,
+      options: {
+        A: { label: "Bottom Reading Pane (Mail Split)", desc: "Chunk rail left; full-width searchable table top-right; permanent email preview directly beneath the table." },
+        B: { label: "Right Third Pane (3-Column)", desc: "Chunk rail left; compact table middle; permanent email preview pinned in a tall right column." }
+      }
+    }
+  ];
+
+  var MCP_CLIENTS = {
+    t3: {
+      label: "T3 Code",
+      hint: "Run in T3 Code chat or add via T3 Code Settings > MCP Servers:",
+      code: '{\n  "mcpServers": {\n    "email-triage": {\n      "command": "email-triage-mcp",\n      "args": ["--connect", "http://127.0.0.1:4820"]\n    }\n  }\n}'
+    },
+    claude: {
+      label: "Claude Code CLI",
+      hint: "Run once in your terminal to register the local stdio bridge:",
+      code: "claude mcp add email-triage -- email-triage-mcp --connect http://127.0.0.1:4820"
+    },
+    codex: {
+      label: "Codex CLI",
+      hint: "Add to ~/.codex/config.toml:",
+      code: '[mcp_servers.email_triage]\ncommand = "email-triage-mcp"\nargs = ["--connect", "http://127.0.0.1:4820"]'
+    },
+    agy: {
+      label: "Antigravity CLI",
+      hint: "Register in your Antigravity MCP config:",
+      code: '{\n  "email-triage": {\n    "command": "email-triage-mcp",\n    "args": ["--connect", "http://127.0.0.1:4820"]\n  }\n}'
+    }
+  };
+
+  var CHUNKS = [
+    {
+      id: "saks-promos",
+      title: "Saks Fifth Ave: Holiday and flash promos",
+      sender: "email@saksfifthavenue.com",
+      action: "trash",
+      actionShort: "Trash",
+      actionVerb: "Move 19,842 messages to [Gmail]/Trash",
+      count: 19842,
+      highPct: 99.2,
+      midPct: 0.8,
+      reason: "Promotional blasts with List-Unsubscribe header, no order or invoice identifiers, and 0 human replies across all threads. Receipts (114) and privacy notices (44) were separated into their own batches.",
+      emails: [
+        { uid: "88402", subject: "Your SaksFirst Points Reminder: Earn Double Points", date: "Dec 09", conf: 84, tier: "Tier 2 Agent", thread: "0 replies", reason: "Borderline score (84%) because subject mentions Points. Agent inspected snippet: generic weekend sale promo with no account statement.", snippet: "Earn double SaksFirst points this weekend only with code HOLIDAY26 at checkout. Standard promotional exclusions apply.", images: 3 },
+        { uid: "88310", subject: "Private Access: Early Designer Coat Event", date: "Dec 05", conf: 91, tier: "Tier 2 Agent", thread: "0 replies", reason: "Agent spot-check confirmed marketing invitation with List-Unsubscribe header and no purchase record.", snippet: "Shop early access to winter outerwear before public release. Offer valid through Sunday night.", images: 2 },
+        { uid: "88190", subject: "Final hours: up to 60% off Designer Holiday Sale", date: "Dec 02", conf: 99, tier: "Tier 1 Decisions", thread: "0 replies", reason: "High-certainty holiday marketing blast; zero transactional markers.", snippet: "Save up to 60% on coats, handbags, and seasonal gifts through midnight Eastern.", images: 4 },
+        { uid: "87915", subject: "Flash event: $50 off every $250 spent today", date: "Nov 27", conf: 99, tier: "Tier 1 Decisions", thread: "0 replies", reason: "Expired promotional coupon blast.", snippet: "Today only: $50 off every $250 online with promo code NOVSAVE.", images: 2 }
+      ]
+    },
+    {
+      id: "saks-receipts",
+      title: "Saks Fifth Ave: Receipts and orders",
+      sender: "orders@saksfifthavenue.com",
+      action: "label",
+      actionShort: "Label + Archive",
+      actionVerb: "Label 114 messages 'Receipts' and Archive",
+      count: 114,
+      highPct: 97.4,
+      midPct: 2.6,
+      reason: "Proactive protection pass: order IDs, tracking numbers, and return credits. Applying label 'Receipts' and archiving removes them from Inbox before promo cleanup.",
+      emails: [
+        { uid: "90411", subject: "Follow-up on your Saks return inquiry", date: "Oct 04", conf: 82, tier: "Tier 2 Agent", thread: "1 user reply", reason: "Protected thread containing a user reply confirming $145.00 refund to Visa ending 4421.", snippet: "Hi Mr. Smith, following up on your reply yesterday, your return credit of $145.00 has been issued.", images: 0 },
+        { uid: "91021", subject: "Your Saks Order #SF-8849201 has shipped", date: "Nov 18", conf: 99, tier: "Tier 1 Decisions", thread: "0 replies", reason: "Contains order ID #SF-8849201 and UPS tracking number.", snippet: "Order #SF-8849201 (Cashmere Crewneck, $298.00) shipped via UPS Ground.", images: 1 }
+      ]
+    },
+    {
+      id: "saks-privacy",
+      title: "Saks Fifth Ave: Privacy policy notices",
+      sender: "legal@saksfifthavenue.com",
+      action: "archive",
+      actionShort: "Archive",
+      actionVerb: "Archive 44 messages (keep in All Mail)",
+      count: 44,
+      highPct: 96.8,
+      midPct: 3.2,
+      reason: "Legal, privacy policy, and terms updates. Archiving clears Inbox while keeping notices searchable.",
+      emails: [
+        { uid: "85100", subject: "Updates to our Privacy Policy and California Notice", date: "Sep 14", conf: 97, tier: "Tier 1 Decisions", thread: "0 replies", reason: "Annual privacy policy update; Archive recommended over Trash.", snippet: "We updated our Privacy Policy effective October 1, 2026 to clarify retention and cookie preferences.", images: 0 }
+      ]
+    }
+  ];
+
+  function defaultState() {
+    return {
+      items: {
+        "visual-direction": { choice: null, blend_of: [], note: "" },
+        "preview-placement": { choice: null, blend_of: [], note: "" }
+      },
+      mcpSetupNote: "",
+      overallNotes: "",
+      dirty: false
+    };
+  }
+
+  function loadState() {
+    try {
+      var raw = window.localStorage.getItem(STORAGE_KEY);
+      if (!raw) return defaultState();
+      var p = JSON.parse(raw);
+      var b = defaultState();
+      if (p && p.items) {
+        ["visual-direction", "preview-placement"].forEach(function (k) {
+          if (p.items[k]) {
+            b.items[k] = {
+              choice: p.items[k].choice || null,
+              blend_of: Array.isArray(p.items[k].blend_of) ? p.items[k].blend_of : [],
+              note: typeof p.items[k].note === "string" ? p.items[k].note : ""
+            };
+          }
+        });
+      }
+      if (p && typeof p.mcpSetupNote === "string") b.mcpSetupNote = p.mcpSetupNote;
+      if (p && typeof p.overallNotes === "string") b.overallNotes = p.overallNotes;
+      return b;
+    } catch (e) { return defaultState(); }
+  }
+
+  function saveState() {
+    try {
+      window.localStorage.setItem(STORAGE_KEY, JSON.stringify({
+        items: state.items, mcpSetupNote: state.mcpSetupNote, overallNotes: state.overallNotes
+      }));
+    } catch (e) {}
+  }
+
+  var state = loadState();
+  var prefersDark = false;
+  try { prefersDark = !!(window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches); } catch (e) {}
+
+  var ui = {
+    step: 0, /* 0 = Visual Direction, 1 = Preview Placement, 2 = Connect Agent & Export */
+    mode: prefersDark ? "dark" : "light",
+    appTab: "queue",
+    mcpClient: "t3",
+    mcpCopied: false,
+    chunkId: "saks-promos",
+    emailUid: "88402",
+    filter: "",
+    loadImg: {},
+    excluded: {},
+    whitelisted: {},
+    approved: {},
+    toast: null,
+    exportMsg: "",
+    jsonOpen: false
+  };
+
+  function esc(s) {
+    return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  }
+
+  function eff(id) {
+    var r = state.items[id];
+    if (!r || !r.choice) return "A";
+    if (r.choice === "A" || r.choice === "B" || r.choice === "C") return r.choice;
+    if (r.choice === "blend" && r.blend_of.length) return r.blend_of[0];
+    return "A";
+  }
+
+  function activeChunks() { return CHUNKS.filter(function (c) { return !ui.approved[c.id]; }); }
+  function getChunk() {
+    var list = activeChunks();
+    if (!list.length) return null;
+    for (var i = 0; i < list.length; i++) if (list[i].id === ui.chunkId) return list[i];
+    ui.chunkId = list[0].id;
+    return list[0];
+  }
+  function getEmail(ch) {
+    if (!ch) return null;
+    for (var i = 0; i < ch.emails.length; i++) if (ch.emails[i].uid === ui.emailUid) return ch.emails[i];
+    ui.emailUid = ch.emails[0] ? ch.emails[0].uid : null;
+    return ch.emails[0] || null;
+  }
+
+  function opClass(a) { return a === "trash" ? "a-op-trash" : a === "archive" ? "a-op-archive" : "a-op-label"; }
+
+  function renderPreviewPane(ch, em, isRight) {
+    var cls = isRight ? "a-preview-right" : "a-preview-bottom";
+    if (!em) return '<div class="' + cls + '" style="color:var(--a-muted);">Select an email row above to inspect its cached body.</div>';
+    var loaded = !!ui.loadImg[em.uid];
+    var isEx = !!ui.excluded[em.uid];
+    var isWl = !!ui.whitelisted[ch.sender];
+    var h = '<div class="' + cls + '">';
+    h += '<div class="a-prev-hdr"><div>';
+    h += '<div class="a-prev-subj">' + esc(em.subject) + '</div>';
+    h += '<div class="a-prev-meta">From: ' + esc(ch.sender) + ' | ' + esc(em.date) + ' | UID ' + esc(em.uid) + ' | ' + esc(em.thread) + '</div>';
+    h += '</div><div style="display:flex;gap:5px;flex-shrink:0;">';
+    h += '<button class="a-btn" style="padding:3px 7px;font-size:11px;" data-ex="' + esc(em.uid) + '" type="button">' + (isEx ? 'Re-include' : 'Exclude (Keep)') + '</button>';
+    h += '<button class="a-btn" style="padding:3px 7px;font-size:11px;" data-wl="' + esc(ch.sender) + '" type="button">' + (isWl ? 'Whitelisted' : 'Whitelist') + '</button>';
+    h += '</div></div>';
+
+    h += '<div style="font-size:11.5px;color:var(--a-muted);"><strong style="color:var(--a-fg);">Classification note (' + em.conf + '%, ' + esc(em.tier) + '):</strong> ' + esc(em.reason) + '</div>';
+
+    if (em.images > 0) {
+      h += '<div class="a-tracker-strip"><span>' + (loaded ? 'External images loaded for this preview.' : em.images + ' external images and tracking pixels blocked by default.') + '</span>';
+      h += '<button class="a-btn" style="padding:2px 7px;font-size:11px;" data-img="' + esc(em.uid) + '" type="button">' + (loaded ? 'Block images' : 'Load images') + '</button></div>';
+    }
+
+    h += '<div class="a-email-body">';
+    if (em.images > 0 && loaded) h += '<div style="padding:7px;margin-bottom:6px;border:1px solid var(--a-border);background:var(--a-pane);text-align:center;font-size:11.5px;font-weight:600;">[Sanitized HTML promotional header]</div>';
+    h += esc(em.snippet) + '</div>';
+    h += '</div>';
+    return h;
+  }
+
+  function renderApp(forcedTab) {
+    var dir = eff("visual-direction");
+    var placement = eff("preview-placement");
+    var tab = forcedTab || ui.appTab;
+    var chunks = activeChunks();
+    var ch = getChunk();
+    var em = getEmail(ch);
+
+    var h = '<div class="app" data-dir="' + dir + '" data-mode="' + ui.mode + '">';
+
+    /* Top Command Bar */
+    h += '<div class="a-topbar"><div class="a-brand-wrap">';
+    h += '<span class="a-wordmark"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="5" width="18" height="14" rx="1"/><path d="m3 7 9 6 9-6"/></svg>Email Triage</span>';
+    h += '<select class="a-select" aria-label="Account"><option>dad.smith@gmail.com (Gmail)</option><option>frank@gmail.com (Gmail)</option></select>';
+    h += '</div><nav class="a-nav">';
+    h += '<button class="a-nav-btn' + (tab === "queue" ? ' active' : '') + '" data-tab="queue" type="button">Review Queue (' + chunks.length + ')</button>';
+    h += '<button class="a-nav-btn' + (tab === "mcp" ? ' active' : '') + '" data-tab="mcp" type="button">Connect Agent (MCP)</button>';
+    h += '<button class="a-nav-btn' + (tab === "accounts" ? ' active' : '') + '" data-tab="accounts" type="button">Accounts &amp; Keys</button>';
+    h += '<button class="a-nav-btn' + (tab === "history" ? ' active' : '') + '" data-tab="history" type="button">History &amp; Undo</button>';
+    h += '</nav></div>';
+
+    /* Telemetry / Invariant Stats Strip */
+    h += '<div class="a-stats"><div class="a-stats-group">';
+    h += '<span class="a-stat"><span class="a-stat-k">Inbox</span><span class="a-stat-v">21,490</span></span>';
+    h += '<span class="a-stat"><span class="a-stat-k">24h IMAP</span><span class="a-stat-v">24.2 / 1,500 MB</span></span>';
+    h += '<span class="a-stat"><span class="a-stat-k">Decisions API</span><span class="a-stat-v">$0.011</span></span>';
+    h += '</div><div class="a-stats-group">';
+    h += '<span class="a-ok-txt">MCP connected (T3 Code, 12s ago)</span>';
+    h += '<span style="color:var(--a-muted);">1 IMAP conn | UIDVALIDITY OK</span>';
+    h += '</div></div>';
+
+    if (tab === "mcp") {
+      var cli = MCP_CLIENTS[ui.mcpClient];
+      h += '<div class="a-doc-view">';
+      h += '<div class="a-section">';
+      h += '<div style="font-weight:700;font-size:13.5px;">1. Local MCP Server Status</div>';
+      h += '<div style="font-size:12px;color:var(--a-muted);">Your AI agent connects to this local daemon over MCP. Credentials stay inside this app and are never exposed to the model.</div>';
+      h += '<div style="display:grid;grid-template-columns:120px 1fr;gap:4px 8px;font-size:12px;padding:8px;background:var(--a-bg);border:1px solid var(--a-border);">';
+      h += '<span style="color:var(--a-muted);">Daemon endpoint</span><strong>http://127.0.0.1:4820</strong>';
+      h += '<span style="color:var(--a-muted);">MCP transport</span><strong>stdio bridge (email-triage-mcp)</strong>';
+      h += '<span style="color:var(--a-muted);">Safety mode</span><strong class="a-ok-txt">Read + Stage only (UI approval required)</strong>';
+      h += '<span style="color:var(--a-muted);">Last agent call</span><strong>T3 Code called stage_action_batch (12s ago)</strong>';
+      h += '</div>';
+      h += '<div style="font-size:12px;color:var(--a-muted);">Once connected, ask your agent in T3 Code: <em>"Inspect dad.smith@gmail.com for Saks Fifth Ave emails, separate receipts from promos, and stage batches for review."</em></div>';
+      h += '</div>';
+
+      h += '<div class="a-section">';
+      h += '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">';
+      h += '<strong style="font-size:13.5px;">2. Connect Your AI Agent</strong>';
+      h += '<div class="seg">';
+      ["t3", "claude", "codex", "agy"].forEach(function (k) {
+        h += '<button class="' + (ui.mcpClient === k ? 'active' : '') + '" data-mcp-cli="' + k + '" type="button">' + esc(MCP_CLIENTS[k].label) + '</button>';
+      });
+      h += '</div></div>';
+      h += '<div style="font-size:12px;color:var(--a-muted);">' + esc(cli.hint) + '</div>';
+      h += '<pre class="a-code">' + esc(cli.code) + '</pre>';
+      h += '<div style="display:flex;align-items:center;gap:8px;">';
+      h += '<button class="a-btn a-btn-solid" data-copy-mcp="1" type="button">' + (ui.mcpCopied ? 'Copied snippet' : 'Copy setup snippet') + '</button>';
+      h += '<span style="font-size:11.5px;color:var(--a-muted);">Restart or reload MCP in your client after saving.</span>';
+      h += '</div></div>';
+      h += '</div>';
+    } else if (tab === "accounts") {
+      h += '<div class="a-doc-view">';
+      h += '<div class="a-section"><strong style="font-size:13.5px;">IMAP Accounts (Encrypted Locally)</strong>';
+      h += '<div style="padding:8px;background:var(--a-bg);border:1px solid var(--a-border);font-size:12px;"><strong>dad.smith@gmail.com</strong> | App Password stored via DPAPI/Keyring<br/><span style="color:var(--a-muted);">Inbox: 21,490 | Sent: 1,104 | Gmail X-GM-THRID active</span></div>';
+      h += '<div style="padding:8px;background:var(--a-bg);border:1px solid var(--a-border);font-size:12px;"><strong>frank@gmail.com</strong> | App Password stored via DPAPI/Keyring<br/><span style="color:var(--a-muted);">Inbox: 4,218 | Sent: 3,890 | Gmail X-GM-THRID active</span></div>';
+      h += '<div><button class="a-btn" type="button">+ Add Gmail / Workspace Account</button></div></div>';
+      h += '<div class="a-section"><strong style="font-size:13.5px;">Google Decisions API Key (UI-Managed)</strong>';
+      h += '<div style="font-size:12px;color:var(--a-muted);">Entered and stored encrypted right here. Used by the local daemon for fast Tier-1 body checks without consuming CLI agent context.</div>';
+      h += '<input class="a-search" style="width:100%;font-family:var(--s-mono);" type="password" value="AIzaSy••••••••••••••9xQ2" />';
+      h += '<div><button class="a-btn a-btn-solid" type="button">Save and verify key</button></div></div>';
+      h += '</div>';
+    } else if (tab === "history") {
+      h += '<div style="padding:12px;background:var(--a-bg);"><div style="font-weight:700;margin-bottom:8px;">Executed Action Log (Reversible)</div>';
+      h += '<table class="a-tbl"><thead><tr><th>Timestamp</th><th>Batch</th><th>Action</th><th>Count</th><th>Revert</th></tr></thead><tbody>';
+      h += '<tr><td>Today 13:14</td><td>Best Buy: Expired weekly deals</td><td>Moved to [Gmail]/Trash</td><td>62</td><td><button class="row-act" type="button">Undo</button></td></tr>';
+      h += '</tbody></table></div>';
+    } else if (!ch) {
+      h += '<div style="padding:28px;text-align:center;color:var(--a-muted);">All staged chunks approved. Ask your agent in T3 Code to stage the next batch.</div>';
+    } else {
+      var rows = ch.emails.filter(function (e) {
+        if (!ui.filter.trim()) return true;
+        var q = ui.filter.trim().toLowerCase();
+        return e.subject.toLowerCase().indexOf(q) !== -1 || e.tier.toLowerCase().indexOf(q) !== -1;
+      });
+
+      h += '<div class="' + (placement === "B" ? 'a-grid-right' : 'a-grid-bottom') + '">';
+
+      /* Left Chunk Rail */
+      h += '<aside class="a-rail">';
+      h += '<div class="a-rail-hdr"><span>Staged batches</span><span>' + chunks.length + '</span></div>';
+      chunks.forEach(function (c) {
+        var isAct = c.id === ch.id;
+        h += '<button class="a-chunk' + (isAct ? ' active' : '') + '" data-chunk="' + esc(c.id) + '" type="button">';
+        h += '<div class="a-chunk-row1"><span class="a-chunk-title">' + esc(c.title) + '</span><span class="a-chunk-cnt">' + c.count.toLocaleString() + '</span></div>';
+        h += '<div class="a-chunk-meta"><span class="' + opClass(c.action) + '">' + esc(c.actionShort) + '</span><span>' + c.highPct + '% high</span></div>';
+        h += '</button>';
+      });
+      h += '</aside>';
+
+      /* Main Center Column: Chunk Header + Compact Searchable Table (+ Bottom Preview if A) */
+      h += '<div class="a-main">';
+      h += '<div class="a-chunk-hdr">';
+      h += '<div class="a-chunk-hdr-top"><div><h2 class="a-h2">' + esc(ch.title) + '</h2><div class="a-subline">' + esc(ch.sender) + ' | ' + ch.count.toLocaleString() + ' messages staged</div></div>';
+      h += '<span class="' + opClass(ch.action) + '" style="font-size:12px;">' + esc(ch.actionShort) + '</span></div>';
+      h += '<div class="a-invariants"><span>Safety checks: <strong>UIDVALIDITY verified</strong></span><span><strong>0 replied threads</strong></span><span><strong>Reversible via Undo</strong></span></div>';
+      h += '<div class="a-reason-line"><strong>Agent assessment:</strong> ' + esc(ch.reason) + '</div>';
+      h += '<div class="a-conf-wrap"><span>Certainty split</span><div class="a-conf-track"><div class="a-conf-hi" style="width:' + ch.highPct + '%;"></div><div class="a-conf-mid" style="width:' + ch.midPct + '%;"></div></div><span><strong>' + ch.highPct + '%</strong> Tier 1 | <strong>' + ch.midPct + '%</strong> Tier 2</span></div>';
+      h += '</div>';
+
+      h += '<div class="a-tbl-bar">';
+      h += '<input class="a-search" data-filter="1" value="' + esc(ui.filter) + '" placeholder="Filter subject or tier (J/K move, X exclude)..." />';
+      h += '<span style="font-size:11.5px;color:var(--a-muted);">Sorted: lowest certainty first</span></div>';
+
+      h += '<div class="a-tbl-wrap"><table class="a-tbl"><thead><tr><th>Subject</th><th>Date</th><th>Certainty</th><th>Tier</th><th>Action</th></tr></thead><tbody>';
+      rows.forEach(function (r) {
+        var isSel = em && r.uid === em.uid;
+        var isEx = !!ui.excluded[r.uid];
+        var isWarn = r.conf < 95;
+        h += '<tr class="' + (isSel ? 'selected ' : '') + (isEx ? 'excluded' : '') + '" data-row-uid="' + esc(r.uid) + '">';
+        h += '<td style="font-weight:600;">' + esc(r.subject) + '</td>';
+        h += '<td style="white-space:nowrap;">' + esc(r.date) + '</td>';
+        h += '<td><span class="score-cell"><span class="score-num' + (isWarn ? ' warn' : '') + '">' + r.conf + '%</span><span class="score-meter"><span class="score-fill' + (isWarn ? ' warn' : '') + '" style="width:' + r.conf + '%;"></span></span></span></td>';
+        h += '<td style="white-space:nowrap;">' + esc(r.tier) + '</td>';
+        h += '<td style="white-space:nowrap;"><button class="row-act" data-ex="' + esc(r.uid) + '" type="button">' + (isEx ? 'Restore' : 'Exclude') + '</button></td>';
+        h += '</tr>';
+      });
+      h += '</tbody></table></div>';
+
+      if (placement === "A") {
+        h += renderPreviewPane(ch, em, false);
+      }
+
+      h += '<div class="a-exec-bar">';
+      h += '<button class="a-btn" data-wl="' + esc(ch.sender) + '" type="button">' + (ui.whitelisted[ch.sender] ? 'Sender Whitelisted' : 'Whitelist Sender') + '</button>';
+      h += '<button class="' + (ch.action === "trash" ? 'a-btn a-btn-trash' : 'a-btn a-btn-solid') + '" data-approve="' + esc(ch.id) + '" type="button">' + esc(ch.actionVerb) + '</button>';
+      h += '</div></div>';
+
+      if (placement === "B") {
+        h += renderPreviewPane(ch, em, true);
+      }
+      h += '</div>';
+    }
+
+    if (ui.toast) {
+      h += '<div class="a-toast"><span>' + esc(ui.toast.text) + '</span><button class="a-btn" style="padding:3px 8px;font-size:11.5px;" data-undo-toast="' + esc(ui.toast.cid) + '" type="button">Undo immediately</button></div>';
+    }
+
+    h += '</div>';
+    return h;
+  }
+
+  function buildExport() {
+    var counts = { A: 0, B: 0, C: 0, blend: 0, none: 0, undecided: 0 };
+    var items = DECISIONS.map(function (d) {
+      var r = state.items[d.id];
+      var ch = r.choice || "undecided";
+      counts[ch]++;
+      var lbl = (ch === "A" || ch === "B" || ch === "C") ? d.options[ch].label : ch === "blend" ? "Blend / Mix" : ch === "none" ? "None / Rethink" : "Undecided";
+      var o = { id: d.id, kind: "single", title: d.title, choice: ch, choice_label: lbl, note: r.note.trim() };
+      if (ch === "blend") o.blend_of = r.blend_of.slice();
+      return o;
+    });
+    return {
+      schema: "decision-board/v1",
+      project: "email-triage",
+      round: "ui-round-2-utilitarian",
+      source_commit: null,
+      exported_at: new Date().toISOString(),
+      summary_counts: counts,
+      items: items,
+      overall: {
+        mcp_setup_feedback: state.mcpSetupNote.trim(),
+        notes: state.overallNotes.trim(),
+        preview_mode: ui.mode
+      }
+    };
+  }
+
+  function render() {
+    var root = document.getElementById("root");
+    var decided = DECISIONS.filter(function (d) { return !!state.items[d.id].choice; }).length;
+    var h = "";
+
+    h += '<header class="studio-bar"><div class="studio-top">';
+    h += '<div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;"><span class="studio-title">Email-Triage Utilitarian UI Studio (Round 2)</span><span class="studio-prog">' + decided + ' / ' + DECISIONS.length + ' decided</span></div>';
+    h += '<div style="display:flex;gap:6px;flex-wrap:wrap;">';
+    h += '<button class="btn btn-solid" data-copy="1" type="button">Copy JSON</button>';
+    h += '<button class="btn" data-dl="1" type="button">Download</button>';
+    h += '<button class="btn btn-text" data-reset="1" type="button">Reset</button>';
+    h += '</div></div>';
+
+    h += '<nav class="steps">';
+    DECISIONS.forEach(function (d, idx) {
+      var isDec = !!state.items[d.id].choice;
+      h += '<button class="step-btn' + (ui.step === idx ? ' active' : '') + (isDec ? ' decided' : '') + '" data-step="' + idx + '" type="button"><span>' + esc(d.stepLabel) + '</span><span class="step-mark"></span></button>';
+    });
+    h += '<button class="step-btn' + (ui.step === 2 ? ' active' : '') + '" data-step="2" type="button"><span>3. Connect Agent (MCP) &amp; Export</span><span class="step-mark"></span></button>';
+    h += '</nav></header>';
+
+    h += '<main class="ws">';
+    if (ui.step < 2) {
+      var d = DECISIONS[ui.step];
+      var rec = state.items[d.id];
+      var stTxt = rec.choice === "A" || rec.choice === "B" || rec.choice === "C" ? "Picked " + rec.choice + ": " + d.options[rec.choice].label : rec.choice === "blend" ? "Blend / Mix" : rec.choice === "none" ? "None / Rethink" : "Undecided";
+
+      h += '<div class="ws-head"><div><h1 class="ws-title">' + esc(d.title) + '</h1><p class="ws-sub">' + esc(d.subtitle) + '</p></div>';
+      h += '<span class="ws-state' + (rec.choice ? ' decided' : '') + '">' + esc(stTxt) + '</span></div>';
+
+      h += '<div class="opt-strip cols-' + d.cols + '">';
+      Object.keys(d.options).forEach(function (k) {
+        var opt = d.options[k];
+        var isP = rec.choice === k;
+        var isPrev = !rec.choice && eff(d.id) === k;
+        h += '<button class="opt-btn' + (isP ? ' picked' : isPrev ? ' previewing' : '') + '" data-pick="' + k + '" type="button">';
+        h += '<div class="opt-top"><span class="opt-name">' + k + '. ' + esc(opt.label) + '</span>';
+        if (d.recommended === k) h += '<span class="opt-rec">Recommended</span>';
+        h += '</div><span class="opt-desc">' + esc(opt.desc) + '</span></button>';
+      });
+      h += '</div>';
+
+      var cur = eff(d.id);
+      h += '<div class="bar-meta"><span>Previewing <strong>' + cur + '. ' + esc(d.options[cur].label) + '</strong>' + (rec.choice ? '' : ' (default preview; click an option above to select)') + '</span>';
+      h += '<div class="seg"><button class="' + (ui.mode === "light" ? 'active' : '') + '" data-mode="light" type="button">Light</button><button class="' + (ui.mode === "dark" ? 'active' : '') + '" data-mode="dark" type="button">Dark</button></div></div>';
+
+      h += renderApp(null);
+
+      h += '<div class="d-foot"><div class="d-row"><div class="d-alts">';
+      h += '<button class="alt-btn' + (rec.choice === "blend" ? ' selected' : '') + '" data-pick="blend" type="button">Blend / Mix</button>';
+      h += '<button class="alt-btn' + (rec.choice === "none" ? ' selected' : '') + '" data-pick="none" type="button">None / Rethink</button>';
+      h += '<span style="font-size:11.5px;color:var(--s-muted);">Click a picked option again to return to undecided.</span>';
+      h += '</div><div style="display:flex;gap:6px;">';
+      h += '<button class="btn" data-step="' + (ui.step - 1) + '" ' + (ui.step === 0 ? 'disabled' : '') + ' type="button">Prev</button>';
+      h += '<button class="btn btn-solid" data-step="' + (ui.step + 1) + '" type="button">' + (ui.step === 0 ? 'Next: Preview Placement' : 'Next: Connect Agent & Export') + '</button>';
+      h += '</div></div>';
+
+      if (rec.choice === "blend") {
+        h += '<div class="blend-row"><span>Combine:</span>';
+        Object.keys(d.options).forEach(function (k) {
+          var ck = rec.blend_of.indexOf(k) !== -1;
+          h += '<label><input type="checkbox" data-blend="' + k + '"' + (ck ? ' checked' : '') + ' /> ' + k + ' (' + esc(d.options[k].label) + ')</label>';
+        });
+        h += '</div>';
+      }
+
+      h += '<input class="note-in" data-note="1" type="text" value="' + esc(rec.note) + '" placeholder="Optional note on ' + esc(d.title) + '..." /></div>';
+    } else {
+      h += '<div class="ws-head"><div><h1 class="ws-title">Connect Agent (MCP) Screen &amp; Final Export</h1>';
+      h += '<p class="ws-sub">Inspect the built-in agent connection guide below (switch between T3 Code, Claude Code, Codex, and Antigravity), then export JSON.</p></div>';
+      h += '<div class="seg"><button class="' + (ui.mode === "light" ? 'active' : '') + '" data-mode="light" type="button">Light</button><button class="' + (ui.mode === "dark" ? 'active' : '') + '" data-mode="dark" type="button">Dark</button></div></div>';
+
+      h += renderApp("mcp");
+
+      h += '<input class="note-in" data-mcp-note="1" type="text" value="' + esc(state.mcpSetupNote) + '" placeholder="Optional feedback on the Connect Agent (MCP) instructions screen..." />';
+      h += '<textarea class="note-in" data-overall="1" rows="2" placeholder="Overall visual feel notes or final tweaks before we build...">' + esc(state.overallNotes) + '</textarea>';
+
+      h += '<div class="d-row"><div style="display:flex;gap:6px;flex-wrap:wrap;">';
+      h += '<button class="btn" data-step="1" type="button">Prev</button>';
+      h += '<button class="btn btn-solid" data-copy="1" type="button">Copy JSON</button>';
+      h += '<button class="btn" data-dl="1" type="button">Download ui-round-2-decisions.json</button>';
+      h += '</div><span style="font-size:12px;font-weight:600;color:var(--s-ok);">' + esc(ui.exportMsg || "Paste copied JSON into chat or share the downloaded file.") + '</span></div>';
+
+      h += '<details class="json-box"' + (ui.jsonOpen ? ' open' : '') + '><summary>Live JSON Preview</summary>';
+      h += '<pre class="json-pre">' + esc(JSON.stringify(buildExport(), null, 2)) + '</pre></details>';
+    }
+    h += '</main>';
+
+    root.innerHTML = h;
+  }
+
+  function doCopy() {
+    var txt = JSON.stringify(buildExport(), null, 2);
+    function ok() { state.dirty = false; ui.exportMsg = "Copied JSON! Paste it into chat."; ui.step = 2; render(); }
+    function fb() {
+      try {
+        var ta = document.createElement("textarea");
+        ta.value = txt; ta.setAttribute("readonly", ""); ta.style.position = "fixed"; ta.style.opacity = "0";
+        document.body.appendChild(ta); ta.select();
+        var r = document.execCommand("copy");
+        document.body.removeChild(ta);
+        if (r) { ok(); return; }
+      } catch (e) {}
+      ui.step = 2; ui.jsonOpen = true; ui.exportMsg = "Clipboard blocked; copy from Live JSON Preview below."; render();
+    }
+    if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(txt).then(ok, fb);
+    else fb();
+  }
+
+  function doDl() {
+    var txt = JSON.stringify(buildExport(), null, 2);
+    try {
+      var blob = new Blob([txt], { type: "application/json" });
+      var url = URL.createObjectURL(blob);
+      var a = document.createElement("a");
+      a.href = url; a.download = "ui-round-2-decisions.json";
+      document.body.appendChild(a); a.click(); document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      state.dirty = false; ui.exportMsg = "Downloaded ui-round-2-decisions.json"; ui.step = 2; render();
+    } catch (e) {
+      ui.step = 2; ui.jsonOpen = true; ui.exportMsg = "Download blocked; copy from Live JSON Preview below."; render();
+    }
+  }
+
+  document.addEventListener("click", function (ev) {
+    var t = ev.target;
+    var sb = t.closest("[data-step]");
+    if (sb && !sb.disabled) {
+      ui.step = parseInt(sb.getAttribute("data-step"), 10);
+      ui.appTab = ui.step === 2 ? "mcp" : "queue";
+      render(); return;
+    }
+    var pk = t.closest("[data-pick]");
+    if (pk && ui.step < 2) {
+      var d = DECISIONS[ui.step];
+      var v = pk.getAttribute("data-pick");
+      var r = state.items[d.id];
+      r.choice = (r.choice === v) ? null : v;
+      if (r.choice !== "blend") r.blend_of = [];
+      state.dirty = true; saveState(); render(); return;
+    }
+    var md = t.closest("[data-mode]");
+    if (md) { ui.mode = md.getAttribute("data-mode"); render(); return; }
+    var tb = t.closest("[data-tab]");
+    if (tb) {
+      var nextTab = tb.getAttribute("data-tab");
+      ui.appTab = nextTab;
+      if (ui.step === 2 && nextTab !== "mcp") ui.step = 0;
+      render(); return;
+    }
+    var chb = t.closest("[data-chunk]");
+    if (chb) { ui.chunkId = chb.getAttribute("data-chunk"); ui.emailUid = null; render(); return; }
+    var ex = t.closest("[data-ex]");
+    if (ex) { ev.stopPropagation(); var u = ex.getAttribute("data-ex"); ui.excluded[u] = !ui.excluded[u]; render(); return; }
+    var wl = t.closest("[data-wl]");
+    if (wl) { ev.stopPropagation(); var s = wl.getAttribute("data-wl"); ui.whitelisted[s] = !ui.whitelisted[s]; render(); return; }
+    var im = t.closest("[data-img]");
+    if (im) { ev.stopPropagation(); var u2 = im.getAttribute("data-img"); ui.loadImg[u2] = !ui.loadImg[u2]; render(); return; }
+    var rw = t.closest("[data-row-uid]");
+    if (rw && !t.closest("button")) { ui.emailUid = rw.getAttribute("data-row-uid"); render(); return; }
+    var ap = t.closest("[data-approve]");
+    if (ap) {
+      var cid = ap.getAttribute("data-approve");
+      var curC = getChunk();
+      if (curC && curC.id === cid) {
+        ui.approved[cid] = true;
+        ui.toast = { text: curC.actionVerb + " executed.", cid: cid };
+        render();
+      }
+      return;
+    }
+    var ut = t.closest("[data-undo-toast]");
+    if (ut) { delete ui.approved[ut.getAttribute("data-undo-toast")]; ui.toast = null; render(); return; }
+    var mc = t.closest("[data-mcp-cli]");
+    if (mc) { ui.mcpClient = mc.getAttribute("data-mcp-cli"); ui.mcpCopied = false; render(); return; }
+    if (t.closest("[data-copy-mcp]")) {
+      var code = MCP_CLIENTS[ui.mcpClient].code;
+      if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(code).catch(function () {});
+      ui.mcpCopied = true; render(); return;
+    }
+    if (t.closest("[data-copy]")) { doCopy(); return; }
+    if (t.closest("[data-dl]")) { doDl(); return; }
+    if (t.closest("[data-reset]")) {
+      if (!window.confirm("Reset Round 2 choices and notes?")) return;
+      state = defaultState();
+      try { window.localStorage.removeItem(STORAGE_KEY); } catch (e) {}
+      ui.exportMsg = ""; render(); return;
+    }
+  });
+
+  document.addEventListener("change", function (ev) {
+    var t = ev.target;
+    if (t.hasAttribute("data-blend") && ui.step < 2) {
+      var arr = state.items[DECISIONS[ui.step].id].blend_of;
+      var v = t.getAttribute("data-blend");
+      var i = arr.indexOf(v);
+      if (t.checked && i === -1) arr.push(v);
+      if (!t.checked && i !== -1) arr.splice(i, 1);
+      arr.sort(); state.dirty = true; saveState(); render();
+    }
+  });
+
+  document.addEventListener("input", function (ev) {
+    var t = ev.target;
+    if (t.hasAttribute("data-note") && ui.step < 2) { state.items[DECISIONS[ui.step].id].note = t.value; state.dirty = true; saveState(); }
+    if (t.hasAttribute("data-mcp-note")) { state.mcpSetupNote = t.value; state.dirty = true; saveState(); }
+    if (t.hasAttribute("data-overall")) {
+      state.overallNotes = t.value; state.dirty = true; saveState();
+      var pre = document.querySelector(".json-pre");
+      if (pre) pre.textContent = JSON.stringify(buildExport(), null, 2);
+    }
+    if (t.hasAttribute("data-filter")) {
+      ui.filter = t.value; render();
+      var inp = document.querySelector("[data-filter]");
+      if (inp) { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); }
+    }
+  });
+
+  window.addEventListener("beforeunload", function (ev) {
+    if (state.dirty) { ev.preventDefault(); ev.returnValue = ""; }
+  });
+
+  render();
+})();
+</script>
+</body>
+</html>

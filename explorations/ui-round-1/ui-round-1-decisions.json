@@ -1,0 +1,83 @@
+{
+  "schema": "decision-board/v1",
+  "project": "email-triage",
+  "round": "ui-round-1",
+  "source_commit": null,
+  "exported_at": "2026-12-17T20:40:56.915Z",
+  "summary_counts": {
+    "A": 3,
+    "B": 0,
+    "C": 2,
+    "blend": 0,
+    "none": 0,
+    "undecided": 0
+  },
+  "items": [
+    {
+      "id": "layout-shell",
+      "kind": "single",
+      "title": "Main Review Queue Layout",
+      "choice": "A",
+      "choice_label": "Split Queue + Inspector",
+      "note": ""
+    },
+    {
+      "id": "email-preview",
+      "kind": "single",
+      "title": "How Email Previews Open",
+      "choice": "A",
+      "choice_label": "Slide-Over Drawer",
+      "note": "i already decided on the permanent preview."
+    },
+    {
+      "id": "chunk-density",
+      "kind": "single",
+      "title": "Viewing a 20,000-Email Chunk",
+      "choice": "C",
+      "choice_label": "Compact Searchable Table",
+      "note": "i like how my eyes can follow things in C, but I also like the confidence bar.  Maybe the score can be stylized a little bit while preserving the scanability of it this design?"
+    },
+    {
+      "id": "visual-tone",
+      "kind": "single",
+      "title": "Visual Tone & Palette (Side-by-Side)",
+      "choice": "A",
+      "choice_label": "Quiet Editorial",
+      "note": "We're going to re-think the whole visual design later."
+    },
+    {
+      "id": "credentials-nav",
+      "kind": "single",
+      "title": "Accounts, API Key & Undo Navigation",
+      "choice": "C",
+      "choice_label": "Live Stats Strip + Tabs",
+      "note": ""
+    },
+    {
+      "id": "v1-extras",
+      "kind": "multi_select",
+      "title": "Optional v1 UI Ergonomics",
+      "selected": [
+        "bandwidth-meter",
+        "cost-meter",
+        "keyboard-shortcuts",
+        "inline-whitelist",
+        "undo-toast",
+        "tracker-toggle"
+      ],
+      "selected_labels": [
+        "Daily Gmail bandwidth meter in header (24 MB / 1.5 GB)",
+        "Running Decisions API cost estimate (~$0.011)",
+        "Keyboard triage shortcuts (J/K, Space preview, X exclude)",
+        "One-click Whitelist Sender in rows & previews",
+        "Instant Undo toast after approving a chunk",
+        "Block external tracking images by default + Load Images toggle"
+      ],
+      "note": ""
+    }
+  ],
+  "overall": {
+    "notes": "",
+    "preview_mode": "light"
+  }
+}

@@ -1,0 +1,1833 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Email-Triage — Interactive UI Studio (Round 1)</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --s-fg: var(--foreground, #18181b);
+    --s-muted: var(--muted-foreground, #52525b);
+    --s-card: var(--card, #ffffff);
+    --s-subtle: var(--secondary, #f4f4f5);
+    --s-border: var(--border, #e4e4e7);
+    --s-accent: var(--primary, #2563eb);
+    --s-accent-fg: var(--primary-foreground, #ffffff);
+    --s-accent-soft: var(--accent-surface, rgba(37, 99, 235, 0.11));
+    --s-ok: var(--success, #16a34a);
+    --s-ok-soft: rgba(22, 163, 74, 0.13);
+    --s-warn: var(--warning, #d97706);
+    --s-warn-soft: var(--warning-surface, rgba(217, 119, 6, 0.13));
+    --s-radius: var(--radius, 10px);
+    --s-font: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif);
+    --s-mono: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace);
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --s-fg: var(--foreground, #f4f4f5);
+      --s-muted: var(--muted-foreground, #a1a1aa);
+      --s-card: var(--card, #18181b);
+      --s-subtle: var(--secondary, #27272a);
+      --s-border: var(--border, #3f3f46);
+      --s-accent: var(--primary, #60a5fa);
+      --s-accent-fg: var(--primary-foreground, #09090b);
+      --s-accent-soft: var(--accent-surface, rgba(96, 165, 250, 0.16));
+      --s-ok: var(--success, #4ade80);
+      --s-ok-soft: rgba(74, 222, 128, 0.14);
+      --s-warn: var(--warning, #fbbf24);
+      --s-warn-soft: var(--warning-surface, rgba(251, 191, 36, 0.16));
+    }
+  }
+
+  * { box-sizing: border-box; }
+
+  body {
+    margin: 0;
+    font-family: var(--s-font);
+    color: var(--s-fg);
+    font-size: 13.5px;
+    line-height: 1.42;
+  }
+
+  .studio {
+    max-width: 1080px;
+    margin: 0 auto;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .icon { width: 14px; height: 14px; flex-shrink: 0; display: inline-block; vertical-align: middle; }
+
+  /* Compact Studio Header & Stepper */
+  .studio-header {
+    background: var(--s-card);
+    border: 1px solid var(--s-border);
+    border-radius: var(--s-radius);
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+  }
+
+  .header-top {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .brand-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .studio-title { font-weight: 700; font-size: 14.5px; letter-spacing: -0.01em; }
+
+  .progress-chip {
+    font-size: 11.5px;
+    font-weight: 700;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: var(--s-accent-soft);
+    color: var(--s-accent);
+  }
+
+  .util-btns { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    font-family: inherit;
+    font-size: 12px;
+    font-weight: 600;
+    padding: 5px 10px;
+    border-radius: 7px;
+    border: 1px solid var(--s-border);
+    background: var(--s-card);
+    color: var(--s-fg);
+    cursor: pointer;
+    transition: background 0.12s, border-color 0.12s, opacity 0.12s;
+  }
+  .btn:hover { background: var(--s-subtle); }
+  .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+  .btn-primary {
+    background: var(--s-accent);
+    border-color: var(--s-accent);
+    color: var(--s-accent-fg);
+  }
+  .btn-primary:hover { opacity: 0.92; background: var(--s-accent); }
+  .btn-ghost { border-color: transparent; background: transparent; color: var(--s-muted); }
+  .btn-ghost:hover { background: var(--s-subtle); color: var(--s-fg); }
+
+  /* Stepper Bar */
+  .step-rail {
+    display: grid;
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    gap: 5px;
+  }
+
+  @media (max-width: 680px) {
+    .step-rail { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  }
+
+  .step-tab {
+    font-family: inherit;
+    font-size: 11.5px;
+    font-weight: 600;
+    padding: 6px 8px;
+    border-radius: 7px;
+    border: 1px solid var(--s-border);
+    background: var(--s-subtle);
+    color: var(--s-muted);
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 4px;
+    text-align: left;
+    transition: border-color 0.12s, background 0.12s, color 0.12s;
+  }
+  .step-tab:hover { border-color: var(--s-accent); color: var(--s-fg); }
+  .step-tab.active {
+    background: var(--s-accent-soft);
+    border-color: var(--s-accent);
+    color: var(--s-fg);
+  }
+
+  .step-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--s-border);
+    flex-shrink: 0;
+  }
+  .step-tab.decided .step-dot { background: var(--s-ok); }
+  .step-tab.active .step-dot { box-shadow: 0 0 0 2px var(--s-accent-soft); }
+
+  /* Focused Workspace Card */
+  .workspace {
+    background: var(--s-card);
+    border: 1px solid var(--s-border);
+    border-radius: var(--s-radius);
+    padding: 13px;
+    display: flex;
+    flex-direction: column;
+    gap: 11px;
+  }
+
+  .ws-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .ws-title { margin: 0; font-size: 15px; font-weight: 700; }
+  .ws-sub { margin: 2px 0 0; font-size: 12px; color: var(--s-muted); }
+
+  .status-pill {
+    font-size: 11.5px;
+    font-weight: 700;
+    padding: 3px 9px;
+    border-radius: 999px;
+    background: var(--s-subtle);
+    color: var(--s-muted);
+    border: 1px solid var(--s-border);
+  }
+  .status-pill.decided {
+    background: var(--s-ok-soft);
+    color: var(--s-ok);
+    border-color: var(--s-ok);
+  }
+
+  /* Compact Option Selector Strip right above the Live Preview */
+  .selector-row {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
+  }
+  @media (max-width: 640px) {
+    .selector-row { grid-template-columns: 1fr; }
+  }
+
+  .opt-pill {
+    font-family: inherit;
+    text-align: left;
+    padding: 9px 10px;
+    border-radius: 8px;
+    border: 1.5px solid var(--s-border);
+    background: var(--s-subtle);
+    color: var(--s-fg);
+    cursor: pointer;
+    display: flex;
+    gap: 9px;
+    align-items: flex-start;
+    transition: border-color 0.12s, background 0.12s, box-shadow 0.12s;
+  }
+  .opt-pill:hover { border-color: var(--s-accent); }
+  .opt-pill.previewing { border-style: dashed; border-color: var(--s-muted); }
+  .opt-pill.picked {
+    border-color: var(--s-accent);
+    background: var(--s-accent-soft);
+    box-shadow: 0 0 0 1px var(--s-accent);
+  }
+
+  .wireframe {
+    width: 44px;
+    height: 32px;
+    flex-shrink: 0;
+    border-radius: 5px;
+    border: 1px solid var(--s-border);
+    background: var(--s-card);
+    padding: 3px;
+    color: var(--s-muted);
+  }
+  .opt-pill.picked .wireframe {
+    border-color: var(--s-accent);
+    color: var(--s-accent);
+  }
+
+  .opt-meta { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; }
+  .opt-head { display: flex; align-items: center; justify-content: space-between; gap: 4px; }
+  .opt-name { font-weight: 700; font-size: 12.5px; }
+  .rec-tag {
+    font-size: 10px;
+    font-weight: 700;
+    padding: 1px 5px;
+    border-radius: 999px;
+    background: var(--s-ok-soft);
+    color: var(--s-ok);
+    white-space: nowrap;
+  }
+  .opt-desc { font-size: 11.5px; color: var(--s-muted); line-height: 1.32; }
+
+  /* Preview Banner + Theme Toggle */
+  .stage-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 10px;
+    border-radius: 7px;
+    background: var(--s-subtle);
+    border: 1px solid var(--s-border);
+    font-size: 11.5px;
+  }
+
+  .stage-bar-left { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+  .live-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--s-accent);
+  }
+
+  .seg {
+    display: inline-flex;
+    border: 1px solid var(--s-border);
+    border-radius: 6px;
+    overflow: hidden;
+    background: var(--s-card);
+  }
+  .seg button {
+    border: 0;
+    background: transparent;
+    color: var(--s-muted);
+    font-family: inherit;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 3px 8px;
+    cursor: pointer;
+  }
+  .seg button.active {
+    background: var(--s-accent);
+    color: var(--s-accent-fg);
+  }
+
+  @keyframes flashRing {
+    0% { box-shadow: 0 0 0 3px var(--s-accent); }
+    100% { box-shadow: 0 0 0 0 transparent; }
+  }
+  .just-changed { animation: flashRing 0.45s ease-out; }
+
+  /* =====================================================
+     SIMULATED APP CANVAS (3 distinct tones x Light/Dark)
+     ===================================================== */
+  .app-frame {
+    --p-bg: #f6f3ec;
+    --p-surface: #ffffff;
+    --p-surface-2: #ede8dc;
+    --p-border: #dad2c1;
+    --p-fg: #1d1b18;
+    --p-muted: #655e53;
+    --p-accent: #1d4ed8;
+    --p-accent-soft: rgba(29, 78, 216, 0.11);
+    --p-trash: #b91c1c;
+    --p-trash-soft: rgba(185, 28, 28, 0.11);
+    --p-archive: #0369a1;
+    --p-archive-soft: rgba(3, 105, 161, 0.12);
+    --p-label: #0f766e;
+    --p-label-soft: rgba(15, 118, 110, 0.12);
+    --p-radius: 10px;
+    --p-pad: 11px;
+
+    background: var(--p-bg);
+    color: var(--p-fg);
+    border: 1.5px solid var(--p-border);
+    border-radius: var(--p-radius);
+    overflow: hidden;
+    position: relative;
+  }
+
+  .app-frame[data-tone="A"][data-mode="dark"] {
+    --p-bg: #171614;
+    --p-surface: #211f1c;
+    --p-surface-2: #2c2924;
+    --p-border: #3c3831;
+    --p-fg: #f4f1ea;
+    --p-muted: #a8a093;
+    --p-accent: #7aa2ff;
+    --p-accent-soft: rgba(122, 162, 255, 0.17);
+    --p-trash: #f87171;
+    --p-trash-soft: rgba(248, 113, 113, 0.17);
+    --p-archive: #38bdf8;
+    --p-archive-soft: rgba(56, 189, 248, 0.17);
+    --p-label: #2dd4bf;
+    --p-label-soft: rgba(45, 212, 191, 0.17);
+  }
+
+  .app-frame[data-tone="B"][data-mode="light"] {
+    --p-bg: #edf2f7;
+    --p-surface: #ffffff;
+    --p-surface-2: #e2e8f0;
+    --p-border: #94a3b8;
+    --p-fg: #0f172a;
+    --p-muted: #475569;
+    --p-accent: #4f46e5;
+    --p-accent-soft: rgba(79, 70, 229, 0.12);
+    --p-trash: #e11d48;
+    --p-trash-soft: rgba(225, 29, 72, 0.12);
+    --p-archive: #0284c7;
+    --p-archive-soft: rgba(2, 132, 199, 0.12);
+    --p-label: #059669;
+    --p-label-soft: rgba(5, 150, 105, 0.12);
+    --p-radius: 4px;
+    --p-pad: 8px;
+  }
+
+  .app-frame[data-tone="B"][data-mode="dark"] {
+    --p-bg: #090e1a;
+    --p-surface: #111827;
+    --p-surface-2: #1e293b;
+    --p-border: #334155;
+    --p-fg: #f8fafc;
+    --p-muted: #94a3b8;
+    --p-accent: #818cf8;
+    --p-accent-soft: rgba(129, 140, 248, 0.2);
+    --p-trash: #fb7185;
+    --p-trash-soft: rgba(251, 113, 133, 0.18);
+    --p-archive: #38bdf8;
+    --p-archive-soft: rgba(56, 189, 248, 0.18);
+    --p-label: #34d399;
+    --p-label-soft: rgba(52, 211, 153, 0.18);
+    --p-radius: 4px;
+    --p-pad: 8px;
+  }
+
+  .app-frame[data-tone="C"][data-mode="light"] {
+    --p-bg: #f0f7ff;
+    --p-surface: #ffffff;
+    --p-surface-2: #e0f0ff;
+    --p-border: #bfdbfe;
+    --p-fg: #1e293b;
+    --p-muted: #64748b;
+    --p-accent: #2563eb;
+    --p-accent-soft: rgba(37, 99, 235, 0.13);
+    --p-trash: #dc2626;
+    --p-trash-soft: rgba(220, 38, 38, 0.11);
+    --p-archive: #2563eb;
+    --p-archive-soft: rgba(37, 99, 235, 0.11);
+    --p-label: #16a34a;
+    --p-label-soft: rgba(22, 163, 74, 0.12);
+    --p-radius: 16px;
+    --p-pad: 13px;
+  }
+
+  .app-frame[data-tone="C"][data-mode="dark"] {
+    --p-bg: #101928;
+    --p-surface: #182336;
+    --p-surface-2: #22324c;
+    --p-border: #334a6e;
+    --p-fg: #f1f5f9;
+    --p-muted: #93a7c4;
+    --p-accent: #60a5fa;
+    --p-accent-soft: rgba(96, 165, 250, 0.2);
+    --p-trash: #f87171;
+    --p-trash-soft: rgba(248, 113, 113, 0.18);
+    --p-archive: #60a5fa;
+    --p-archive-soft: rgba(96, 165, 250, 0.18);
+    --p-label: #4ade80;
+    --p-label-soft: rgba(74, 222, 128, 0.18);
+    --p-radius: 16px;
+    --p-pad: 13px;
+  }
+
+  .p-header {
+    background: var(--p-surface);
+    border-bottom: 1px solid var(--p-border);
+    padding: 8px 11px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 7px;
+  }
+
+  .p-brand { display: flex; align-items: center; gap: 7px; font-weight: 700; font-size: 13px; }
+  .p-logo {
+    width: 22px; height: 22px; border-radius: 6px;
+    background: var(--p-accent); color: #fff;
+    display: inline-flex; align-items: center; justify-content: center;
+  }
+
+  .p-select {
+    font-family: inherit; font-size: 11.5px; font-weight: 600;
+    padding: 3px 7px; border-radius: 6px;
+    border: 1px solid var(--p-border); background: var(--p-surface-2); color: var(--p-fg);
+  }
+
+  .p-tabs { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+  .p-tab {
+    border: 1px solid transparent; background: transparent; color: var(--p-muted);
+    font-family: inherit; font-size: 11.5px; font-weight: 600;
+    padding: 4px 8px; border-radius: 6px; cursor: pointer;
+    display: inline-flex; align-items: center; gap: 4px;
+  }
+  .p-tab:hover { background: var(--p-surface-2); color: var(--p-fg); }
+  .p-tab.active { background: var(--p-accent-soft); color: var(--p-accent); }
+
+  .p-chip {
+    font-family: var(--s-mono); font-size: 10.5px;
+    padding: 2px 6px; border-radius: 999px;
+    background: var(--p-surface-2); color: var(--p-muted);
+    border: 1px solid var(--p-border);
+  }
+
+  .p-dash-strip {
+    background: var(--p-surface-2);
+    border-bottom: 1px solid var(--p-border);
+    padding: 7px 11px;
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
+    font-size: 11.5px;
+  }
+
+  .p-body { padding: 10px; min-height: 310px; }
+
+  /* 3 Distinct Layouts */
+  .lay-split {
+    display: grid;
+    grid-template-columns: 195px 1fr;
+    gap: 10px;
+    align-items: start;
+  }
+  .lay-feed {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .lay-three {
+    display: grid;
+    grid-template-columns: 155px 1fr 220px;
+    gap: 8px;
+    align-items: start;
+  }
+  @media (max-width: 620px) {
+    .lay-split, .lay-three { grid-template-columns: 1fr; }
+  }
+
+  .p-panel {
+    background: var(--p-surface);
+    border: 1px solid var(--p-border);
+    border-radius: var(--p-radius);
+    padding: var(--p-pad);
+  }
+
+  .p-chunk-btn {
+    width: 100%; text-align: left; font-family: inherit;
+    background: var(--p-surface); color: var(--p-fg);
+    border: 1px solid var(--p-border);
+    border-radius: calc(var(--p-radius) - 2px);
+    padding: 8px 9px; cursor: pointer;
+    display: flex; flex-direction: column; gap: 4px;
+  }
+  .p-chunk-btn:hover { background: var(--p-surface-2); }
+  .p-chunk-btn.active {
+    border-color: var(--p-accent);
+    box-shadow: inset 3px 0 0 var(--p-accent);
+  }
+
+  .p-badge {
+    display: inline-flex; align-items: center; gap: 4px;
+    font-size: 10px; font-weight: 700; padding: 2px 6px;
+    border-radius: 999px; white-space: nowrap;
+  }
+  .b-trash { background: var(--p-trash-soft); color: var(--p-trash); }
+  .b-archive { background: var(--p-archive-soft); color: var(--p-archive); }
+  .b-label { background: var(--p-label-soft); color: var(--p-label); }
+  .b-tier { background: var(--p-surface-2); color: var(--p-muted); font-family: var(--s-mono); font-weight: 600; }
+
+  .p-reason {
+    background: var(--p-surface-2);
+    border-left: 3px solid var(--p-accent);
+    border-radius: 5px;
+    padding: 7px 9px;
+    font-size: 11.5px;
+    margin: 7px 0;
+  }
+
+  .p-bar {
+    height: 6px; border-radius: 999px;
+    background: var(--p-surface-2); overflow: hidden; display: flex; margin: 4px 0 6px;
+  }
+  .p-bar-hi { background: var(--p-label); }
+  .p-bar-mid { background: #d97706; }
+
+  .p-email-row {
+    border: 1px solid var(--p-border);
+    border-radius: calc(var(--p-radius) - 3px);
+    padding: 6px 8px;
+    background: var(--p-surface);
+    cursor: pointer;
+    display: flex; flex-direction: column; gap: 3px;
+  }
+  .p-email-row:hover { border-color: var(--p-accent); }
+  .p-email-row.selected { border-color: var(--p-accent); background: var(--p-accent-soft); }
+  .p-email-row.excluded { opacity: 0.5; text-decoration: line-through; }
+
+  .p-btn {
+    display: inline-flex; align-items: center; gap: 4px;
+    font-family: inherit; font-size: 11.5px; font-weight: 600;
+    padding: 5px 9px; border-radius: 6px;
+    border: 1px solid var(--p-border); background: var(--p-surface); color: var(--p-fg);
+    cursor: pointer;
+  }
+  .p-btn:hover { background: var(--p-surface-2); }
+  .p-btn-trash { background: var(--p-trash); border-color: var(--p-trash); color: #fff; }
+  .p-btn-archive { background: var(--p-archive); border-color: var(--p-archive); color: #fff; }
+  .p-btn-label { background: var(--p-label); border-color: var(--p-label); color: #fff; }
+
+  /* Preview Overlays */
+  .p-drawer-bg {
+    position: absolute; inset: 0; background: rgba(0, 0, 0, 0.3);
+    display: flex; justify-content: flex-end; z-index: 10;
+  }
+  .p-drawer {
+    width: min(350px, 88%); height: 100%;
+    background: var(--p-surface); border-left: 2px solid var(--p-accent);
+    padding: 11px; overflow-y: auto;
+    box-shadow: -8px 0 24px rgba(0, 0, 0, 0.22);
+  }
+  .p-modal-bg {
+    position: absolute; inset: 0; background: rgba(0, 0, 0, 0.42);
+    display: flex; align-items: center; justify-content: center;
+    padding: 12px; z-index: 10;
+  }
+  .p-modal {
+    width: min(460px, 95%); max-height: 92%; overflow-y: auto;
+    background: var(--p-surface); border: 2px solid var(--p-accent);
+    border-radius: var(--p-radius); padding: 12px;
+    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.3);
+  }
+
+  .p-tracker {
+    background: var(--p-surface-2); border: 1px dashed var(--p-border);
+    border-radius: 5px; padding: 5px 7px; font-size: 11px; color: var(--p-muted);
+    display: flex; align-items: center; justify-content: space-between; gap: 6px; margin: 6px 0;
+  }
+  .p-body-box {
+    background: var(--p-bg); border: 1px solid var(--p-border);
+    border-radius: 6px; padding: 8px; font-size: 11.5px; line-height: 1.48;
+  }
+
+  /* Table for Density C */
+  .p-table-wrap { overflow-x: auto; }
+  .p-table { width: 100%; border-collapse: collapse; font-size: 11.5px; }
+  .p-table th, .p-table td {
+    text-align: left; padding: 5px 7px; border-bottom: 1px solid var(--p-border); white-space: nowrap;
+  }
+  .p-table th { color: var(--p-muted); font-size: 10.5px; }
+  .p-table tbody tr { cursor: pointer; }
+  .p-table tbody tr:hover { background: var(--p-surface-2); }
+  .p-table tbody tr.selected { background: var(--p-accent-soft); }
+
+  /* Side-by-side Tone Showcase (Step 4) */
+  .tone-compare-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 9px;
+  }
+  @media (max-width: 680px) {
+    .tone-compare-grid { grid-template-columns: 1fr; }
+  }
+
+  .tone-sample {
+    cursor: pointer;
+    transition: transform 0.1s, box-shadow 0.12s;
+  }
+  .tone-sample.picked-ring {
+    box-shadow: 0 0 0 2.5px var(--s-accent);
+  }
+
+  /* Sub-controls bar below preview: Blend / None / Note / Prev-Next */
+  .decision-footer {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding-top: 8px;
+    border-top: 1px solid var(--s-border);
+  }
+
+  .alt-controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .alt-left { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+
+  .alt-btn {
+    font-family: inherit; font-size: 11.5px; font-weight: 600;
+    padding: 4px 9px; border-radius: 6px;
+    border: 1px solid var(--s-border); background: var(--s-card); color: var(--s-muted);
+    cursor: pointer;
+  }
+  .alt-btn:hover { border-color: var(--s-accent); color: var(--s-fg); }
+  .alt-btn.selected { border-color: var(--s-warn); background: var(--s-warn-soft); color: var(--s-fg); }
+
+  .blend-box {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 10px;
+    padding: 7px 10px; border-radius: 7px;
+    background: var(--s-subtle); border: 1px dashed var(--s-warn);
+    font-size: 12px;
+  }
+  .blend-box label { display: inline-flex; align-items: center; gap: 4px; cursor: pointer; font-weight: 600; }
+
+  .note-input {
+    width: 100%; font-family: inherit; font-size: 12px;
+    padding: 6px 9px; border-radius: 7px;
+    border: 1px solid var(--s-border); background: var(--s-card); color: var(--s-fg);
+  }
+  .note-input:focus { outline: none; border-color: var(--s-accent); }
+
+  /* Extras & Summary (Step 6) */
+  .extras-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    gap: 6px;
+  }
+  .extra-card {
+    display: flex; align-items: flex-start; gap: 7px;
+    padding: 7px 9px; border-radius: 7px;
+    border: 1px solid var(--s-border); background: var(--s-subtle);
+    cursor: pointer; font-size: 12px;
+  }
+  .extra-card.checked { border-color: var(--s-accent); background: var(--s-accent-soft); }
+
+  .summary-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+  .sum-chip {
+    font-size: 11.5px; padding: 3px 8px; border-radius: 6px;
+    border: 1px solid var(--s-border); background: var(--s-subtle);
+  }
+  .sum-chip.ok { border-color: var(--s-ok); background: var(--s-ok-soft); }
+
+  details.json-box {
+    border: 1px solid var(--s-border); border-radius: 7px;
+    background: var(--s-subtle); padding: 7px 9px;
+  }
+  details.json-box summary { cursor: pointer; font-size: 11.5px; font-weight: 600; color: var(--s-muted); }
+  pre.json-pre {
+    margin: 7px 0 0; padding: 8px; border-radius: 6px;
+    background: var(--s-card); border: 1px solid var(--s-border);
+    font-family: var(--s-mono); font-size: 11px; overflow-x: auto; max-height: 220px;
+  }
+
+  .p-toast {
+    margin: 0 10px 10px; padding: 7px 10px; border-radius: 7px;
+    background: var(--p-fg); color: var(--p-bg); font-size: 11.5px;
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  }
+</style>
+</head>
+<body>
+<div class="studio" id="studioRoot"></div>
+
+<script>
+(function () {
+  "use strict";
+
+  var STORAGE_KEY = "decision-board:email-triage:ui-round-1-studio";
+
+  var WIREFRAMES = {
+    "layout-shell": {
+      A: '<svg viewBox="0 0 40 28" width="100%" height="100%" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="2" y="3" width="11" height="22" rx="2" fill="currentColor" fill-opacity="0.16"/><rect x="16" y="3" width="22" height="22" rx="2"/></svg>',
+      B: '<svg viewBox="0 0 40 28" width="100%" height="100%" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="3" y="2" width="34" height="6" rx="1.5"/><rect x="3" y="10" width="34" height="10" rx="1.5" fill="currentColor" fill-opacity="0.16"/><rect x="3" y="22" width="34" height="4" rx="1.5"/></svg>',
+      C: '<svg viewBox="0 0 40 28" width="100%" height="100%" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="2" y="3" width="9" height="22" rx="1.5"/><rect x="13" y="3" width="12" height="22" rx="1.5" fill="currentColor" fill-opacity="0.16"/><rect x="27" y="3" width="11" height="22" rx="1.5"/></svg>'
+    },
+    "email-preview": {
+      A: '<svg viewBox="0 0 40 28" width="100%" height="100%" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="2" y="3" width="36" height="22" rx="2" stroke-opacity="0.45"/><rect x="21" y="3" width="17" height="22" rx="2" fill="currentColor" fill-opacity="0.22"/></svg>',
+      B: '<svg viewBox="0 0 40 28" width="100%" height="100%" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="3" y="3" width="34" height="4" rx="1"/><rect x="3" y="9" width="34" height="11" rx="1.5" fill="currentColor" fill-opacity="0.22"/><rect x="3" y="22" width="34" height="3" rx="1"/></svg>',
+      C: '<svg viewBox="0 0 40 28" width="100%" height="100%" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="2" y="3" width="36" height="22" rx="2" stroke-opacity="0.4"/><rect x="8" y="6" width="24" height="16" rx="2" fill="currentColor" fill-opacity="0.24"/></svg>'
+    },
+    "chunk-density": {
+      A: '<svg viewBox="0 0 40 28" width="100%" height="100%" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="3" y="4" width="34" height="4" rx="2" fill="currentColor" fill-opacity="0.25"/><rect x="3" y="12" width="34" height="5" rx="1.5"/><rect x="3" y="19" width="34" height="5" rx="1.5"/></svg>',
+      B: '<svg viewBox="0 0 40 28" width="100%" height="100%" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="3" y="4" width="10" height="5" rx="2.5" fill="currentColor" fill-opacity="0.25"/><rect x="15" y="4" width="10" height="5" rx="2.5"/><rect x="27" y="4" width="10" height="5" rx="2.5"/><rect x="3" y="12" width="34" height="12" rx="2"/></svg>',
+      C: '<svg viewBox="0 0 40 28" width="100%" height="100%" fill="none" stroke="currentColor" stroke-width="1.5"><line x1="3" y1="7" x2="37" y2="7"/><line x1="3" y1="12" x2="37" y2="12"/><line x1="3" y1="17" x2="37" y2="17"/><line x1="3" y1="22" x2="37" y2="22"/><line x1="22" y1="4" x2="22" y2="25"/></svg>'
+    },
+    "credentials-nav": {
+      A: '<svg viewBox="0 0 40 28" width="100%" height="100%" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="2" y="3" width="36" height="6" rx="1.5" fill="currentColor" fill-opacity="0.2"/><rect x="2" y="11" width="36" height="14" rx="2"/></svg>',
+      B: '<svg viewBox="0 0 40 28" width="100%" height="100%" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="31" cy="6" r="2"/><circle cx="36" cy="6" r="2"/><rect x="2" y="10" width="36" height="15" rx="2" fill="currentColor" fill-opacity="0.12"/></svg>',
+      C: '<svg viewBox="0 0 40 28" width="100%" height="100%" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="2" y="2" width="36" height="5" rx="1"/><rect x="2" y="9" width="36" height="4" rx="1" fill="currentColor" fill-opacity="0.25"/><rect x="2" y="15" width="36" height="11" rx="2"/></svg>'
+    }
+  };
+
+  var DECISIONS = [
+    {
+      id: "layout-shell",
+      stepLabel: "1. Layout",
+      title: "Main Review Queue Layout",
+      subtitle: "Click A, B, or C — watch the workspace directly below reshape between 2-column split, stacked cards, and 3-pane workbench.",
+      recommended: "A",
+      options: {
+        A: { label: "Split Queue + Inspector", desc: "Left rail of pending chunks; right pane inspects the active chunk." },
+        B: { label: "Focused Chunk Feed", desc: "Single-column stack of expandable chunk cards, zero sidebar." },
+        C: { label: "Three-Pane Workbench", desc: "Chunks left, emails middle, permanent live email preview right." }
+      }
+    },
+    {
+      id: "email-preview",
+      stepLabel: "2. Preview",
+      title: "How Email Previews Open",
+      subtitle: "An email is auto-opened below so you immediately see Drawer vs. Inline Accordion vs. Centered Modal.",
+      recommended: "A",
+      options: {
+        A: { label: "Slide-Over Drawer", desc: "Slides from the right over the list without losing your place." },
+        B: { label: "Inline Accordion", desc: "Expands directly underneath the clicked email row in one column." },
+        C: { label: "Centered Modal Window", desc: "Focused dialog with Prev / Next buttons to flip samples fast." }
+      }
+    },
+    {
+      id: "chunk-density",
+      stepLabel: "3. 20k View",
+      title: "Viewing a 20,000-Email Chunk",
+      subtitle: "Focused on Dad's 19,842 Saks promos below — switch A, B, or C to compare how massive batches stay scannable.",
+      recommended: "A",
+      options: {
+        A: { label: "Exception-First Summary", desc: "Confidence bar + only lowest-certainty Tier-2 emails shown first." },
+        B: { label: "Sub-Likeness Buckets", desc: "Clickable sub-chips (Holiday Sales, Flash Coupons, Loyalty) + samples." },
+        C: { label: "Compact Searchable Table", desc: "Dense sortable table with search filter and quick status badges." }
+      }
+    },
+    {
+      id: "visual-tone",
+      stepLabel: "4. Tone",
+      title: "Visual Tone & Palette (Side-by-Side)",
+      subtitle: "Compare all three tones simultaneously below — toggle Light / Dark, then click the card that feels best.",
+      recommended: "A",
+      options: {
+        A: { label: "Quiet Editorial", desc: "Warm stone paper, crisp ink, calm semantic pills." },
+        B: { label: "Crisp Utility", desc: "Cool slate, sharp 4px corners, dense dev-tool precision." },
+        C: { label: "Soft Inbox Daylight", desc: "Airy blue-tinted light canvas, 16px rounded friendly cards." }
+      }
+    },
+    {
+      id: "credentials-nav",
+      stepLabel: "5. Nav & Keys",
+      title: "Accounts, API Key & Undo Navigation",
+      subtitle: "Watch the header & stats bar below change — click Accounts & Keys or History inside the mockup to test.",
+      recommended: "A",
+      options: {
+        A: { label: "Top Workspace Tabs", desc: "Account switcher + 3 clean top tabs (Queue, History, Accounts & Keys)." },
+        B: { label: "Minimal Header Icons", desc: "Max focus on Queue; compact icon buttons open History and Keys." },
+        C: { label: "Live Stats Strip + Tabs", desc: "Dedicated stats strip below header (Inbox, Sent, 24h IMAP, API spend)." }
+      }
+    }
+  ];
+
+  var EXTRAS = [
+    { id: "bandwidth-meter", label: "Daily Gmail bandwidth meter in header (24 MB / 1.5 GB)" },
+    { id: "cost-meter", label: "Running Decisions API cost estimate (~$0.011)" },
+    { id: "keyboard-shortcuts", label: "Keyboard triage shortcuts (J/K, Space preview, X exclude)" },
+    { id: "inline-whitelist", label: "One-click Whitelist Sender in rows & previews" },
+    { id: "undo-toast", label: "Instant Undo toast after approving a chunk" },
+    { id: "tracker-toggle", label: "Block external tracking images by default + Load Images toggle" }
+  ];
+
+  var ACCOUNTS = {
+    dad: {
+      id: "dad",
+      name: "Dad (Gmail)",
+      email: "dad.smith@gmail.com",
+      inboxCount: "21,490",
+      sentCount: "1,104",
+      trashCount: "38",
+      bandwidth: "24 MB / 1.5 GB",
+      apiCost: "$0.011",
+      chunks: [
+        {
+          id: "saks-receipts",
+          title: "Saks Fifth Ave — Receipts & Orders",
+          sender: "orders@saksfifthavenue.com",
+          action: "label",
+          actionLabel: "Label: Receipts + Archive",
+          count: 114,
+          highPct: 97,
+          midPct: 3,
+          tierSummary: "Tier 1 Decisions (111) · Tier 2 Agent (3)",
+          reason: "Proactive protection pass: order numbers and shipping notices. Label Receipts + Archive so they leave Inbox before promo deletion.",
+          subBuckets: [
+            { id: "all", label: "All (114)" },
+            { id: "orders", label: "Orders (78)" },
+            { id: "shipping", label: "Shipping (36)" }
+          ],
+          emails: [
+            {
+              uid: "91021", subject: "Your Saks Order #SF-8849201 Has Shipped", from: "orders@saksfifthavenue.com",
+              date: "Nov 18", conf: 99, tier: "Tier 1 · Decisions", bucket: "shipping",
+              threadNote: "0 replies · Receipt", reason: "Contains UPS tracking and order ID #SF-8849201.",
+              snippet: "Order #SF-8849201 (Cashmere Crewneck, $298.00) shipped via UPS Ground.", images: 1
+            },
+            {
+              uid: "90411", subject: "Thank you for your Saks return inquiry", from: "support@saksfifthavenue.com",
+              date: "Oct 04", conf: 82, tier: "Tier 2 · Agent", bucket: "orders",
+              threadNote: "1 user reply (Protected)", reason: "Agent verified: refund confirmation ($145.00 to Visa 4421). Protected from trash.",
+              snippet: "Following up on your reply yesterday — your return credit of $145.00 has been issued.", images: 0
+            }
+          ]
+        },
+        {
+          id: "saks-promos",
+          title: "Saks Fifth Ave — Holiday & Flash Promos",
+          sender: "email@saksfifthavenue.com",
+          action: "trash",
+          actionLabel: "Move to Trash",
+          count: 19842,
+          highPct: 99,
+          midPct: 1,
+          tierSummary: "Tier 1 Decisions (19,836) · Tier 2 Agent (6)",
+          reason: "100% marketing promos with List-Unsubscribe, zero invoice/confirmation numbers, and 0 human replies. Receipts & privacy updates were split out.",
+          subBuckets: [
+            { id: "all", label: "All Promos (19,842)" },
+            { id: "holiday", label: "Holiday Sales (14,200)" },
+            { id: "flash", label: "Flash Coupons (4,800)" },
+            { id: "loyalty", label: "Loyalty Reminders (842)" }
+          ],
+          emails: [
+            {
+              uid: "88402", subject: "Your SaksFirst Points Reminder — Earn Double Points!", from: "email@saksfifthavenue.com",
+              date: "Dec 09", conf: 84, tier: "Tier 2 · Agent", bucket: "loyalty",
+              threadNote: "0 replies · Bulk promo", reason: "Flagged (84%) for mentioning Points. Agent read body: generic weekend promo, no statement or balance.",
+              snippet: "Earn double SaksFirst points this weekend only! Use code HOLIDAY26 at checkout. Unsubscribe anytime.", images: 3
+            },
+            {
+              uid: "88190", subject: "FINAL HOURS: Up to 60% Off Designer Holiday Sale", from: "email@saksfifthavenue.com",
+              date: "Dec 02", conf: 99, tier: "Tier 1 · Decisions", bucket: "holiday",
+              threadNote: "0 replies · Bulk promo", reason: "High-certainty holiday sale promo; no receipt or order number.",
+              snippet: "Don't miss our biggest designer sale of the season. Shop coats, handbags, and gifts up to 60% off.", images: 4
+            },
+            {
+              uid: "87915", subject: "Flash Event: $50 Off Every $250 Spent Today Only", from: "email@saksfifthavenue.com",
+              date: "Nov 27", conf: 99, tier: "Tier 1 · Decisions", bucket: "flash",
+              threadNote: "0 replies · Bulk promo", reason: "Expired flash coupon blast with List-Unsubscribe header.",
+              snippet: "Today only: enjoy $50 off every $250 you spend online with promo code NOVSAVE.", images: 2
+            }
+          ]
+        },
+        {
+          id: "saks-privacy",
+          title: "Saks Fifth Ave — Privacy Updates",
+          sender: "legal@saksfifthavenue.com",
+          action: "archive",
+          actionLabel: "Archive",
+          count: 44,
+          highPct: 96,
+          midPct: 4,
+          tierSummary: "Tier 1 Decisions (42) · Tier 2 Agent (2)",
+          reason: "Privacy policy and terms notices. Archiving clears Inbox while keeping notices searchable.",
+          subBuckets: [
+            { id: "all", label: "All (44)" },
+            { id: "privacy", label: "Privacy (31)" },
+            { id: "terms", label: "Terms (13)" }
+          ],
+          emails: [
+            {
+              uid: "85100", subject: "Updates to our Privacy Policy & California Notice", from: "legal@saksfifthavenue.com",
+              date: "Sep 14", conf: 97, tier: "Tier 1 · Decisions", bucket: "privacy",
+              threadNote: "0 replies · Policy notice", reason: "Standard annual privacy update; Archive recommended over Trash.",
+              snippet: "We have updated our Privacy Policy effective October 1, 2026 to clarify data retention.", images: 0
+            }
+          ]
+        }
+      ]
+    },
+    frank: {
+      id: "frank",
+      name: "Frank (Gmail)",
+      email: "frank@gmail.com",
+      inboxCount: "4,218",
+      sentCount: "3,890",
+      trashCount: "12",
+      bandwidth: "6 MB / 1.5 GB",
+      apiCost: "$0.002",
+      chunks: [
+        {
+          id: "rei-promos",
+          title: "REI — Member Sale & Gear Promos",
+          sender: "rei@notices.rei.com",
+          action: "trash",
+          actionLabel: "Move to Trash",
+          count: 84,
+          highPct: 98,
+          midPct: 2,
+          tierSummary: "Tier 1 Decisions (82) · Tier 2 Agent (2)",
+          reason: "100% promotional REI blasts. Two order/dividend emails were auto-excluded.",
+          subBuckets: [
+            { id: "all", label: "All (84)" },
+            { id: "sales", label: "Sales (56)" },
+            { id: "events", label: "Events (28)" }
+          ],
+          emails: [
+            {
+              uid: "44210", subject: "Member Moment: 20% Off One Full-Price Item", from: "rei@notices.rei.com",
+              date: "Nov 15", conf: 99, tier: "Tier 1 · Decisions", bucket: "sales",
+              threadNote: "0 replies · Bulk promo", reason: "Pure promotional coupon with no order receipt.",
+              snippet: "Co-op members save 20% on one full-price item through Nov 25.", images: 2
+            }
+          ]
+        },
+        {
+          id: "bank-statements",
+          title: "Chase & Fidelity — Monthly Statements",
+          sender: "multiple financial senders",
+          action: "label",
+          actionLabel: "Label: Statements + Archive",
+          count: 19,
+          highPct: 99,
+          midPct: 1,
+          tierSummary: "Tier 1 Decisions (19)",
+          reason: "Verified monthly statements. Label Statements + Archive.",
+          subBuckets: [{ id: "all", label: "All (19)" }],
+          emails: [
+            {
+              uid: "44001", subject: "Your November Fidelity Brokerage Statement is Ready", from: "Fidelity.Investments@mail.fidelity.com",
+              date: "Dec 01", conf: 99, tier: "Tier 1 · Decisions", bucket: "all",
+              threadNote: "0 replies · Statement", reason: "Official monthly brokerage statement.",
+              snippet: "Your monthly statement for period ending November 30, 2026 is ready.", images: 0
+            }
+          ]
+        }
+      ]
+    }
+  };
+
+  function defaultState() {
+    var items = {};
+    DECISIONS.forEach(function (d) { items[d.id] = { choice: null, blend_of: [], note: "" }; });
+    return { items: items, extras: [], extrasNote: "", overallNotes: "", dirty: false };
+  }
+
+  function loadState() {
+    try {
+      var raw = window.localStorage.getItem(STORAGE_KEY);
+      if (!raw) return defaultState();
+      var parsed = JSON.parse(raw);
+      var base = defaultState();
+      if (parsed && parsed.items) {
+        DECISIONS.forEach(function (d) {
+          if (parsed.items[d.id]) {
+            base.items[d.id] = {
+              choice: parsed.items[d.id].choice || null,
+              blend_of: Array.isArray(parsed.items[d.id].blend_of) ? parsed.items[d.id].blend_of : [],
+              note: typeof parsed.items[d.id].note === "string" ? parsed.items[d.id].note : ""
+            };
+          }
+        });
+      }
+      if (parsed && Array.isArray(parsed.extras)) base.extras = parsed.extras;
+      if (parsed && typeof parsed.extrasNote === "string") base.extrasNote = parsed.extrasNote;
+      if (parsed && typeof parsed.overallNotes === "string") base.overallNotes = parsed.overallNotes;
+      return base;
+    } catch (e) { return defaultState(); }
+  }
+
+  function saveState() {
+    try {
+      window.localStorage.setItem(STORAGE_KEY, JSON.stringify({
+        items: state.items, extras: state.extras,
+        extrasNote: state.extrasNote, overallNotes: state.overallNotes
+      }));
+    } catch (e) {}
+  }
+
+  var state = loadState();
+  var prefersDark = false;
+  try { prefersDark = !!(window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches); } catch (e) {}
+
+  var ui = {
+    step: 0, /* 0..4 = DECISIONS, 5 = Final Combined + Extras + Export */
+    mode: prefersDark ? "dark" : "light",
+    accountId: "dad",
+    view: "queue",
+    selectedChunkId: "saks-promos",
+    selectedSubBucket: "all",
+    selectedEmailUid: "88402",
+    tableFilter: "",
+    showSamples: false,
+    loadImages: {},
+    excludedUids: {},
+    whitelistedSenders: {},
+    approvedChunks: {},
+    history: [
+      { id: "h-1", accountId: "frank", chunkId: null, title: "Best Buy — Weekly Deals", action: "trash", actionLabel: "Moved to Trash", count: 62, when: "Today, 1:14 PM", undone: false }
+    ],
+    toast: null,
+    flashCounter: 0,
+    exportMsg: "",
+    jsonOpen: false,
+    apiKeyMsg: ""
+  };
+
+  function esc(s) {
+    return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  }
+
+  function eff(id) {
+    var rec = state.items[id];
+    if (!rec || !rec.choice) return "A";
+    if (rec.choice === "A" || rec.choice === "B" || rec.choice === "C") return rec.choice;
+    if (rec.choice === "blend" && rec.blend_of.length) return rec.blend_of[0];
+    return "A";
+  }
+
+  function getAcct() { return ACCOUNTS[ui.accountId]; }
+  function getChunks() { return getAcct().chunks.filter(function (c) { return !ui.approvedChunks[c.id]; }); }
+  function getChunk() {
+    var list = getChunks();
+    if (!list.length) return null;
+    for (var i = 0; i < list.length; i++) if (list[i].id === ui.selectedChunkId) return list[i];
+    ui.selectedChunkId = list[0].id;
+    return list[0];
+  }
+  function getEmail(ch, uid) {
+    if (!ch || !uid) return null;
+    for (var i = 0; i < ch.emails.length; i++) if (ch.emails[i].uid === uid) return ch.emails[i];
+    return null;
+  }
+
+  function badgeCls(a) { return a === "trash" ? "p-badge b-trash" : a === "archive" ? "p-badge b-archive" : "p-badge b-label"; }
+  function btnCls(a) { return a === "trash" ? "p-btn p-btn-trash" : a === "archive" ? "p-btn p-btn-archive" : "p-btn p-btn-label"; }
+
+  function renderPreviewBox(ch, em, opts) {
+    if (!em) return '<div class="p-panel" style="color:var(--p-muted);text-align:center;padding:20px;">Click an email row to preview.</div>';
+    var loaded = !!ui.loadImages[em.uid];
+    var isEx = !!ui.excludedUids[em.uid];
+    var isWl = !!ui.whitelistedSenders[em.from];
+    var idx = ch.emails.indexOf(em);
+    var h = '<div class="p-panel" style="padding:9px;">';
+    h += '<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:6px;">';
+    h += '<div><div style="font-weight:700;font-size:12.5px;">' + esc(em.subject) + '</div>';
+    h += '<div style="font-size:10.5px;color:var(--p-muted);">' + esc(em.from) + ' · ' + esc(em.date) + '</div></div>';
+    h += '<div style="display:flex;gap:4px;flex-shrink:0;">';
+    if (opts.nav && ch.emails.length > 1) {
+      h += '<button class="p-btn" style="padding:2px 6px;font-size:10.5px;" data-nav="prev" ' + (idx <= 0 ? 'disabled' : '') + ' type="button">Prev</button>';
+      h += '<button class="p-btn" style="padding:2px 6px;font-size:10.5px;" data-nav="next" ' + (idx >= ch.emails.length - 1 ? 'disabled' : '') + ' type="button">Next</button>';
+    }
+    if (opts.close) {
+      h += '<button class="p-btn" style="padding:2px 6px;font-size:10.5px;" data-close-preview="1" type="button">Close</button>';
+    }
+    h += '</div></div>';
+    h += '<div style="display:flex;gap:4px;flex-wrap:wrap;margin-top:5px;">';
+    h += '<span class="p-badge b-tier">' + esc(em.tier) + ' · ' + em.conf + '%</span>';
+    h += '<span class="p-badge b-archive">' + esc(em.threadNote) + '</span>';
+    h += '</div>';
+    h += '<div class="p-reason"><strong>Agent note:</strong> ' + esc(em.reason) + '</div>';
+    if (em.images > 0) {
+      h += '<div class="p-tracker"><span>' + (loaded ? 'External images loaded' : em.images + ' trackers/images blocked') + '</span>';
+      h += '<button class="p-btn" style="padding:2px 6px;font-size:10.5px;" data-toggle-img="' + esc(em.uid) + '" type="button">' + (loaded ? 'Block' : 'Load images') + '</button></div>';
+    }
+    h += '<div class="p-body-box">';
+    if (em.images > 0 && loaded) h += '<div style="padding:8px;margin-bottom:5px;border-radius:4px;background:var(--p-accent-soft);text-align:center;font-weight:700;font-size:11px;">[Sanitized Promo Banner]</div>';
+    h += esc(em.snippet) + '</div>';
+    h += '<div style="display:flex;gap:5px;flex-wrap:wrap;margin-top:7px;">';
+    h += '<button class="p-btn" style="padding:3px 7px;font-size:11px;" data-exclude="' + esc(em.uid) + '" type="button">' + (isEx ? 'Re-include' : 'Keep / Exclude') + '</button>';
+    h += '<button class="p-btn" style="padding:3px 7px;font-size:11px;" data-whitelist="' + esc(em.from) + '" type="button">' + (isWl ? 'Un-whitelist' : 'Whitelist Sender') + '</button>';
+    h += '</div></div>';
+    return h;
+  }
+
+  function renderChunkContent(ch, density, previewMode, forceOpenInline) {
+    var rows = ch.emails.slice();
+    if (density === "A" && !ui.showSamples) {
+      /* Exception-first: emphasize Tier 2 / lowest certainty first */
+      rows.sort(function (a, b) { return a.conf - b.conf; });
+      rows = rows.slice(0, 2);
+    } else if (density === "B" && ui.selectedSubBucket !== "all") {
+      var filtered = rows.filter(function (e) { return e.bucket === ui.selectedSubBucket; });
+      if (filtered.length) rows = filtered;
+    } else if (density === "C" && ui.tableFilter.trim()) {
+      var q = ui.tableFilter.trim().toLowerCase();
+      rows = rows.filter(function (e) { return e.subject.toLowerCase().indexOf(q) !== -1 || e.tier.toLowerCase().indexOf(q) !== -1; });
+    }
+
+    var h = '<div class="p-panel">';
+    h += '<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:6px;flex-wrap:wrap;">';
+    h += '<div><div style="font-weight:700;font-size:13px;">' + esc(ch.title) + '</div>';
+    h += '<div style="font-size:11px;color:var(--p-muted);">' + esc(ch.sender) + ' · ' + esc(ch.tierSummary) + '</div></div>';
+    h += '<span class="' + badgeCls(ch.action) + '">' + esc(ch.actionLabel) + ' (' + ch.count.toLocaleString() + ')</span></div>';
+    h += '<div class="p-reason"><strong>Agent summary:</strong> ' + esc(ch.reason) + '</div>';
+
+    if (density === "A") {
+      h += '<div style="display:flex;justify-content:space-between;font-size:11px;color:var(--p-muted);">';
+      h += '<span>High certainty (Tier 1): <strong style="color:var(--p-fg);">' + ch.highPct + '%</strong></span>';
+      h += '<span>Escalated (Tier 2): <strong style="color:var(--p-fg);">' + ch.midPct + '%</strong></span></div>';
+      h += '<div class="p-bar"><div class="p-bar-hi" style="width:' + ch.highPct + '%;"></div><div class="p-bar-mid" style="width:' + ch.midPct + '%;"></div></div>';
+      h += '<div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:5px;">';
+      h += '<span style="font-size:10.5px;color:var(--p-muted);">' + (ui.showSamples ? 'Showing exceptions + random Tier-1 samples:' : 'Exception-first: showing lowest-certainty items only:') + '</span>';
+      h += '<button class="p-btn" style="padding:2px 7px;font-size:10.5px;" data-toggle-samples="1" type="button">' + (ui.showSamples ? 'Exceptions only' : 'Peek Tier-1 samples') + '</button></div>';
+    } else if (density === "B") {
+      h += '<div style="display:flex;flex-wrap:wrap;gap:5px;margin:6px 0;">';
+      ch.subBuckets.forEach(function (sb) {
+        var act = ui.selectedSubBucket === sb.id;
+        h += '<button class="p-btn" style="padding:3px 8px;font-size:11px;border-radius:999px;' + (act ? 'background:var(--p-accent-soft);border-color:var(--p-accent);color:var(--p-accent);' : '') + '" data-sub-bucket="' + esc(sb.id) + '" type="button">' + esc(sb.label) + '</button>';
+      });
+      h += '</div>';
+    } else if (density === "C") {
+      h += '<div style="display:flex;gap:6px;align-items:center;margin:6px 0;">';
+      h += '<input class="note-input" style="padding:4px 8px;font-size:11.5px;background:var(--p-bg);color:var(--p-fg);border-color:var(--p-border);" data-table-filter="1" value="' + esc(ui.tableFilter) + '" placeholder="Filter 19,842 emails by subject or tier..." />';
+      h += '<span class="p-chip">' + rows.length + ' shown</span></div>';
+    }
+
+    if (density === "C") {
+      h += '<div class="p-table-wrap"><table class="p-table"><thead><tr><th>Subject</th><th>Date</th><th>Score</th><th>Tier</th></tr></thead><tbody>';
+      rows.forEach(function (em) {
+        var sel = ui.selectedEmailUid === em.uid;
+        h += '<tr class="' + (sel ? 'selected' : '') + '" data-pick-email="' + esc(em.uid) + '">';
+        h += '<td style="font-weight:600;">' + esc(em.subject) + '</td><td>' + esc(em.date) + '</td><td style="font-family:var(--s-mono);">' + em.conf + '%</td><td>' + esc(em.tier) + '</td></tr>';
+        if (previewMode === "B" && sel) {
+          h += '<tr><td colspan="4" style="white-space:normal;padding:6px;">' + renderPreviewBox(ch, em, { close: true, nav: false }) + '</td></tr>';
+        }
+      });
+      h += '</tbody></table></div>';
+    } else {
+      h += '<div style="display:flex;flex-direction:column;gap:5px;">';
+      rows.forEach(function (em) {
+        var sel = ui.selectedEmailUid === em.uid;
+        var ex = !!ui.excludedUids[em.uid] || !!ui.whitelistedSenders[em.from];
+        h += '<div class="p-email-row' + (sel ? ' selected' : '') + (ex ? ' excluded' : '') + '" data-pick-email="' + esc(em.uid) + '">';
+        h += '<div style="display:flex;justify-content:space-between;gap:6px;align-items:center;">';
+        h += '<span style="font-weight:600;font-size:12px;">' + esc(em.subject) + '</span>';
+        h += '<span class="p-badge b-tier">' + em.conf + '% · ' + esc(em.tier) + '</span></div>';
+        h += '<div style="font-size:10.5px;color:var(--p-muted);">' + esc(em.date) + ' · ' + esc(em.threadNote) + (ex ? ' · Kept' : '') + '</div>';
+        if ((previewMode === "B" || forceOpenInline) && sel) {
+          h += '<div style="margin-top:5px;">' + renderPreviewBox(ch, em, { close: true, nav: false }) + '</div>';
+        }
+        h += '</div>';
+      });
+      h += '</div>';
+    }
+
+    h += '<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;margin-top:9px;padding-top:8px;border-top:1px solid var(--p-border);">';
+    h += '<span style="font-size:11px;color:var(--p-muted);">Click any email row to preview · Reversible via Undo</span>';
+    h += '<button class="' + btnCls(ch.action) + '" data-approve-chunk="' + esc(ch.id) + '" type="button">Approve: ' + esc(ch.actionLabel) + '</button>';
+    h += '</div></div>';
+    return h;
+  }
+
+  function renderSimulatedApp(opts) {
+    var layout = opts.layout || eff("layout-shell");
+    var prevMode = opts.previewMode || eff("email-preview");
+    var density = opts.density || eff("chunk-density");
+    var tone = opts.tone || eff("visual-tone");
+    var nav = opts.nav || eff("credentials-nav");
+    var acct = getAcct();
+    var chunks = getChunks();
+    var activeChunk = getChunk();
+    var flashCls = ui.flashCounter > 0 ? " just-changed" : "";
+
+    var h = '<div class="app-frame' + flashCls + '" data-tone="' + tone + '" data-mode="' + ui.mode + '">';
+
+    /* Header */
+    h += '<div class="p-header">';
+    h += '<div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;">';
+    h += '<div class="p-brand"><span class="p-logo"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m3 7 9 6 9-6"/></svg></span>Email Triage</div>';
+    h += '<select class="p-select" data-acct-select="1">';
+    Object.keys(ACCOUNTS).forEach(function (k) {
+      var a = ACCOUNTS[k];
+      h += '<option value="' + k + '"' + (k === ui.accountId ? ' selected' : '') + '>' + esc(a.name) + ' · ' + esc(a.inboxCount) + '</option>';
+    });
+    h += '</select></div>';
+
+    if (nav === "B") {
+      h += '<div class="p-tabs">';
+      h += '<button class="p-tab' + (ui.view === "queue" ? ' active' : '') + '" data-app-view="queue" type="button">Queue (' + chunks.length + ')</button>';
+      h += '<button class="p-tab' + (ui.view === "history" ? ' active' : '') + '" data-app-view="history" title="History and Undo" type="button"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg></button>';
+      h += '<button class="p-tab' + (ui.view === "settings" ? ' active' : '') + '" data-app-view="settings" title="Accounts and Keys" type="button"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></button>';
+      h += '</div>';
+    } else {
+      h += '<div class="p-tabs">';
+      h += '<button class="p-tab' + (ui.view === "queue" ? ' active' : '') + '" data-app-view="queue" type="button">Review Queue (' + chunks.length + ')</button>';
+      h += '<button class="p-tab' + (ui.view === "history" ? ' active' : '') + '" data-app-view="history" type="button">History &amp; Undo</button>';
+      h += '<button class="p-tab' + (ui.view === "settings" ? ' active' : '') + '" data-app-view="settings" type="button">Accounts &amp; Keys</button>';
+      h += '</div>';
+    }
+
+    if (nav !== "C") {
+      h += '<div style="display:flex;gap:5px;"><span class="p-chip">' + esc(acct.bandwidth) + '</span><span class="p-chip">API ' + esc(acct.apiCost) + '</span></div>';
+    }
+    h += '</div>';
+
+    if (nav === "C") {
+      h += '<div class="p-dash-strip">';
+      h += '<div style="display:flex;gap:14px;flex-wrap:wrap;">';
+      h += '<span><strong>' + esc(acct.inboxCount) + '</strong> <span style="color:var(--p-muted);">Inbox</span></span>';
+      h += '<span><strong>' + esc(acct.sentCount) + '</strong> <span style="color:var(--p-muted);">Sent</span></span>';
+      h += '<span><strong>' + esc(acct.bandwidth) + '</strong> <span style="color:var(--p-muted);">24h IMAP</span></span>';
+      h += '<span><strong>' + esc(acct.apiCost) + '</strong> <span style="color:var(--p-muted);">Decisions API</span></span>';
+      h += '</div><span style="color:var(--p-muted);font-size:11px;">Gmail IMAP TLS 993 · X-GM-THRID</span></div>';
+    }
+
+    /* Body */
+    h += '<div class="p-body">';
+    if (ui.view === "settings") {
+      h += '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:9px;">';
+      h += '<div class="p-panel"><div style="font-weight:700;font-size:12.5px;margin-bottom:6px;">IMAP Accounts (UI-Managed &amp; Encrypted)</div>';
+      Object.keys(ACCOUNTS).forEach(function (k) {
+        var a = ACCOUNTS[k];
+        h += '<div style="padding:7px;border:1px solid var(--p-border);border-radius:6px;margin-bottom:6px;background:var(--p-bg);">';
+        h += '<div style="display:flex;justify-content:space-between;"><strong>' + esc(a.name) + '</strong><span class="p-badge b-label">Connected</span></div>';
+        h += '<div style="font-size:11px;color:var(--p-muted);">' + esc(a.email) + ' · App Password saved</div></div>';
+      });
+      h += '</div>';
+      h += '<div class="p-panel"><div style="font-weight:700;font-size:12.5px;margin-bottom:5px;">Google Decisions API Key</div>';
+      h += '<div style="font-size:11px;color:var(--p-muted);margin-bottom:7px;">Managed inside the app UI — no .env editing required.</div>';
+      h += '<input class="note-input" style="font-family:var(--s-mono);background:var(--p-bg);color:var(--p-fg);border-color:var(--p-border);" type="password" value="AIzaSy••••••••••••••9xQ2" />';
+      h += '<div style="display:flex;gap:6px;align-items:center;margin-top:7px;"><button class="p-btn p-btn-label" data-save-key="1" type="button">Save &amp; Verify</button>';
+      if (ui.apiKeyMsg) h += '<span style="font-size:11px;color:var(--p-label);font-weight:600;">' + esc(ui.apiKeyMsg) + '</span>';
+      h += '</div></div></div>';
+    } else if (ui.view === "history") {
+      h += '<div class="p-panel"><div style="font-weight:700;font-size:12.5px;margin-bottom:7px;">Recent Executed Batches (One-Click Undo)</div>';
+      h += '<div style="display:flex;flex-direction:column;gap:5px;">';
+      ui.history.forEach(function (it) {
+        h += '<div class="p-email-row" style="cursor:default;"><div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">';
+        h += '<span><strong>' + esc(it.title) + '</strong> <span class="' + badgeCls(it.action) + '">' + esc(it.actionLabel) + ' · ' + it.count.toLocaleString() + '</span></span>';
+        h += it.undone ? '<span class="p-badge b-tier">Undone</span>' : '<button class="p-btn" style="padding:2px 8px;font-size:11px;" data-undo-id="' + esc(it.id) + '" type="button">Undo</button>';
+        h += '</div><div style="font-size:10.5px;color:var(--p-muted);">' + esc(it.when) + ' · ' + esc(ACCOUNTS[it.accountId].name) + '</div></div>';
+      });
+      h += '</div></div>';
+    } else if (!chunks.length) {
+      h += '<div class="p-panel" style="text-align:center;padding:24px;"><strong>All chunks approved for ' + esc(acct.name) + '</strong><div style="margin-top:8px;"><button class="p-btn" data-app-view="history" type="button">Open History &amp; Undo</button></div></div>';
+    } else if (layout === "B") {
+      h += '<div class="lay-feed">';
+      chunks.forEach(function (ch) {
+        if (ch.id === activeChunk.id) {
+          h += renderChunkContent(ch, density, prevMode, false);
+        } else {
+          h += '<button class="p-chunk-btn" data-pick-chunk="' + esc(ch.id) + '" type="button">';
+          h += '<div style="display:flex;justify-content:space-between;align-items:center;gap:6px;"><strong style="font-size:12.5px;">' + esc(ch.title) + '</strong><span class="' + badgeCls(ch.action) + '">' + esc(ch.actionLabel) + ' · ' + ch.count.toLocaleString() + '</span></div>';
+          h += '<span style="font-size:11px;color:var(--p-muted);">' + esc(ch.tierSummary) + ' · Click to expand</span></button>';
+        }
+      });
+      h += '</div>';
+    } else if (layout === "C") {
+      h += '<div class="lay-three">';
+      h += '<div style="display:flex;flex-direction:column;gap:5px;">';
+      chunks.forEach(function (ch) {
+        h += '<button class="p-chunk-btn' + (ch.id === activeChunk.id ? ' active' : '') + '" data-pick-chunk="' + esc(ch.id) + '" type="button">';
+        h += '<strong style="font-size:11.5px;">' + esc(ch.title) + '</strong>';
+        h += '<div style="display:flex;justify-content:space-between;align-items:center;"><span class="' + badgeCls(ch.action) + '">' + esc(ch.actionLabel.split(" ")[0]) + '</span><span style="font-size:11px;font-weight:700;">' + ch.count.toLocaleString() + '</span></div></button>';
+      });
+      h += '</div>';
+      h += renderChunkContent(activeChunk, density, "none", false);
+      var pinnedEm = getEmail(activeChunk, ui.selectedEmailUid) || activeChunk.emails[0];
+      h += renderPreviewBox(activeChunk, pinnedEm, { close: false, nav: false });
+      h += '</div>';
+    } else {
+      h += '<div class="lay-split">';
+      h += '<div style="display:flex;flex-direction:column;gap:5px;">';
+      chunks.forEach(function (ch) {
+        h += '<button class="p-chunk-btn' + (ch.id === activeChunk.id ? ' active' : '') + '" data-pick-chunk="' + esc(ch.id) + '" type="button">';
+        h += '<strong style="font-size:12px;">' + esc(ch.title) + '</strong>';
+        h += '<div style="display:flex;justify-content:space-between;align-items:center;gap:4px;"><span class="' + badgeCls(ch.action) + '">' + esc(ch.actionLabel) + '</span><strong style="font-size:11.5px;">' + ch.count.toLocaleString() + '</strong></div></button>';
+      });
+      h += '</div>';
+      h += renderChunkContent(activeChunk, density, prevMode, false);
+      h += '</div>';
+    }
+
+    /* Overlay preview for Drawer (A) or Modal (C) */
+    if (ui.view === "queue" && activeChunk && ui.selectedEmailUid && layout !== "C") {
+      var selEm = getEmail(activeChunk, ui.selectedEmailUid);
+      if (selEm && prevMode === "A") {
+        h += '<div class="p-drawer-bg" data-close-bg="1"><div class="p-drawer">' + renderPreviewBox(activeChunk, selEm, { close: true, nav: true }) + '</div></div>';
+      } else if (selEm && prevMode === "C") {
+        h += '<div class="p-modal-bg" data-close-bg="1"><div class="p-modal">' + renderPreviewBox(activeChunk, selEm, { close: true, nav: true }) + '</div></div>';
+      }
+    }
+
+    h += '</div>';
+
+    if (ui.toast) {
+      h += '<div class="p-toast"><span>' + esc(ui.toast.text) + '</span><button class="p-btn" style="padding:2px 8px;font-size:11px;" data-undo-id="' + esc(ui.toast.hid) + '" type="button">Undo</button></div>';
+    }
+
+    h += '</div>';
+    return h;
+  }
+
+  function renderToneSideBySide() {
+    var rec = state.items["visual-tone"];
+    var h = '<div class="tone-compare-grid">';
+    ["A", "B", "C"].forEach(function (key) {
+      var opt = DECISIONS[3].options[key];
+      var picked = rec.choice === key;
+      h += '<div class="app-frame tone-sample' + (picked ? ' picked-ring' : '') + '" data-tone="' + key + '" data-mode="' + ui.mode + '" data-pick-opt="' + key + '" role="button" tabindex="0">';
+      h += '<div class="p-header" style="padding:7px 9px;">';
+      h += '<strong style="font-size:12px;">Option ' + key + ' · ' + esc(opt.label) + '</strong>';
+      if (key === "A") h += '<span class="p-badge b-label">Recommended</span>';
+      h += '</div>';
+      h += '<div style="padding:9px;display:flex;flex-direction:column;gap:7px;">';
+      h += '<div class="p-panel" style="padding:8px;">';
+      h += '<div style="display:flex;justify-content:space-between;align-items:center;gap:4px;"><strong style="font-size:12px;">Saks Holiday Promos</strong><span class="p-badge b-trash">Trash · 19,842</span></div>';
+      h += '<div class="p-reason" style="margin:6px 0;padding:5px 7px;">100% promo blasts, 0 receipts, 0 replies.</div>';
+      h += '<div class="p-bar"><div class="p-bar-hi" style="width:99%;"></div><div class="p-bar-mid" style="width:1%;"></div></div>';
+      h += '<div style="display:flex;gap:4px;flex-wrap:wrap;margin:6px 0;">';
+      h += '<span class="p-badge b-label">Receipts · 114</span><span class="p-badge b-archive">Privacy · 44</span></div>';
+      h += '<div style="display:flex;justify-content:space-between;align-items:center;margin-top:6px;">';
+      h += '<span style="font-size:10.5px;color:var(--p-muted);">' + esc(opt.desc) + '</span>';
+      h += '</div>';
+      h += '<div style="margin-top:7px;display:flex;gap:5px;"><span class="p-btn p-btn-trash" style="padding:3px 8px;font-size:11px;">Approve Trash</span><span class="p-btn" style="padding:3px 8px;font-size:11px;">Whitelist</span></div>';
+      h += '</div>';
+      h += '<div style="text-align:center;font-size:11px;font-weight:700;color:var(--p-accent);">' + (picked ? 'Selected (click again to clear)' : 'Click card to pick Option ' + key) + '</div>';
+      h += '</div></div>';
+    });
+    h += '</div>';
+    return h;
+  }
+
+  function buildExport() {
+    var counts = { A: 0, B: 0, C: 0, blend: 0, none: 0, undecided: 0 };
+    var items = DECISIONS.map(function (d) {
+      var r = state.items[d.id];
+      var ch = r.choice || "undecided";
+      counts[ch]++;
+      var lbl = ch === "A" || ch === "B" || ch === "C" ? d.options[ch].label : ch === "blend" ? "Blend / Mix" : ch === "none" ? "None / Rethink" : "Undecided";
+      var obj = { id: d.id, kind: "single", title: d.title, choice: ch, choice_label: lbl, note: r.note.trim() };
+      if (ch === "blend") obj.blend_of = r.blend_of.slice();
+      return obj;
+    });
+    items.push({
+      id: "v1-extras",
+      kind: "multi_select",
+      title: "Optional v1 UI Ergonomics",
+      selected: state.extras.slice(),
+      selected_labels: EXTRAS.filter(function (e) { return state.extras.indexOf(e.id) !== -1; }).map(function (e) { return e.label; }),
+      note: state.extrasNote.trim()
+    });
+    return {
+      schema: "decision-board/v1",
+      project: "email-triage",
+      round: "ui-round-1",
+      source_commit: null,
+      exported_at: new Date().toISOString(),
+      summary_counts: counts,
+      items: items,
+      overall: { notes: state.overallNotes.trim(), preview_mode: ui.mode }
+    };
+  }
+
+  function render() {
+    var root = document.getElementById("studioRoot");
+    var decidedCount = DECISIONS.filter(function (d) { return !!state.items[d.id].choice; }).length;
+    var h = "";
+
+    /* Header + Stepper */
+    h += '<header class="studio-header">';
+    h += '<div class="header-top"><div class="brand-row"><span class="studio-title">Email-Triage UI Studio · Round 1</span>';
+    h += '<span class="progress-chip">' + decidedCount + ' / ' + DECISIONS.length + ' decided</span></div>';
+    h += '<div class="util-btns">';
+    h += '<button class="btn btn-primary" data-copy-json="1" type="button"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>Copy JSON</button>';
+    h += '<button class="btn" data-dl-json="1" type="button">Download</button>';
+    h += '<button class="btn btn-ghost" data-reset="1" type="button">Reset</button>';
+    h += '</div></div>';
+
+    h += '<nav class="step-rail" aria-label="Decision steps">';
+    DECISIONS.forEach(function (d, idx) {
+      var has = !!state.items[d.id].choice;
+      h += '<button class="step-tab' + (ui.step === idx ? ' active' : '') + (has ? ' decided' : '') + '" data-go-step="' + idx + '" type="button">';
+      h += '<span>' + esc(d.stepLabel) + '</span><span class="step-dot"></span></button>';
+    });
+    h += '<button class="step-tab' + (ui.step === 5 ? ' active' : '') + '" data-go-step="5" type="button"><span>6. Final &amp; Export</span><span class="step-dot"></span></button>';
+    h += '</nav></header>';
+
+    /* Main Focused Workspace */
+    h += '<main class="workspace">';
+
+    if (ui.step < 5) {
+      var d = DECISIONS[ui.step];
+      var rec = state.items[d.id];
+      var stLabel = rec.choice === "A" || rec.choice === "B" || rec.choice === "C"
+        ? "Picked " + rec.choice + " — " + d.options[rec.choice].label
+        : rec.choice === "blend" ? "Blend / Mix" + (rec.blend_of.length ? " (" + rec.blend_of.join("+") + ")" : "")
+        : rec.choice === "none" ? "None / Rethink" : "Undecided";
+
+      h += '<div class="ws-head"><div><h1 class="ws-title">' + (ui.step + 1) + '. ' + esc(d.title) + '</h1><p class="ws-sub">' + esc(d.subtitle) + '</p></div>';
+      h += '<span class="status-pill' + (rec.choice ? ' decided' : '') + '">' + esc(stLabel) + '</span></div>';
+
+      /* Option Pills directly above preview (for Steps 1, 2, 3, 5) */
+      if (d.id !== "visual-tone") {
+        var wfSet = WIREFRAMES[d.id];
+        h += '<div class="selector-row">';
+        ["A", "B", "C"].forEach(function (key) {
+          var opt = d.options[key];
+          var isPicked = rec.choice === key;
+          var isPrev = !rec.choice && eff(d.id) === key;
+          h += '<button class="opt-pill' + (isPicked ? ' picked' : isPrev ? ' previewing' : '') + '" data-pick-opt="' + key + '" type="button">';
+          h += '<div class="wireframe">' + wfSet[key] + '</div>';
+          h += '<div class="opt-meta"><div class="opt-head"><span class="opt-name">' + key + '. ' + esc(opt.label) + '</span>';
+          if (d.recommended === key) h += '<span class="rec-tag">Recommended</span>';
+          h += '</div><span class="opt-desc">' + esc(opt.desc) + '</span></div></button>';
+        });
+        h += '</div>';
+      }
+
+      /* Stage Bar */
+      h += '<div class="stage-bar"><div class="stage-bar-left"><span class="live-dot"></span>';
+      if (d.id === "visual-tone") {
+        h += '<span><strong>Live Side-by-Side Comparison</strong> — click any of the 3 cards below to select it</span>';
+      } else {
+        var curEff = eff(d.id);
+        h += '<span>Showing live preview of <strong>Option ' + curEff + ' (' + esc(d.options[curEff].label) + ')</strong>' + (rec.choice ? '' : ' — default preview, click A / B / C above to decide') + '</span>';
+      }
+      h += '</div><div class="seg" role="group" aria-label="Theme">';
+      h += '<button class="' + (ui.mode === "light" ? 'active' : '') + '" data-set-mode="light" type="button">Light</button>';
+      h += '<button class="' + (ui.mode === "dark" ? 'active' : '') + '" data-set-mode="dark" type="button">Dark</button>';
+      h += '</div></div>';
+
+      /* Live Interactive Preview tailored to the active step */
+      if (d.id === "visual-tone") {
+        h += renderToneSideBySide();
+      } else if (d.id === "email-preview") {
+        /* Keep Split layout so Drawer vs Inline vs Modal is crystal clear */
+        h += renderSimulatedApp({ layout: "A", previewMode: eff("email-preview"), density: "A" });
+      } else if (d.id === "chunk-density") {
+        /* Keep Split layout with no overlay blocking the chunk list */
+        var savedUid = ui.selectedEmailUid;
+        ui.selectedEmailUid = null;
+        h += renderSimulatedApp({ layout: "A", previewMode: "A", density: eff("chunk-density") });
+        ui.selectedEmailUid = savedUid;
+      } else if (d.id === "layout-shell") {
+        var savedUid2 = ui.selectedEmailUid;
+        if (eff("layout-shell") !== "C") ui.selectedEmailUid = null;
+        h += renderSimulatedApp({ layout: eff("layout-shell"), previewMode: "A", density: "A" });
+        ui.selectedEmailUid = savedUid2;
+      } else {
+        var savedUid3 = ui.selectedEmailUid;
+        ui.selectedEmailUid = null;
+        h += renderSimulatedApp({ nav: eff("credentials-nav") });
+        ui.selectedEmailUid = savedUid3;
+      }
+
+      /* Footer controls: Blend / None / Note + Prev/Next */
+      h += '<div class="decision-footer">';
+      h += '<div class="alt-controls"><div class="alt-left">';
+      h += '<button class="alt-btn' + (rec.choice === "blend" ? ' selected' : '') + '" data-pick-opt="blend" type="button">Blend / Mix</button>';
+      h += '<button class="alt-btn' + (rec.choice === "none" ? ' selected' : '') + '" data-pick-opt="none" type="button">None / Rethink</button>';
+      h += '<span style="font-size:11px;color:var(--s-muted);">Click a picked option again to reset to undecided.</span>';
+      h += '</div><div style="display:flex;gap:6px;">';
+      h += '<button class="btn" data-go-step="' + (ui.step - 1) + '" ' + (ui.step === 0 ? 'disabled' : '') + ' type="button">Prev</button>';
+      h += '<button class="btn btn-primary" data-go-step="' + (ui.step + 1) + '" type="button">' + (ui.step === 4 ? 'Next: Final &amp; Export' : 'Next Step') + '</button>';
+      h += '</div></div>';
+
+      if (rec.choice === "blend") {
+        h += '<div class="blend-box"><span>Combine options:</span>';
+        ["A", "B", "C"].forEach(function (k) {
+          var ck = rec.blend_of.indexOf(k) !== -1;
+          h += '<label><input type="checkbox" data-blend-val="' + k + '"' + (ck ? ' checked' : '') + ' /> ' + k + ' (' + esc(d.options[k].label) + ')</label>';
+        });
+        h += '</div>';
+      }
+
+      h += '<input class="note-input" data-step-note="1" type="text" value="' + esc(rec.note) + '" placeholder="Optional note for ' + esc(d.title) + '..." />';
+      h += '</div>';
+    } else {
+      /* Step 6: Combined Live Preview + Extras + Export */
+      h += '<div class="ws-head"><div><h1 class="ws-title">6. Your Combined App + v1 Extras &amp; Export</h1>';
+      h += '<p class="ws-sub">Here is your assembled mockup using all your choices so far. Check any v1 extras, add notes, and export JSON.</p></div>';
+      h += '<div class="seg"><button class="' + (ui.mode === "light" ? 'active' : '') + '" data-set-mode="light" type="button">Light</button><button class="' + (ui.mode === "dark" ? 'active' : '') + '" data-set-mode="dark" type="button">Dark</button></div></div>';
+
+      h += '<div class="summary-chips">';
+      DECISIONS.forEach(function (d, idx) {
+        var r = state.items[d.id];
+        var lbl = r.choice ? (r.choice === "A" || r.choice === "B" || r.choice === "C" ? r.choice + " (" + d.options[r.choice].label + ")" : r.choice) : "Undecided";
+        h += '<button class="sum-chip' + (r.choice ? ' ok' : '') + '" style="cursor:pointer;font-family:inherit;color:inherit;" data-go-step="' + idx + '" type="button"><strong>' + esc(d.stepLabel) + ':</strong> ' + esc(lbl) + '</button>';
+      });
+      h += '</div>';
+
+      h += renderSimulatedApp({});
+
+      h += '<div style="font-weight:700;font-size:12.5px;margin-top:4px;">Optional v1 UI Ergonomics (' + state.extras.length + ' selected)</div>';
+      h += '<div class="extras-grid">';
+      EXTRAS.forEach(function (ex) {
+        var ck = state.extras.indexOf(ex.id) !== -1;
+        h += '<label class="extra-card' + (ck ? ' checked' : '') + '"><input type="checkbox" data-extra-id="' + ex.id + '"' + (ck ? ' checked' : '') + ' /><span>' + esc(ex.label) + '</span></label>';
+      });
+      h += '</div>';
+
+      h += '<textarea class="note-input" data-overall-notes="1" rows="2" placeholder="Optional overall notes or tweaks for Round 2...">' + esc(state.overallNotes) + '</textarea>';
+
+      h += '<div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;">';
+      h += '<div style="display:flex;flex-wrap:wrap;gap:6px;">';
+      h += '<button class="btn" data-go-step="4" type="button">Prev</button>';
+      h += '<button class="btn btn-primary" data-copy-json="1" type="button">Copy JSON</button>';
+      h += '<button class="btn" data-dl-json="1" type="button">Download ui-round-1-decisions.json</button>';
+      h += '</div>';
+      h += '<span style="font-size:11.5px;font-weight:600;color:var(--s-ok);">' + esc(ui.exportMsg || "Paste copied JSON into chat or share the downloaded file.") + '</span></div>';
+
+      h += '<details class="json-box"' + (ui.jsonOpen ? ' open' : '') + ' id="jsonDetails"><summary>Live JSON Preview</summary>';
+      h += '<pre class="json-pre">' + esc(JSON.stringify(buildExport(), null, 2)) + '</pre></details>';
+    }
+
+    h += '</main>';
+    root.innerHTML = h;
+    ui.flashCounter = 0;
+  }
+
+  function copyJson() {
+    var txt = JSON.stringify(buildExport(), null, 2);
+    function ok() {
+      state.dirty = false;
+      ui.exportMsg = "Copied JSON! Paste it into chat.";
+      ui.step = 5;
+      render();
+    }
+    function fb() {
+      try {
+        var ta = document.createElement("textarea");
+        ta.value = txt; ta.setAttribute("readonly", "");
+        ta.style.position = "fixed"; ta.style.opacity = "0";
+        document.body.appendChild(ta); ta.select();
+        var res = document.execCommand("copy");
+        document.body.removeChild(ta);
+        if (res) { ok(); return; }
+      } catch (e) {}
+      ui.step = 5; ui.jsonOpen = true;
+      ui.exportMsg = "Clipboard blocked — copy from Live JSON Preview below.";
+      render();
+    }
+    if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(txt).then(ok, fb);
+    else fb();
+  }
+
+  function dlJson() {
+    var txt = JSON.stringify(buildExport(), null, 2);
+    try {
+      var blob = new Blob([txt], { type: "application/json" });
+      var url = URL.createObjectURL(blob);
+      var a = document.createElement("a");
+      a.href = url; a.download = "ui-round-1-decisions.json";
+      document.body.appendChild(a); a.click(); document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      state.dirty = false;
+      ui.exportMsg = "Downloaded ui-round-1-decisions.json";
+      ui.step = 5;
+      render();
+    } catch (e) {
+      ui.step = 5; ui.jsonOpen = true;
+      ui.exportMsg = "Download blocked — copy from Live JSON Preview below.";
+      render();
+    }
+  }
+
+  document.addEventListener("click", function (ev) {
+    var t = ev.target;
+
+    var stepBtn = t.closest("[data-go-step]");
+    if (stepBtn && !stepBtn.disabled) {
+      ui.step = parseInt(stepBtn.getAttribute("data-go-step"), 10);
+      ui.view = "queue";
+      if (ui.step === 1) {
+        /* Step 2 (Preview): auto-open an email so Drawer vs Inline vs Modal is immediately visible */
+        ui.accountId = "dad";
+        ui.selectedChunkId = "saks-promos";
+        ui.selectedEmailUid = "88402";
+      } else if (ui.step === 2) {
+        /* Step 3 (20k View): focus Saks 19,842 promos */
+        ui.accountId = "dad";
+        ui.selectedChunkId = "saks-promos";
+        ui.selectedEmailUid = null;
+      } else if (ui.step === 5) {
+        ui.selectedEmailUid = null;
+      }
+      render();
+      return;
+    }
+
+    var pickOpt = t.closest("[data-pick-opt]");
+    if (pickOpt && ui.step < 5) {
+      var d = DECISIONS[ui.step];
+      var val = pickOpt.getAttribute("data-pick-opt");
+      var rec = state.items[d.id];
+      rec.choice = (rec.choice === val) ? null : val;
+      if (rec.choice !== "blend") rec.blend_of = [];
+      if (d.id === "email-preview") ui.selectedEmailUid = "88402";
+      state.dirty = true;
+      ui.flashCounter = 1;
+      saveState();
+      render();
+      return;
+    }
+
+    var modeBtn = t.closest("[data-set-mode]");
+    if (modeBtn) { ui.mode = modeBtn.getAttribute("data-set-mode"); render(); return; }
+
+    var viewBtn = t.closest("[data-app-view]");
+    if (viewBtn) { ui.view = viewBtn.getAttribute("data-app-view"); ui.selectedEmailUid = null; render(); return; }
+
+    var chunkBtn = t.closest("[data-pick-chunk]");
+    if (chunkBtn) {
+      ui.selectedChunkId = chunkBtn.getAttribute("data-pick-chunk");
+      ui.selectedSubBucket = "all";
+      ui.selectedEmailUid = (ui.step === 1 || eff("layout-shell") === "C") ? getChunk().emails[0].uid : null;
+      render();
+      return;
+    }
+
+    var sbBtn = t.closest("[data-sub-bucket]");
+    if (sbBtn) { ui.selectedSubBucket = sbBtn.getAttribute("data-sub-bucket"); render(); return; }
+
+    if (t.closest("[data-toggle-samples]")) { ui.showSamples = !ui.showSamples; render(); return; }
+
+    var imgBtn = t.closest("[data-toggle-img]");
+    if (imgBtn) { ev.stopPropagation(); var u = imgBtn.getAttribute("data-toggle-img"); ui.loadImages[u] = !ui.loadImages[u]; render(); return; }
+
+    var exBtn = t.closest("[data-exclude]");
+    if (exBtn) { ev.stopPropagation(); var u2 = exBtn.getAttribute("data-exclude"); ui.excludedUids[u2] = !ui.excludedUids[u2]; render(); return; }
+
+    var wlBtn = t.closest("[data-whitelist]");
+    if (wlBtn) { ev.stopPropagation(); var s = wlBtn.getAttribute("data-whitelist"); ui.whitelistedSenders[s] = !ui.whitelistedSenders[s]; render(); return; }
+
+    if (t.closest("[data-close-preview]") || t.hasAttribute("data-close-bg")) {
+      ev.stopPropagation(); ui.selectedEmailUid = null; render(); return;
+    }
+
+    var navBtn = t.closest("[data-nav]");
+    if (navBtn) {
+      ev.stopPropagation();
+      var ch = getChunk();
+      if (ch && ui.selectedEmailUid) {
+        var idx = -1;
+        for (var i = 0; i < ch.emails.length; i++) if (ch.emails[i].uid === ui.selectedEmailUid) idx = i;
+        var nxt = idx + (navBtn.getAttribute("data-nav") === "next" ? 1 : -1);
+        if (nxt >= 0 && nxt < ch.emails.length) { ui.selectedEmailUid = ch.emails[nxt].uid; render(); }
+      }
+      return;
+    }
+
+    var emailRow = t.closest("[data-pick-email]");
+    if (emailRow && !t.closest("button")) {
+      var eid = emailRow.getAttribute("data-pick-email");
+      ui.selectedEmailUid = (ui.selectedEmailUid === eid && eff("email-preview") === "B") ? null : eid;
+      render();
+      return;
+    }
+
+    var appBtn = t.closest("[data-approve-chunk]");
+    if (appBtn) {
+      var cid = appBtn.getAttribute("data-approve-chunk");
+      var ch2 = getChunk();
+      if (ch2 && ch2.id === cid) {
+        ui.approvedChunks[cid] = true;
+        ui.selectedEmailUid = null;
+        var hid = "h-" + Date.now();
+        ui.history.unshift({ id: hid, accountId: ui.accountId, chunkId: cid, title: ch2.title, action: ch2.action, actionLabel: ch2.actionLabel, count: ch2.count, when: "Just now", undone: false });
+        ui.toast = { text: ch2.actionLabel + " executed (" + ch2.count.toLocaleString() + " emails).", hid: hid };
+        render();
+      }
+      return;
+    }
+
+    var undoBtn = t.closest("[data-undo-id]");
+    if (undoBtn) {
+      var uid3 = undoBtn.getAttribute("data-undo-id");
+      ui.history.forEach(function (it) {
+        if (it.id === uid3 && !it.undone) {
+          it.undone = true;
+          if (it.chunkId) delete ui.approvedChunks[it.chunkId];
+          if (ui.toast && ui.toast.hid === uid3) ui.toast = null;
+        }
+      });
+      render();
+      return;
+    }
+
+    if (t.closest("[data-save-key]")) { ui.apiKeyMsg = "Encrypted & verified"; render(); return; }
+    if (t.closest("[data-copy-json]")) { copyJson(); return; }
+    if (t.closest("[data-dl-json]")) { dlJson(); return; }
+
+    if (t.closest("[data-reset]")) {
+      if (!window.confirm("Reset all choices and notes?")) return;
+      state = defaultState();
+      try { window.localStorage.removeItem(STORAGE_KEY); } catch (e) {}
+      ui.exportMsg = "";
+      render();
+      return;
+    }
+  });
+
+  document.addEventListener("change", function (ev) {
+    var t = ev.target;
+    if (t.hasAttribute("data-acct-select")) {
+      ui.accountId = t.value;
+      ui.selectedSubBucket = "all";
+      var list = getChunks();
+      ui.selectedChunkId = list.length ? list[0].id : null;
+      ui.selectedEmailUid = null;
+      render();
+      return;
+    }
+    if (t.hasAttribute("data-blend-val") && ui.step < 5) {
+      var d = DECISIONS[ui.step];
+      var v = t.getAttribute("data-blend-val");
+      var arr = state.items[d.id].blend_of;
+      var i = arr.indexOf(v);
+      if (t.checked && i === -1) arr.push(v);
+      if (!t.checked && i !== -1) arr.splice(i, 1);
+      arr.sort();
+      state.dirty = true;
+      saveState();
+      render();
+      return;
+    }
+    if (t.hasAttribute("data-extra-id")) {
+      var id = t.getAttribute("data-extra-id");
+      var idx = state.extras.indexOf(id);
+      if (t.checked && idx === -1) state.extras.push(id);
+      if (!t.checked && idx !== -1) state.extras.splice(idx, 1);
+      state.dirty = true;
+      saveState();
+      render();
+      return;
+    }
+  });
+
+  document.addEventListener("input", function (ev) {
+    var t = ev.target;
+    if (t.hasAttribute("data-step-note") && ui.step < 5) {
+      state.items[DECISIONS[ui.step].id].note = t.value;
+      state.dirty = true;
+      saveState();
+      return;
+    }
+    if (t.hasAttribute("data-overall-notes")) {
+      state.overallNotes = t.value;
+      state.dirty = true;
+      saveState();
+      var pre = document.querySelector(".json-pre");
+      if (pre) pre.textContent = JSON.stringify(buildExport(), null, 2);
+      return;
+    }
+    if (t.hasAttribute("data-table-filter")) {
+      ui.tableFilter = t.value;
+      render();
+      var inp = document.querySelector("[data-table-filter]");
+      if (inp) { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); }
+    }
+  });
+
+  document.addEventListener("keydown", function (ev) {
+    if (ev.key === "Escape" && ui.selectedEmailUid) {
+      ui.selectedEmailUid = null;
+      render();
+    }
+  });
+
+  window.addEventListener("beforeunload", function (ev) {
+    if (state.dirty) { ev.preventDefault(); ev.returnValue = ""; }
+  });
+
+  render();
+})();
+</script>
+</body>
+</html>

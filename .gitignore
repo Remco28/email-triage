@@ -1,0 +1,21 @@
+# Dependencies & build output
+node_modules/
+dist/
+coverage/
+
+# Local databases & runtime data
+*.db
+*.db-wal
+*.db-shm
+.env
+.env.*
+
+# OS / editor artifacts
+.DS_Store
+Thumbs.db
+
+# Machine-local Agent Office setup (never committed)
+AGENTS.md
+CLAUDE.md
+.agents/
+.claude/

@@ -1,0 +1,30 @@
+{
+  "name": "email-triage",
+  "version": "0.1.0",
+  "description": "Local-first, agent-operated, human-approved email triage utility with MCP server, guardrailed IMAP engine, and Paper & Carbon Ink review UI.",
+  "type": "module",
+  "bin": {
+    "email-triage": "./src/cli.ts",
+    "email-triage-mcp": "./src/mcp/stdio-bridge.ts"
+  },
+  "scripts": {
+    "dev": "bun run build:ui && bun run src/cli.ts serve",
+    "start": "bun run src/cli.ts serve",
+    "mcp": "bun run src/mcp/stdio-bridge.ts",
+    "build:ui": "bun build src/ui/app.ts --outdir dist/ui --target browser --minify",
+    "build": "bun run build:ui && bun build src/cli.ts --outdir dist --target bun",
+    "typecheck": "bunx tsc --noEmit",
+    "test": "bun test"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.25.0",
+    "imapflow": "^1.0.191",
+    "mailparser": "^3.7.4",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/bun": "latest",
+    "@types/mailparser": "^3.4.6",
+    "typescript": "^5.8.0"
+  }
+}

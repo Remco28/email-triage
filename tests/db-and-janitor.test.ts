@@ -1,0 +1,240 @@
+import { describe, expect, test } from "bun:test";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { EphemeralJanitor } from "../src/db/janitor.ts";
+import { computeThreadKey, TriageRepository } from "../src/db/repository.ts";
+import { openDatabase } from "../src/db/schema.ts";
+import { EncryptedVaultStore } from "../src/platform/vault-local.ts";
+import { resolveAppPaths } from "../src/shared/paths.ts";
+
+describe("Milestone 1: SQLite Staging Layer, Janitor & Encrypted Vault", () => {
+  test("janitor purges expired ephemeral bodies automatically while preserving sender_rules", () => {
+    const dir = mkdtempSync(join(tmpdir(), "email-triage-m1-"));
+    try {
+      const db = openDatabase(join(dir, "staging.db"));
+      const repo = new TriageRepository(db);
+      const janitor = new EphemeralJanitor(repo, 60_000);
+
+      // Verify WAL mode
+      const mode = db.query("PRAGMA journal_mode;").get() as {
+        journal_mode: string;
+      };
+      expect(mode.journal_mode.toLowerCase()).toBe("wal");
+
+      const acct = repo.createAccount({
+        label: "Test Gmail",
+        imap_host: "imap.gmail.com",
+        imap_port: 993,
+        username: "frank@gmail.com",
+        secret_ref: "imap_account_test",
+      });
+
+      repo.addSenderRule({
+        account_id: acct.id,
+        pattern: "orders@rei.com",
+        rule_type: "whitelist",
+        created_by: "user",
+      });
+
+      // Insert one expired body and one fresh body
+      const past = new Date(Date.now() - 10_000).toISOString();
+      const future = new Date(Date.now() + 60 * 60_000).toISOString();
+
+      repo.upsertEphemeralBody({
+        account_id: acct.id,
+        folder: "INBOX",
+        uid: 101,
+        plain_snippet: "Expired promo snippet",
+        sanitized_html: "<p>Expired</p>",
+        blocked_image_count: 1,
+        ttl_minutes: 1,
+        expires_at: past,
+      });
+
+      repo.upsertEphemeralBody({
+        account_id: acct.id,
+        folder: "INBOX",
+        uid: 102,
+        plain_snippet: "Active snippet",
+        sanitized_html: "<p>Active</p>",
+        blocked_image_count: 0,
+        ttl_minutes: 60,
+        expires_at: future,
+      });
+
+      const purged = janitor.runOnce();
+      expect(purged).toBe(1);
+      expect(repo.getEphemeralBody(acct.id, "INBOX", 101)).toBeNull();
+      expect(repo.getEphemeralBody(acct.id, "INBOX", 102)?.plain_snippet).toBe(
+        "Active snippet"
+      );
+
+      // Sender rules must survive janitor purge
+      const rules = repo.listSenderRules(acct.id);
+      expect(rules).toHaveLength(1);
+      expect(rules[0]!.pattern).toBe("orders@rei.com");
+
+      db.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("reconstructs full conversation threads across Inbox and Sent via RFC 5322 headers", () => {
+    const dir = mkdtempSync(join(tmpdir(), "email-triage-thread-"));
+    try {
+      const db = openDatabase(join(dir, "staging.db"));
+      const repo = new TriageRepository(db);
+      const acct = repo.createAccount({
+        label: "Workspace",
+        imap_host: "imap.gmail.com",
+        imap_port: 993,
+        username: "frank@company.com",
+        secret_ref: "imap_ws",
+      });
+
+      repo.upsertMessages([
+        {
+          account_id: acct.id,
+          folder: "INBOX",
+          uid: 1,
+          uidvalidity: 500,
+          gm_thrid: null,
+          gm_msgid: null,
+          gm_labels: [],
+          thread_key: computeThreadKey({
+            message_id: "<msg-1@vendor.com>",
+            subject: "Quick question about your order",
+          }),
+          message_id: "<msg-1@vendor.com>",
+          in_reply_to: null,
+          references: [],
+          is_from_self: false,
+          sender_address: "alice@vendor.com",
+          sender_domain: "vendor.com",
+          to_addresses: ["frank@company.com"],
+          cc_addresses: [],
+          subject: "Quick question about your order",
+          sent_at: "2026-12-01T10:00:00.000Z",
+          size_bytes: 2048,
+          flags: [],
+          has_list_unsubscribe: false,
+          triage_status: "unprocessed",
+          decision_score: null,
+          decision_tier: null,
+          decision_reason: null,
+          staged_at: null,
+        },
+        {
+          account_id: acct.id,
+          folder: "[Gmail]/Sent Mail",
+          uid: 10,
+          uidvalidity: 501,
+          gm_thrid: null,
+          gm_msgid: null,
+          gm_labels: [],
+          thread_key: computeThreadKey({
+            in_reply_to: "<msg-1@vendor.com>",
+            references: ["<msg-1@vendor.com>"],
+            message_id: "<msg-2@company.com>",
+            subject: "Re: Quick question about your order",
+          }),
+          message_id: "<msg-2@company.com>",
+          in_reply_to: "<msg-1@vendor.com>",
+          references: ["<msg-1@vendor.com>"],
+          is_from_self: true,
+          sender_address: "frank@company.com",
+          sender_domain: "company.com",
+          to_addresses: ["alice@vendor.com"],
+          cc_addresses: [],
+          subject: "Re: Quick question about your order",
+          sent_at: "2026-12-01T11:00:00.000Z",
+          size_bytes: 1800,
+          flags: ["\\Seen"],
+          has_list_unsubscribe: false,
+          triage_status: "unprocessed",
+          decision_score: null,
+          decision_tier: null,
+          decision_reason: null,
+          staged_at: null,
+        },
+        {
+          account_id: acct.id,
+          folder: "INBOX",
+          uid: 2,
+          uidvalidity: 500,
+          gm_thrid: null,
+          gm_msgid: null,
+          gm_labels: [],
+          thread_key: computeThreadKey({
+            in_reply_to: "<msg-2@company.com>",
+            references: ["<msg-1@vendor.com>", "<msg-2@company.com>"],
+            message_id: "<msg-3@vendor.com>",
+            subject: "Automated Survey: How did we do?",
+          }),
+          message_id: "<msg-3@vendor.com>",
+          in_reply_to: "<msg-2@company.com>",
+          references: ["<msg-1@vendor.com>", "<msg-2@company.com>"],
+          is_from_self: false,
+          sender_address: "noreply@vendor.com",
+          sender_domain: "vendor.com",
+          to_addresses: ["frank@company.com"],
+          cc_addresses: [],
+          subject: "Automated Survey: How did we do?",
+          sent_at: "2026-12-02T09:00:00.000Z",
+          size_bytes: 4000,
+          flags: [],
+          has_list_unsubscribe: true,
+          triage_status: "unprocessed",
+          decision_score: null,
+          decision_tier: null,
+          decision_reason: null,
+          staged_at: null,
+        },
+      ]);
+
+      const topMsg = repo.getMessage(acct.id, "INBOX", 2)!;
+      const history = repo.inspectThreadHistory(acct.id, topMsg.thread_key);
+      expect(history.message_count).toBe(3);
+      expect(history.has_user_reply).toBe(true);
+
+      // Attempting to stage the automated top message for Trash must be blocked by thread protection!
+      const staged = repo.stageActionBatch({
+        account_id: acct.id,
+        title: "Attempted Trash on Replied Thread",
+        action_type: "trash",
+        summary_reason: "Test",
+        items: [{ uid: 2, confidence: 0.99, reason: "Looks automated on top" }],
+      });
+      expect(staged.staged_count).toBe(0);
+      expect(staged.skipped_replied_trash_count).toBe(1);
+
+      db.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("encrypted vault stores credentials as AES-256-GCM ciphertext (never plaintext)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "email-triage-vault-"));
+    try {
+      const paths = resolveAppPaths(dir);
+      const vault = new EncryptedVaultStore(paths);
+
+      const secret = "super-secret-app-password-1234";
+      await vault.set("imap_account_1", secret);
+
+      const rawDisk = readFileSync(paths.vaultPath, "utf8");
+      expect(rawDisk.includes(secret)).toBe(false);
+
+      const decrypted = await vault.get("imap_account_1");
+      expect(decrypted).toBe(secret);
+
+      await vault.delete("imap_account_1");
+      expect(await vault.get("imap_account_1")).toBeNull();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

@@ -1,0 +1,45 @@
+# Email Triage
+
+Local-first, agent-operated, human-approved email cleanup utility for Gmail, Google Workspace, and standard IMAP accounts.
+
+## Core Principles
+
+- **Agent-Operated, Human-Approved:** AI agents (T3 Code, Claude Code, Codex, Antigravity) discover, cluster, evaluate, and stage named action batches over MCP. **Direct IMAP deletion is omitted from the MCP surface** — only your click in the local Review UI executes `trash`, `archive`, `label`, `label_and_archive`, or `undo`.
+- **Token-Efficient 3-Tier Funnel:**
+  1. **Tier 0 (Header-Only):** Server-side IMAP `SEARCH` + header-only sync (`X-GM-THRID` + RFC 5322 threading headers) across Inbox and Sent.
+  2. **Tier 1 (Daemon-Run Google Decisions API):** Agent authors custom rubrics for your goal; the local daemon fetches bounded bodies into `ephemeral_bodies` (with TTL) and scores them in parallel via `gemini-decision-2` (`$0.10 / 1M` input tokens, `$0` output) without spending agent context.
+  3. **Tier 2 (Agent Escalation):** Only borderline / low-certainty emails are read by the CLI agent.
+  4. **Tier 3 (Human Review UI):** Paper & Carbon Ink 3-pane workspace with Compact Searchable Table, stylized certainty meters, permanent reading preview (trackers blocked by default), and one-click Undo.
+- **100% UI-Managed Encrypted Credentials:** Enter IMAP App Passwords and your optional Google Decisions API key directly in **Accounts & Keys**. Secrets are encrypted via Windows DPAPI on Windows, `libsecret` on desktop Linux, or AES-256-GCM local vault on WSL2/headless Linux.
+
+## Quickstart
+
+```bash
+bun install
+bun run build:ui
+bun run src/cli.ts serve --open
+```
+
+1. Open **Accounts & Keys** in the browser UI (`http://127.0.0.1:4820`) and add a Gmail / Google Workspace account using a 16-character Google App Password (`myaccount.google.com/apppasswords` with 2-Step Verification enabled).
+2. Optionally add a Google Decisions API key in **Accounts & Keys** for fast Tier-1 bulk verification.
+3. Open **Connect Agent (MCP)** in the UI and copy the setup snippet for **T3 Code**, **Claude Code**, **Codex**, or **Antigravity**.
+
+## Verification & Tests
+
+```bash
+bun run typecheck
+bun test
+```
+
+## What the Installer Changes (Clean-Install Footprint)
+
+Every installer records every file it writes into `install-ledger.json` and removes only what it created. User data (`staging.db`, encrypted secrets) is preserved by default unless `--purge-data` / `-PurgeData` is passed.
+
+| Platform | Change Made by Installer | Kind | Undone By |
+| :--- | :--- | :--- | :--- |
+| **Linux / WSL2** (`scripts/install-linux.sh`) | Creates `~/.local/bin/email-triage` and `~/.local/bin/email-triage-mcp` shims | Installed files | `scripts/uninstall-linux.sh` (reads ledger, removes shims) |
+| **Linux / WSL2** | Writes `~/.config/email-triage/install-ledger.json` | Ledger | `scripts/uninstall-linux.sh` |
+| **Windows** (`scripts/install-windows.ps1`) | Creates `%LOCALAPPDATA%\EmailTriage\bin\email-triage.cmd` and `email-triage-mcp.cmd` | Installed files | `scripts/uninstall-windows.ps1` |
+| **Windows** | Creates user Start Menu shortcut `Email Triage.lnk` launching `scripts/tray-windows.ps1` (skipped with `-NoStartMenu`) | User shortcut | `scripts/uninstall-windows.ps1` |
+| **Windows** | Writes `%LOCALAPPDATA%\EmailTriage\install-ledger.json` | Ledger | `scripts/uninstall-windows.ps1` |
+| **Runtime (All OS)** | Creates `staging.db` (ephemeral SQLite cache) and encrypted credential store in OS data/config directory | User data | Preserved on uninstall; removed only with `--purge-data` / `-PurgeData` |

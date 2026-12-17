@@ -1,0 +1,1481 @@
+interface FolderState {
+  folder: string;
+  uidvalidity: number;
+  total_messages: number;
+  unseen_messages: number;
+}
+
+interface SyncMetrics {
+  bytes_downloaded: number;
+  headers_fetched: number;
+  bodies_fetched: number;
+  decisions_calls: number;
+  decisions_input_tokens: number;
+  decisions_cost_usd: number;
+}
+
+interface AccountInfo {
+  id: string;
+  label: string;
+  imap_host: string;
+  imap_port: number;
+  username: string;
+  provider_kind: string;
+  trash_folder: string | null;
+  sent_folder: string | null;
+  archive_folder: string | null;
+  last_connected_at: string | null;
+  active_connections?: number;
+  folders: FolderState[];
+  today_metrics: SyncMetrics;
+}
+
+interface BatchItem {
+  batch_id: string;
+  account_id: string;
+  folder: string;
+  uid: number;
+  uidvalidity: number;
+  confidence: number;
+  tier: string;
+  category: string;
+  reason: string;
+  excluded: boolean;
+  execution_state: string;
+  subject: string;
+  sender_address: string;
+  sender_domain: string;
+  sent_at: string;
+  size_bytes: number;
+  thread_key: string;
+  has_user_reply: boolean;
+  thread_message_count: number;
+  has_cached_body: boolean;
+  plain_snippet?: string;
+  sanitized_html?: string;
+  blocked_image_count?: number;
+}
+
+interface BatchDetail {
+  id: string;
+  account_id: string;
+  title: string;
+  action_type: "trash" | "archive" | "label" | "label_and_archive";
+  target_label: string | null;
+  summary_reason: string;
+  status: "pending" | "executed" | "undone" | "dismissed";
+  created_at: string;
+  executed_at: string | null;
+  undone_at: string | null;
+  total_count: number;
+  active_count: number;
+  excluded_count: number;
+  high_certainty_count: number;
+  escalated_count: number;
+  replied_thread_count: number;
+  primary_sender: string;
+  uidvalidity_verified: boolean;
+  items: BatchItem[];
+}
+
+interface SenderRule {
+  id: number;
+  account_id: string | null;
+  pattern: string;
+  rule_type: string;
+  note: string;
+  created_by: string;
+  created_at: string;
+}
+
+interface McpActivity {
+  id: number;
+  client_name: string;
+  tool_name: string;
+  summary: string;
+  created_at: string;
+}
+
+interface HealthData {
+  version: string;
+  daemon_url: string;
+  secret_backend: string;
+  active_imap_connections: number;
+  decisions_api_configured: boolean;
+  decisions_api_masked: string | null;
+  bandwidth_warn_bytes: number;
+  bandwidth_pause_bytes: number;
+  mcp_activity: McpActivity[];
+  platform: string;
+  is_wsl: boolean;
+}
+
+type TabName = "queue" | "mcp" | "accounts" | "history";
+type McpClientKey = "t3" | "claude" | "codex" | "antigravity";
+
+interface AppState {
+  tab: TabName;
+  theme: "light" | "dark";
+  health: HealthData | null;
+  accounts: AccountInfo[];
+  selectedAccountId: string | null;
+  batches: BatchDetail[];
+  selectedBatchId: string | null;
+  selectedItemUid: number | null;
+  searchQuery: string;
+  rules: SenderRule[];
+  loadExternalImages: Record<string, boolean>;
+  loadingPreviewUid: number | null;
+  mcpClient: McpClientKey;
+  mcpCopied: boolean;
+  busyBatchId: string | null;
+  toast: { text: string; undoBatchId?: string } | null;
+  accountFormMsg: { type: "ok" | "error"; text: string } | null;
+  apiKeyMsg: { type: "ok" | "error"; text: string } | null;
+  addingAccount: boolean;
+  savingApiKey: boolean;
+}
+
+const prefersDark =
+  typeof window !== "undefined" &&
+  window.matchMedia?.("(prefers-color-scheme: dark)").matches;
+
+const state: AppState = {
+  tab: "queue",
+  theme:
+    (localStorage.getItem("email-triage:theme") as "light" | "dark" | null) ??
+    (prefersDark ? "dark" : "light"),
+  health: null,
+  accounts: [],
+  selectedAccountId: null,
+  batches: [],
+  selectedBatchId: null,
+  selectedItemUid: null,
+  searchQuery: "",
+  rules: [],
+  loadExternalImages: {},
+  loadingPreviewUid: null,
+  mcpClient: "t3",
+  mcpCopied: false,
+  busyBatchId: null,
+  toast: null,
+  accountFormMsg: null,
+  apiKeyMsg: null,
+  addingAccount: false,
+  savingApiKey: false,
+};
+
+function applyTheme(): void {
+  document.documentElement.setAttribute("data-theme", state.theme);
+}
+
+function esc(value: unknown): string {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function formatDateShort(iso: string): string {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso.slice(0, 10);
+  return d.toLocaleDateString(undefined, { month: "short", day: "2-digit" });
+}
+
+function formatRelative(iso: string): string {
+  const diffSec = Math.max(
+    0,
+    Math.round((Date.now() - new Date(iso).getTime()) / 1000)
+  );
+  if (diffSec < 60) return `${diffSec}s ago`;
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;
+  return `${Math.floor(diffSec / 3600)}h ago`;
+}
+
+function actionLabel(batch: BatchDetail): string {
+  switch (batch.action_type) {
+    case "trash":
+      return "Trash";
+    case "archive":
+      return "Archive";
+    case "label":
+      return `Label: ${batch.target_label || "Triaged"}`;
+    case "label_and_archive":
+      return `Label: ${batch.target_label || "Triaged"} + Archive`;
+  }
+}
+
+function actionVerb(batch: BatchDetail, acct: AccountInfo | null): string {
+  const n = batch.active_count.toLocaleString();
+  const trashName = acct?.trash_folder || "[Gmail]/Trash";
+  switch (batch.action_type) {
+    case "trash":
+      return `Move ${n} message${batch.active_count === 1 ? "" : "s"} to ${trashName}`;
+    case "archive":
+      return `Archive ${n} message${batch.active_count === 1 ? "" : "s"}`;
+    case "label":
+      return `Apply label '${batch.target_label || "Triaged"}' to ${n}`;
+    case "label_and_archive":
+      return `Label '${batch.target_label || "Triaged"}' and Archive ${n}`;
+  }
+}
+
+function actionClass(type: BatchDetail["action_type"]): string {
+  if (type === "trash") return "op-trash";
+  if (type === "archive") return "op-archive";
+  return "op-label";
+}
+
+function getMcpSnippets(daemonUrl: string): Record<
+  McpClientKey,
+  { label: string; hint: string; code: string }
+> {
+  return {
+    t3: {
+      label: "T3 Code",
+      hint: "Add via T3 Code Settings > MCP Servers (or ask an agent to register it):",
+      code: JSON.stringify(
+        {
+          mcpServers: {
+            "email-triage": {
+              command: "bun",
+              args: [
+                "run",
+                "email-triage-mcp",
+                "--connect",
+                daemonUrl,
+                "--client",
+                "T3 Code",
+              ],
+            },
+          },
+        },
+        null,
+        2
+      ),
+    },
+    claude: {
+      label: "Claude Code",
+      hint: "Run once in your terminal to register the local stdio bridge:",
+      code: `claude mcp add email-triage -- email-triage-mcp --connect ${daemonUrl} --client "Claude Code"`,
+    },
+    codex: {
+      label: "Codex CLI",
+      hint: "Add to ~/.codex/config.toml:",
+      code: `[mcp_servers.email_triage]\ncommand = "email-triage-mcp"\nargs = ["--connect", "${daemonUrl}", "--client", "Codex CLI"]`,
+    },
+    antigravity: {
+      label: "Antigravity CLI",
+      hint: "Add to your Antigravity MCP servers config:",
+      code: JSON.stringify(
+        {
+          mcpServers: {
+            "email-triage": {
+              command: "email-triage-mcp",
+              args: ["--connect", daemonUrl, "--client", "Antigravity"],
+            },
+          },
+        },
+        null,
+        2
+      ),
+    },
+  };
+}
+
+async function api<T>(
+  path: string,
+  init?: RequestInit
+): Promise<{ ok: boolean; error?: string } & T> {
+  const res = await fetch(path, {
+    ...init,
+    headers: {
+      "content-type": "application/json",
+      ...(init?.headers ?? {}),
+    },
+  });
+  return (await res.json()) as { ok: boolean; error?: string } & T;
+}
+
+async function refreshAll(): Promise<void> {
+  const [healthRes, acctRes, batchRes, ruleRes] = await Promise.all([
+    api<HealthData>("/api/health"),
+    api<{ accounts: AccountInfo[] }>("/api/accounts"),
+    api<{ batches: BatchDetail[] }>("/api/batches"),
+    api<{ rules: SenderRule[] }>("/api/rules"),
+  ]);
+
+  if (healthRes.ok) state.health = healthRes;
+  if (acctRes.ok) {
+    state.accounts = acctRes.accounts;
+    if (
+      !state.selectedAccountId ||
+      !state.accounts.some((a) => a.id === state.selectedAccountId)
+    ) {
+      state.selectedAccountId = state.accounts[0]?.id ?? null;
+    }
+  }
+  if (batchRes.ok) {
+    state.batches = batchRes.batches;
+  }
+  if (ruleRes.ok) {
+    state.rules = ruleRes.rules;
+  }
+
+  ensureValidSelections();
+  render();
+}
+
+function getSelectedAccount(): AccountInfo | null {
+  return (
+    state.accounts.find((a) => a.id === state.selectedAccountId) ??
+    state.accounts[0] ??
+    null
+  );
+}
+
+function getPendingBatches(): BatchDetail[] {
+  const acct = getSelectedAccount();
+  return state.batches.filter(
+    (b) =>
+      b.status === "pending" && (!acct || b.account_id === acct.id)
+  );
+}
+
+function getHistoryBatches(): BatchDetail[] {
+  const acct = getSelectedAccount();
+  return state.batches.filter(
+    (b) =>
+      (b.status === "executed" || b.status === "undone") &&
+      (!acct || b.account_id === acct.id)
+  );
+}
+
+function getSelectedBatch(): BatchDetail | null {
+  const pending = getPendingBatches();
+  if (pending.length === 0) return null;
+  return (
+    pending.find((b) => b.id === state.selectedBatchId) ?? pending[0] ?? null
+  );
+}
+
+function getFilteredItems(batch: BatchDetail | null): BatchItem[] {
+  if (!batch) return [];
+  const q = state.searchQuery.trim().toLowerCase();
+  if (!q) return batch.items;
+  return batch.items.filter(
+    (it) =>
+      it.subject.toLowerCase().includes(q) ||
+      it.sender_address.toLowerCase().includes(q) ||
+      it.reason.toLowerCase().includes(q) ||
+      it.tier.toLowerCase().includes(q)
+  );
+}
+
+function ensureValidSelections(): void {
+  const batch = getSelectedBatch();
+  state.selectedBatchId = batch?.id ?? null;
+  if (!batch) {
+    state.selectedItemUid = null;
+    return;
+  }
+  const rows = getFilteredItems(batch);
+  if (!rows.some((r) => r.uid === state.selectedItemUid)) {
+    state.selectedItemUid = rows[0]?.uid ?? null;
+  }
+}
+
+function buildIframeSrcdoc(item: BatchItem, loadImages: boolean): string {
+  let html = item.sanitized_html ?? "";
+  if (loadImages) {
+    html = html.replace(/\bdata-blocked-src=/gi, "src=");
+  }
+  return `<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8" />
+<style>
+  body {
+    margin: 0;
+    padding: 14px 16px;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    font-size: 13px;
+    line-height: 1.55;
+    color: #141416;
+    background: #ffffff;
+    word-wrap: break-word;
+  }
+  img { max-width: 100%; height: auto; }
+  a { color: #1d4ed8; }
+</style>
+</head>
+<body>${html || `<pre style="white-space:pre-wrap;font-family:inherit;margin:0">${esc(item.plain_snippet || "No preview body loaded.")}</pre>`}</body>
+</html>`;
+}
+
+function renderStatsStrip(acct: AccountInfo | null): string {
+  const inboxFolder = acct?.folders.find(
+    (f) => f.folder.toUpperCase() === "INBOX"
+  );
+  const inboxCount = inboxFolder
+    ? inboxFolder.total_messages.toLocaleString()
+    : "—";
+  const bytesUsed = acct?.today_metrics.bytes_downloaded ?? 0;
+  const warnBytes = state.health?.bandwidth_warn_bytes ?? 500 * 1024 * 1024;
+  const pauseBytes = state.health?.bandwidth_pause_bytes ?? 1500 * 1024 * 1024;
+  const bwCls =
+    bytesUsed >= pauseBytes ? "danger" : bytesUsed >= warnBytes ? "warn" : "";
+  const apiCost = acct?.today_metrics.decisions_cost_usd ?? 0;
+
+  const latestMcp = state.health?.mcp_activity?.[0];
+  const mcpText = latestMcp
+    ? `MCP active (${latestMcp.client_name}, ${formatRelative(latestMcp.created_at)})`
+    : "MCP ready (awaiting agent)";
+
+  const activeConns = state.health?.active_imap_connections ?? 0;
+
+  return `<div class="stats-strip">
+    <div class="stats-group">
+      <span class="stat-item"><span class="stat-label">Inbox</span><span class="stat-value">${esc(inboxCount)}</span></span>
+      <span class="stat-item"><span class="stat-label">24h IMAP</span><span class="stat-value ${bwCls}">${formatBytes(bytesUsed)} / 1,500 MB</span></span>
+      <span class="stat-item"><span class="stat-label">Decisions API</span><span class="stat-value">$${apiCost.toFixed(4)}</span></span>
+    </div>
+    <div class="stats-group">
+      <span class="${latestMcp ? "status-ok" : "status-muted"}">${esc(mcpText)}</span>
+      <span class="status-muted">${activeConns} IMAP conn | UIDVALIDITY guarded</span>
+    </div>
+  </div>`;
+}
+
+function renderPreviewPane(batch: BatchDetail, item: BatchItem | null): string {
+  if (!item) {
+    return `<aside class="preview-pane">
+      <div class="empty-state">
+        <h3>No message selected</h3>
+        <p>Select any row in the table (or press J / K) to inspect its preview.</p>
+      </div>
+    </aside>`;
+  }
+
+  const key = `${item.folder}:${item.uid}`;
+  const loadImgs = Boolean(state.loadExternalImages[key]);
+  const pct = Math.round(item.confidence * 100);
+  const tierLabel =
+    item.tier === "tier2_agent"
+      ? "Tier 2 Agent"
+      : item.tier === "rule"
+        ? "Rule"
+        : "Tier 1 Decisions";
+
+  const srcdoc = item.has_cached_body
+    ? buildIframeSrcdoc(item, loadImgs)
+    : "";
+
+  return `<aside class="preview-pane">
+    <div class="preview-header">
+      <h3 class="preview-subject">${esc(item.subject)}</h3>
+      <div class="preview-meta">
+        <span>From: <strong>${esc(item.sender_address)}</strong></span>
+        <span>${esc(formatDateShort(item.sent_at))} | UID ${item.uid} | ${item.thread_message_count} msg thread${item.has_user_reply ? " (User reply detected)" : " (0 user replies)"}</span>
+      </div>
+      <div class="preview-actions">
+        <button class="btn btn-sm" data-exclude-item="${item.uid}" data-folder="${esc(item.folder)}" data-excluded="${item.excluded ? "0" : "1"}" type="button">
+          ${item.excluded ? "Restore to batch" : "Exclude (Keep)"}
+        </button>
+        <button class="btn btn-sm" data-whitelist-sender="${esc(item.sender_address)}" type="button">
+          Whitelist sender
+        </button>
+      </div>
+    </div>
+
+    <div class="preview-reason">
+      <strong>Classification (${pct}%, ${esc(tierLabel)}):</strong> ${esc(item.reason || "No explanation provided.")}
+    </div>
+
+    ${
+      item.has_cached_body
+        ? `${
+            (item.blocked_image_count ?? 0) > 0
+              ? `<div class="tracker-banner">
+                  <span>${
+                    loadImgs
+                      ? "External images loaded for this preview."
+                      : `${item.blocked_image_count} external image(s) and trackers blocked.`
+                  }</span>
+                  <button class="btn btn-sm" data-toggle-images="${esc(key)}" type="button">
+                    ${loadImgs ? "Block images" : "Load images"}
+                  </button>
+                </div>`
+              : ""
+          }
+          <div class="preview-frame-wrap">
+            <iframe class="preview-iframe" sandbox="" srcdoc="${esc(srcdoc)}" title="Sanitized email preview"></iframe>
+          </div>`
+        : `<div class="empty-state" style="padding:28px 16px;border:1px dashed var(--border-strong);background:var(--bg);">
+            <p style="margin:0;">Body not downloaded yet (header-only pass).</p>
+            <button class="btn btn-sm btn-solid" data-fetch-preview="${item.uid}" data-folder="${esc(item.folder)}" ${state.loadingPreviewUid === item.uid ? "disabled" : ""} type="button">
+              ${state.loadingPreviewUid === item.uid ? "Fetching body..." : "Fetch ephemeral preview"}
+            </button>
+          </div>`
+    }
+  </aside>`;
+}
+
+function renderQueueView(acct: AccountInfo | null): string {
+  if (state.accounts.length === 0) {
+    return `<div class="page-view">
+      <div class="empty-state" style="border:1px solid var(--border);background:var(--pane);">
+        <h3>Connect your first Gmail or Google Workspace account</h3>
+        <p style="max-width:480px;margin:0;">Add an IMAP account with a 16-character Google App Password in <strong>Accounts &amp; Keys</strong>, then connect T3 Code or your CLI agent via the <strong>Connect Agent (MCP)</strong> tab.</p>
+        <button class="btn btn-solid" data-nav="accounts" type="button">Open Accounts &amp; Keys</button>
+      </div>
+    </div>`;
+  }
+
+  const pending = getPendingBatches();
+  const batch = getSelectedBatch();
+
+  if (pending.length === 0 || !batch) {
+    return `<div class="page-view">
+      <div class="empty-state" style="border:1px solid var(--border);background:var(--pane);">
+        <h3>No batches awaiting approval${acct ? ` for ${esc(acct.label)}` : ""}</h3>
+        <p style="max-width:520px;margin:0;">Ask your agent in T3 Code to inspect your inbox and stage batches for review. Staged batches appear here live as soon as the agent creates them.</p>
+        <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:6px;">
+          <button class="btn btn-solid" data-nav="mcp" type="button">Connect Agent (MCP) instructions</button>
+          <button class="btn" data-nav="history" type="button">View History &amp; Undo</button>
+        </div>
+      </div>
+    </div>`;
+  }
+
+  const rows = getFilteredItems(batch);
+  const selectedItem =
+    rows.find((r) => r.uid === state.selectedItemUid) ?? rows[0] ?? null;
+
+  const highPct =
+    batch.total_count > 0
+      ? Math.round((batch.high_certainty_count / batch.total_count) * 1000) / 10
+      : 100;
+  const midPct = Math.max(0, Math.round((100 - highPct) * 10) / 10);
+  const isBusy = state.busyBatchId === batch.id;
+
+  return `<div class="workspace-3pane">
+    <aside class="chunk-rail">
+      <div class="rail-header">
+        <span>Staged batches</span>
+        <span>${pending.length}</span>
+      </div>
+      ${pending
+        .map((b) => {
+          const bHigh =
+            b.total_count > 0
+              ? Math.round((b.high_certainty_count / b.total_count) * 100)
+              : 100;
+          return `<button class="chunk-item${b.id === batch.id ? " active" : ""}" data-select-batch="${esc(b.id)}" type="button">
+            <div class="chunk-item-top">
+              <span class="chunk-title">${esc(b.title)}</span>
+              <span class="chunk-count">${b.active_count.toLocaleString()}</span>
+            </div>
+            <div class="chunk-meta">
+              <span class="${actionClass(b.action_type)}">${esc(actionLabel(b))}</span>
+              <span>${bHigh}% high</span>
+            </div>
+          </button>`;
+        })
+        .join("")}
+    </aside>
+
+    <main class="center-pane">
+      <section class="batch-header">
+        <div class="batch-header-top">
+          <div>
+            <h2 class="batch-h2">${esc(batch.title)}</h2>
+            <div class="batch-sub">${esc(batch.primary_sender)} | ${batch.active_count.toLocaleString()} active${batch.excluded_count > 0 ? ` (${batch.excluded_count} excluded)` : ""}</div>
+          </div>
+          <span class="${actionClass(batch.action_type)}" style="font-size:13px;">${esc(actionLabel(batch))}</span>
+        </div>
+
+        <div class="invariants-row">
+          <span>Safety checks: <strong class="${batch.uidvalidity_verified ? "" : "warn-strong"}">${batch.uidvalidity_verified ? "UIDVALIDITY verified" : "UIDVALIDITY mismatch detected"}</strong></span>
+          <span><strong class="${batch.replied_thread_count > 0 ? "warn-strong" : ""}">${batch.replied_thread_count} replied thread${batch.replied_thread_count === 1 ? "" : "s"}</strong></span>
+          <span><strong>Reversible via Undo</strong></span>
+        </div>
+
+        <div class="assessment-block">
+          <strong>Agent assessment:</strong> ${esc(batch.summary_reason)}
+        </div>
+
+        <div class="certainty-row">
+          <span>Certainty split</span>
+          <div class="certainty-track">
+            <div class="certainty-hi" style="width:${highPct}%;"></div>
+            <div class="certainty-mid" style="width:${midPct}%;"></div>
+          </div>
+          <span><strong>${highPct}%</strong> Tier 1 | <strong>${midPct}%</strong> Tier 2</span>
+        </div>
+      </section>
+
+      <div class="table-toolbar">
+        <input class="input-field search-input" id="tableSearch" type="search" value="${esc(state.searchQuery)}" placeholder="Filter subject, sender, or tier (J/K move, X exclude, / search)..." />
+        <span class="status-muted">Sorted: lowest certainty first (${rows.length.toLocaleString()} shown)</span>
+      </div>
+
+      <div class="table-wrap">
+        <table class="triage-table">
+          <thead>
+            <tr>
+              <th>Subject</th>
+              <th>Date</th>
+              <th>Certainty</th>
+              <th>Tier</th>
+              <th>Action</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${rows
+              .map((r) => {
+                const pct = Math.round(r.confidence * 100);
+                const isWarn = pct < 95;
+                const isSel = selectedItem?.uid === r.uid;
+                const tierShort =
+                  r.tier === "tier2_agent"
+                    ? "Tier 2 Agent"
+                    : r.tier === "rule"
+                      ? "Rule"
+                      : "Tier 1 Decisions";
+                return `<tr class="${isSel ? "selected " : ""}${r.excluded ? "excluded" : ""}" data-select-uid="${r.uid}">
+                  <td class="subj-cell">
+                    <div>${esc(r.subject)}</div>
+                    <div class="subj-meta">${esc(r.sender_address)}</div>
+                  </td>
+                  <td style="white-space:nowrap;">${esc(formatDateShort(r.sent_at))}</td>
+                  <td>
+                    <span class="score-cell">
+                      <span class="score-num${isWarn ? " warn" : ""}">${pct}%</span>
+                      <span class="score-meter"><span class="score-fill${isWarn ? " warn" : ""}" style="width:${pct}%;"></span></span>
+                    </span>
+                  </td>
+                  <td style="white-space:nowrap;">${esc(tierShort)}</td>
+                  <td style="white-space:nowrap;">
+                    <button class="row-btn" data-exclude-item="${r.uid}" data-folder="${esc(r.folder)}" data-excluded="${r.excluded ? "0" : "1"}" type="button">
+                      ${r.excluded ? "Restore" : "Exclude"}
+                    </button>
+                  </td>
+                </tr>`;
+              })
+              .join("")}
+          </tbody>
+        </table>
+      </div>
+
+      <div class="exec-bar">
+        <div style="display:flex;gap:10px;flex-wrap:wrap;">
+          <button class="btn btn-sm" data-whitelist-sender="${esc(batch.primary_sender.split(" (")[0])}" type="button">Whitelist primary sender</button>
+          <button class="btn btn-sm" data-dismiss-batch="${esc(batch.id)}" ${isBusy ? "disabled" : ""} type="button">Dismiss batch</button>
+        </div>
+        <button class="btn ${batch.action_type === "trash" ? "btn-trash" : "btn-solid"}" data-execute-batch="${esc(batch.id)}" ${isBusy || batch.active_count === 0 ? "disabled" : ""} type="button">
+          ${isBusy ? "Executing on IMAP..." : esc(actionVerb(batch, acct))}
+        </button>
+      </div>
+    </main>
+
+    ${renderPreviewPane(batch, selectedItem)}
+  </div>`;
+}
+
+function renderMcpView(): string {
+  const daemonUrl = state.health?.daemon_url ?? window.location.origin;
+  const snippets = getMcpSnippets(daemonUrl);
+  const active = snippets[state.mcpClient];
+  const activity = state.health?.mcp_activity ?? [];
+
+  return `<div class="page-view">
+    <div class="page-header">
+      <div>
+        <h1 class="page-h1">Connect AI Agent (MCP)</h1>
+        <p class="page-desc">Connect T3 Code, Claude Code, Codex, or Antigravity to this local daemon. Credentials never leave this process, and agents cannot delete messages without your click.</p>
+      </div>
+    </div>
+
+    <div class="two-col-grid">
+      <section class="section-block">
+        <h2 class="section-title">1. Local Daemon &amp; Guardrail Status</h2>
+        <div class="kv-table">
+          <span class="kv-k">Daemon endpoint</span><span class="kv-v">${esc(daemonUrl)}</span>
+          <span class="kv-k">MCP bridge binary</span><span class="kv-v">email-triage-mcp (stdio to loopback HTTP)</span>
+          <span class="kv-k">Credential store</span><span class="kv-v">${esc(state.health?.secret_backend ?? "encrypted")}</span>
+          <span class="kv-k">Mutation policy</span><span class="kv-v status-ok">Stage only (human approval required in UI)</span>
+          <span class="kv-k">Active IMAP conns</span><span class="kv-v">${state.health?.active_imap_connections ?? 0} (max 1 per account)</span>
+        </div>
+        <div style="font-size:13px;color:var(--muted);">
+          Once registered, open T3 Code and ask: <em>"Inspect my connected Gmail account, find high-volume marketing senders, separate receipts from promos, and stage review batches."</em>
+        </div>
+      </section>
+
+      <section class="section-block">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+          <h2 class="section-title">2. Client Setup Instructions</h2>
+          <div class="seg-control">
+            ${(["t3", "claude", "codex", "antigravity"] as McpClientKey[])
+              .map(
+                (k) =>
+                  `<button class="${state.mcpClient === k ? "active" : ""}" data-mcp-client="${k}" type="button">${esc(snippets[k].label)}</button>`
+              )
+              .join("")}
+          </div>
+        </div>
+        <div style="font-size:13px;color:var(--muted);">${esc(active.hint)}</div>
+        <pre class="code-block">${esc(active.code)}</pre>
+        <div style="display:flex;align-items:center;gap:12px;">
+          <button class="btn btn-solid btn-sm" data-copy-mcp="1" type="button">${state.mcpCopied ? "Copied snippet" : "Copy setup snippet"}</button>
+          <span class="status-muted" style="font-size:12px;">Reload MCP tools in your client after saving.</span>
+        </div>
+      </section>
+    </div>
+
+    <section class="section-block">
+      <h2 class="section-title">Recent Agent Activity</h2>
+      ${
+        activity.length === 0
+          ? `<div class="status-muted">No agent MCP tool calls recorded yet. Once connected, calls appear here live.</div>`
+          : `<table class="triage-table" style="background:var(--bg);border:1px solid var(--border);">
+              <thead><tr><th>Time</th><th>Client</th><th>Tool</th><th>Summary</th></tr></thead>
+              <tbody>
+                ${activity
+                  .map(
+                    (ev) => `<tr>
+                      <td style="white-space:nowrap;">${esc(formatRelative(ev.created_at))}</td>
+                      <td style="white-space:nowrap;font-weight:600;">${esc(ev.client_name)}</td>
+                      <td style="font-family:var(--font-mono);font-size:12px;">${esc(ev.tool_name)}</td>
+                      <td>${esc(ev.summary)}</td>
+                    </tr>`
+                  )
+                  .join("")}
+              </tbody>
+            </table>`
+      }
+    </section>
+  </div>`;
+}
+
+function renderAccountsView(): string {
+  return `<div class="page-view">
+    <div class="page-header">
+      <div>
+        <h1 class="page-h1">Accounts, API Key &amp; Rules</h1>
+        <p class="page-desc">Manage IMAP accounts, your Google Decisions API key, and sender whitelist rules directly in the UI. Secrets are encrypted via ${esc(state.health?.secret_backend ?? "local vault")}.</p>
+      </div>
+      <button class="btn btn-sm" data-purge-cache="1" type="button">Purge ephemeral body cache</button>
+    </div>
+
+    <div class="two-col-grid">
+      <section class="section-block">
+        <h2 class="section-title">Connected IMAP Accounts</h2>
+        ${
+          state.accounts.length === 0
+            ? `<div class="status-muted">No accounts connected yet. Add one below using a Google App Password (myaccount.google.com/apppasswords).</div>`
+            : state.accounts
+                .map((a) => {
+                  const inbox = a.folders.find(
+                    (f) => f.folder.toUpperCase() === "INBOX"
+                  );
+                  const sent = a.folders.find(
+                    (f) => f.folder === a.sent_folder
+                  );
+                  const trash = a.folders.find(
+                    (f) => f.folder === a.trash_folder
+                  );
+                  return `<div class="account-row">
+                    <div class="account-row-top">
+                      <div>
+                        <strong>${esc(a.label)}</strong>
+                        <span class="status-muted" style="margin-left:8px;">${esc(a.username)}</span>
+                      </div>
+                      <div style="display:flex;gap:8px;">
+                        <button class="btn btn-sm" data-test-account="${esc(a.id)}" type="button">Test</button>
+                        <button class="btn btn-sm" data-delete-account="${esc(a.id)}" type="button">Remove</button>
+                      </div>
+                    </div>
+                    <div style="font-size:12px;color:var(--muted);">
+                      ${esc(a.imap_host)}:${a.imap_port} | Provider: ${esc(a.provider_kind)} | Trash: ${esc(a.trash_folder || "auto")}
+                    </div>
+                    <div style="font-size:12px;color:var(--muted);">
+                      Inbox: <strong>${inbox ? inbox.total_messages.toLocaleString() : "—"}</strong> |
+                      Sent: <strong>${sent ? sent.total_messages.toLocaleString() : "—"}</strong> |
+                      Trash: <strong>${trash ? trash.total_messages.toLocaleString() : "—"}</strong>
+                    </div>
+                  </div>`;
+                })
+                .join("")
+        }
+
+        <form id="addAccountForm" style="display:flex;flex-direction:column;gap:12px;padding-top:8px;border-top:1px solid var(--border);">
+          <strong style="font-size:13.5px;">Add Gmail / Google Workspace / IMAP Account</strong>
+          <div class="form-grid">
+            <div class="form-field">
+              <label for="accLabel">Account Label</label>
+              <input class="input-field" id="accLabel" name="label" placeholder="e.g. Frank (Gmail) or Dad (Gmail)" required />
+            </div>
+            <div class="form-field">
+              <label for="accEmail">Email Address</label>
+              <input class="input-field" id="accEmail" name="username" type="email" placeholder="you@gmail.com" required />
+            </div>
+            <div class="form-field full">
+              <label for="accPassword">16-Character Google App Password (encrypted locally)</label>
+              <input class="input-field" id="accPassword" name="password" type="password" placeholder="xxxx xxxx xxxx xxxx" required />
+            </div>
+            <div class="form-field">
+              <label for="accHost">IMAP Host</label>
+              <input class="input-field" id="accHost" name="imap_host" value="imap.gmail.com" required />
+            </div>
+            <div class="form-field">
+              <label for="accPort">TLS Port</label>
+              <input class="input-field" id="accPort" name="imap_port" type="number" value="993" required />
+            </div>
+          </div>
+          ${
+            state.accountFormMsg
+              ? `<div class="notice-line ${state.accountFormMsg.type}">${esc(state.accountFormMsg.text)}</div>`
+              : ""
+          }
+          <div>
+            <button class="btn btn-solid" type="submit" ${state.addingAccount ? "disabled" : ""}>
+              ${state.addingAccount ? "Verifying IMAP TLS connection..." : "Verify & Add Account"}
+            </button>
+          </div>
+        </form>
+      </section>
+
+      <div style="display:flex;flex-direction:column;gap:24px;">
+        <section class="section-block">
+          <h2 class="section-title">Google Decisions API Key (Optional, Recommended)</h2>
+          <div style="font-size:13px;color:var(--muted);">
+            Powers fast Tier-1 bulk verification via <code>gemini-decision-2</code> ($0.10 / 1M input tokens, $0 output) without spending your CLI agent's context window. Leave empty to let your CLI agent classify directly.
+          </div>
+          <div style="font-size:12.5px;">
+            Status: <strong class="${state.health?.decisions_api_configured ? "status-ok" : "status-muted"}">${
+              state.health?.decisions_api_configured
+                ? `Configured (${esc(state.health.decisions_api_masked)})`
+                : "Not configured (CLI agent fallback mode)"
+            }</strong>
+          </div>
+          <form id="apiKeyForm" style="display:flex;flex-direction:column;gap:10px;">
+            <input class="input-field" id="decisionsKeyInput" type="password" style="font-family:var(--font-mono);" placeholder="Enter Gemini API key (AIza...) or leave blank to clear" />
+            ${
+              state.apiKeyMsg
+                ? `<div class="notice-line ${state.apiKeyMsg.type}">${esc(state.apiKeyMsg.text)}</div>`
+                : ""
+            }
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <button class="btn btn-solid btn-sm" type="submit" ${state.savingApiKey ? "disabled" : ""}>${state.savingApiKey ? "Saving..." : "Save Key"}</button>
+              <button class="btn btn-sm" id="verifySaveKeyBtn" type="button" ${state.savingApiKey ? "disabled" : ""}>Save &amp; Verify Live</button>
+            </div>
+          </form>
+        </section>
+
+        <section class="section-block">
+          <h2 class="section-title">Persistent Sender Rules (${state.rules.length})</h2>
+          <form id="addRuleForm" style="display:flex;gap:8px;flex-wrap:wrap;">
+            <input class="input-field" id="rulePattern" style="flex:1;min-width:180px;" placeholder="orders@saks.com or *@chase.com" required />
+            <button class="btn btn-sm btn-solid" type="submit">Add Whitelist Rule</button>
+          </form>
+          ${
+            state.rules.length === 0
+              ? `<div class="status-muted">No sender rules yet. Whitelisted senders are always excluded from deletion batches.</div>`
+              : `<table class="triage-table" style="background:var(--bg);border:1px solid var(--border);">
+                  <thead><tr><th>Pattern</th><th>Type</th><th>By</th><th></th></tr></thead>
+                  <tbody>
+                    ${state.rules
+                      .map(
+                        (r) => `<tr>
+                          <td style="font-family:var(--font-mono);font-size:12px;">${esc(r.pattern)}</td>
+                          <td>${esc(r.rule_type)}</td>
+                          <td>${esc(r.created_by)}</td>
+                          <td style="text-align:right;"><button class="row-btn" data-remove-rule="${r.id}" type="button">Remove</button></td>
+                        </tr>`
+                      )
+                      .join("")}
+                  </tbody>
+                </table>`
+          }
+        </section>
+      </div>
+    </div>
+  </div>`;
+}
+
+function renderHistoryView(): string {
+  const history = getHistoryBatches();
+  return `<div class="page-view">
+    <div class="page-header">
+      <div>
+        <h1 class="page-h1">Executed Action History &amp; Undo</h1>
+        <p class="page-desc">Every executed batch records its source folder and message identifiers so you can revert mistakes in one click.</p>
+      </div>
+    </div>
+    ${
+      history.length === 0
+        ? `<div class="empty-state" style="border:1px solid var(--border);background:var(--pane);">
+            <h3>No executed batches yet</h3>
+            <p>Approved batches appear here with one-click Undo.</p>
+          </div>`
+        : `<table class="triage-table" style="border:1px solid var(--border);">
+            <thead>
+              <tr>
+                <th>Executed</th>
+                <th>Batch</th>
+                <th>Action</th>
+                <th>Count</th>
+                <th>Status</th>
+                <th>Revert</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${history
+                .map(
+                  (b) => `<tr>
+                    <td style="white-space:nowrap;">${esc(b.executed_at ? formatRelative(b.executed_at) : "—")}</td>
+                    <td style="font-weight:600;">${esc(b.title)}</td>
+                    <td class="${actionClass(b.action_type)}">${esc(actionLabel(b))}</td>
+                    <td>${b.active_count.toLocaleString()}</td>
+                    <td>${esc(b.status)}</td>
+                    <td>
+                      ${
+                        b.status === "executed"
+                          ? `<button class="row-btn" data-undo-batch="${esc(b.id)}" ${state.busyBatchId === b.id ? "disabled" : ""} type="button">${state.busyBatchId === b.id ? "Undoing..." : "Undo batch"}</button>`
+                          : `<span class="status-muted">Undone</span>`
+                      }
+                    </td>
+                  </tr>`
+                )
+                .join("")}
+            </tbody>
+          </table>`
+    }
+  </div>`;
+}
+
+function render(): void {
+  applyTheme();
+  const root = document.getElementById("app");
+  if (!root) return;
+
+  const acct = getSelectedAccount();
+  const pendingCount = getPendingBatches().length;
+
+  let bodyHtml = "";
+  if (state.tab === "queue") bodyHtml = renderQueueView(acct);
+  else if (state.tab === "mcp") bodyHtml = renderMcpView();
+  else if (state.tab === "accounts") bodyHtml = renderAccountsView();
+  else bodyHtml = renderHistoryView();
+
+  root.innerHTML = `
+    <header class="topbar">
+      <div class="brand-group">
+        <span class="wordmark">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="5" width="18" height="14" rx="1"/><path d="m3 7 9 6 9-6"/></svg>
+          Email Triage
+        </span>
+        ${
+          state.accounts.length > 0
+            ? `<select class="account-select" id="accountSwitcher" aria-label="Active account">
+                ${state.accounts
+                  .map(
+                    (a) =>
+                      `<option value="${esc(a.id)}"${a.id === acct?.id ? " selected" : ""}>${esc(a.label)} (${esc(a.username)})</option>`
+                  )
+                  .join("")}
+              </select>`
+            : ""
+        }
+      </div>
+
+      <nav class="nav-tabs" aria-label="Primary sections">
+        <button class="nav-btn${state.tab === "queue" ? " active" : ""}" data-nav="queue" type="button">Review Queue (${pendingCount})</button>
+        <button class="nav-btn${state.tab === "mcp" ? " active" : ""}" data-nav="mcp" type="button">Connect Agent (MCP)</button>
+        <button class="nav-btn${state.tab === "accounts" ? " active" : ""}" data-nav="accounts" type="button">Accounts &amp; Keys</button>
+        <button class="nav-btn${state.tab === "history" ? " active" : ""}" data-nav="history" type="button">History &amp; Undo</button>
+      </nav>
+
+      <div class="topbar-right">
+        <button class="btn btn-sm" id="themeToggle" type="button">${state.theme === "dark" ? "Light" : "Dark"}</button>
+      </div>
+    </header>
+
+    ${renderStatsStrip(acct)}
+    ${bodyHtml}
+
+    ${
+      state.toast
+        ? `<div class="undo-toast" role="status">
+            <span>${esc(state.toast.text)}</span>
+            ${
+              state.toast.undoBatchId
+                ? `<button class="btn btn-sm" data-undo-batch="${esc(state.toast.undoBatchId)}" type="button">Undo</button>`
+                : ""
+            }
+            <button class="btn btn-sm" data-close-toast="1" type="button">Dismiss</button>
+          </div>`
+        : ""
+    }
+  `;
+}
+
+function showToast(text: string, undoBatchId?: string): void {
+  state.toast = { text, undoBatchId };
+  render();
+}
+
+async function handleSaveApiKey(verify: boolean): Promise<void> {
+  const inp = document.getElementById(
+    "decisionsKeyInput"
+  ) as HTMLInputElement | null;
+  const apiKey = inp?.value.trim() ?? "";
+  state.savingApiKey = true;
+  state.apiKeyMsg = null;
+  render();
+
+  const res = await api<{ configured?: boolean }>("/api/settings/decisions-key", {
+    method: "POST",
+    body: JSON.stringify({ api_key: apiKey, verify }),
+  });
+  state.savingApiKey = false;
+  if (!res.ok) {
+    state.apiKeyMsg = {
+      type: "error",
+      text: res.error ?? "Failed to save API key.",
+    };
+    render();
+    return;
+  }
+  state.apiKeyMsg = {
+    type: "ok",
+    text: res.configured
+      ? verify
+        ? "Verified live against gemini-decision-2 and saved encrypted."
+        : "Saved encrypted in local credential store."
+      : "Cleared Decisions API key (CLI agent fallback mode).",
+  };
+  await refreshAll();
+}
+
+// ---------- Event Listeners ----------
+
+document.addEventListener("click", async (ev) => {
+  const target = ev.target as HTMLElement;
+
+  const navBtn = target.closest<HTMLElement>("[data-nav]");
+  if (navBtn) {
+    state.tab = navBtn.dataset["nav"] as TabName;
+    render();
+    return;
+  }
+
+  if (target.id === "themeToggle") {
+    state.theme = state.theme === "dark" ? "light" : "dark";
+    localStorage.setItem("email-triage:theme", state.theme);
+    render();
+    return;
+  }
+
+  const batchBtn = target.closest<HTMLElement>("[data-select-batch]");
+  if (batchBtn) {
+    state.selectedBatchId = batchBtn.dataset["selectBatch"] ?? null;
+    state.selectedItemUid = null;
+    ensureValidSelections();
+    render();
+    return;
+  }
+
+  const excludeBtn = target.closest<HTMLElement>("[data-exclude-item]");
+  if (excludeBtn) {
+    ev.stopPropagation();
+    const batch = getSelectedBatch();
+    if (!batch) return;
+    const uid = Number(excludeBtn.dataset["excludeItem"]);
+    const folder = excludeBtn.dataset["folder"] || "INBOX";
+    const excluded = excludeBtn.dataset["excluded"] === "1";
+    await api(`/api/batches/${encodeURIComponent(batch.id)}/items/exclude`, {
+      method: "POST",
+      body: JSON.stringify({ folder, uid, excluded }),
+    });
+    await refreshAll();
+    return;
+  }
+
+  const wlBtn = target.closest<HTMLElement>("[data-whitelist-sender]");
+  if (wlBtn) {
+    ev.stopPropagation();
+    const pattern = wlBtn.dataset["whitelistSender"] || "";
+    if (!pattern) return;
+    await api("/api/rules", {
+      method: "POST",
+      body: JSON.stringify({
+        account_id: state.selectedAccountId,
+        pattern,
+        rule_type: "whitelist",
+      }),
+    });
+    showToast(`Whitelisted ${pattern} (excluded from pending batches).`);
+    await refreshAll();
+    return;
+  }
+
+  const toggleImg = target.closest<HTMLElement>("[data-toggle-images]");
+  if (toggleImg) {
+    const key = toggleImg.dataset["toggleImages"]!;
+    state.loadExternalImages[key] = !state.loadExternalImages[key];
+    render();
+    return;
+  }
+
+  const fetchPrev = target.closest<HTMLElement>("[data-fetch-preview]");
+  if (fetchPrev) {
+    const uid = Number(fetchPrev.dataset["fetchPreview"]);
+    const folder = fetchPrev.dataset["folder"] || "INBOX";
+    if (!state.selectedAccountId) return;
+    state.loadingPreviewUid = uid;
+    render();
+    await api("/api/messages/preview", {
+      method: "POST",
+      body: JSON.stringify({
+        account_id: state.selectedAccountId,
+        folder,
+        uid,
+      }),
+    });
+    state.loadingPreviewUid = null;
+    await refreshAll();
+    return;
+  }
+
+  const row = target.closest<HTMLElement>("[data-select-uid]");
+  if (row && !target.closest("button")) {
+    state.selectedItemUid = Number(row.dataset["selectUid"]);
+    render();
+    return;
+  }
+
+  const execBtn = target.closest<HTMLElement>("[data-execute-batch]");
+  if (execBtn) {
+    const batchId = execBtn.dataset["executeBatch"]!;
+    state.busyBatchId = batchId;
+    render();
+    const res = await api<{
+      result?: { executed_count: number; purged_body_rows: number };
+    }>(`/api/batches/${encodeURIComponent(batchId)}/execute`, {
+      method: "POST",
+      body: "{}",
+    });
+    state.busyBatchId = null;
+    if (!res.ok) {
+      showToast(`Execution error: ${res.error}`);
+    } else {
+      showToast(
+        `Executed ${res.result?.executed_count ?? 0} message(s) and purged ${res.result?.purged_body_rows ?? 0} cached bodies.`,
+        batchId
+      );
+    }
+    await refreshAll();
+    return;
+  }
+
+  const undoBtn = target.closest<HTMLElement>("[data-undo-batch]");
+  if (undoBtn) {
+    const batchId = undoBtn.dataset["undoBatch"]!;
+    state.busyBatchId = batchId;
+    render();
+    const res = await api<{ result?: { restored_count: number } }>(
+      `/api/batches/${encodeURIComponent(batchId)}/undo`,
+      { method: "POST", body: "{}" }
+    );
+    state.busyBatchId = null;
+    if (!res.ok) {
+      showToast(`Undo error: ${res.error}`);
+    } else {
+      showToast(`Restored ${res.result?.restored_count ?? 0} message(s).`);
+    }
+    await refreshAll();
+    return;
+  }
+
+  const dismissBtn = target.closest<HTMLElement>("[data-dismiss-batch]");
+  if (dismissBtn) {
+    const batchId = dismissBtn.dataset["dismissBatch"]!;
+    await api(`/api/batches/${encodeURIComponent(batchId)}/dismiss`, {
+      method: "POST",
+      body: "{}",
+    });
+    showToast("Batch dismissed without touching your mailbox.");
+    await refreshAll();
+    return;
+  }
+
+  const mcpCliBtn = target.closest<HTMLElement>("[data-mcp-client]");
+  if (mcpCliBtn) {
+    state.mcpClient = mcpCliBtn.dataset["mcpClient"] as McpClientKey;
+    state.mcpCopied = false;
+    render();
+    return;
+  }
+
+  if (target.closest("[data-copy-mcp]")) {
+    const daemonUrl = state.health?.daemon_url ?? window.location.origin;
+    const code = getMcpSnippets(daemonUrl)[state.mcpClient].code;
+    await navigator.clipboard?.writeText(code).catch(() => undefined);
+    state.mcpCopied = true;
+    render();
+    return;
+  }
+
+  if (target.id === "verifySaveKeyBtn") {
+    await handleSaveApiKey(true);
+    return;
+  }
+
+  const testAccBtn = target.closest<HTMLElement>("[data-test-account]");
+  if (testAccBtn) {
+    const id = testAccBtn.dataset["testAccount"]!;
+    const res = await api(`/api/accounts/${encodeURIComponent(id)}/test`, {
+      method: "POST",
+      body: "{}",
+    });
+    showToast(
+      res.ok ? "IMAP TLS connection and folder stats verified." : `Test failed: ${res.error}`
+    );
+    await refreshAll();
+    return;
+  }
+
+  const delAccBtn = target.closest<HTMLElement>("[data-delete-account]");
+  if (delAccBtn) {
+    const id = delAccBtn.dataset["deleteAccount"]!;
+    if (!window.confirm("Remove this account and its local staging cache?")) {
+      return;
+    }
+    await api(`/api/accounts/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    });
+    await refreshAll();
+    return;
+  }
+
+  const remRule = target.closest<HTMLElement>("[data-remove-rule]");
+  if (remRule) {
+    await api(`/api/rules/${remRule.dataset["removeRule"]}`, {
+      method: "DELETE",
+    });
+    await refreshAll();
+    return;
+  }
+
+  if (target.closest("[data-purge-cache]")) {
+    const res = await api<{ purged_rows: number }>("/api/cache/purge", {
+      method: "POST",
+      body: JSON.stringify({ mode: "all_bodies" }),
+    });
+    showToast(`Purged ${res.purged_rows ?? 0} ephemeral body rows from SQLite.`);
+    await refreshAll();
+    return;
+  }
+
+  if (target.closest("[data-close-toast]")) {
+    state.toast = null;
+    render();
+  }
+});
+
+document.addEventListener("change", (ev) => {
+  const target = ev.target as HTMLSelectElement;
+  if (target.id === "accountSwitcher") {
+    state.selectedAccountId = target.value;
+    state.selectedBatchId = null;
+    state.selectedItemUid = null;
+    ensureValidSelections();
+    render();
+  }
+});
+
+document.addEventListener("input", (ev) => {
+  const target = ev.target as HTMLInputElement;
+  if (target.id === "tableSearch") {
+    state.searchQuery = target.value;
+    ensureValidSelections();
+    render();
+    const el = document.getElementById("tableSearch") as HTMLInputElement | null;
+    if (el) {
+      el.focus();
+      el.setSelectionRange(el.value.length, el.value.length);
+    }
+  }
+});
+
+document.addEventListener("submit", async (ev) => {
+  const form = ev.target as HTMLFormElement;
+  if (form.id === "addAccountForm") {
+    ev.preventDefault();
+    const fd = new FormData(form);
+    state.addingAccount = true;
+    state.accountFormMsg = null;
+    render();
+    const res = await api("/api/accounts", {
+      method: "POST",
+      body: JSON.stringify({
+        label: String(fd.get("label") ?? ""),
+        username: String(fd.get("username") ?? ""),
+        password: String(fd.get("password") ?? ""),
+        imap_host: String(fd.get("imap_host") ?? "imap.gmail.com"),
+        imap_port: Number(fd.get("imap_port") ?? 993),
+        use_tls: true,
+        verify: true,
+      }),
+    });
+    state.addingAccount = false;
+    if (!res.ok) {
+      state.accountFormMsg = {
+        type: "error",
+        text: res.error ?? "Failed to connect account.",
+      };
+      render();
+      return;
+    }
+    state.accountFormMsg = {
+      type: "ok",
+      text: "Connected over TLS, verified folders, and encrypted App Password.",
+    };
+    await refreshAll();
+    return;
+  }
+
+  if (form.id === "apiKeyForm") {
+    ev.preventDefault();
+    await handleSaveApiKey(false);
+    return;
+  }
+
+  if (form.id === "addRuleForm") {
+    ev.preventDefault();
+    const inp = document.getElementById("rulePattern") as HTMLInputElement | null;
+    const pat = inp?.value.trim() ?? "";
+    if (!pat) return;
+    await api("/api/rules", {
+      method: "POST",
+      body: JSON.stringify({
+        account_id: state.selectedAccountId,
+        pattern: pat,
+        rule_type: "whitelist",
+      }),
+    });
+    await refreshAll();
+  }
+});
+
+// Keyboard Triage Shortcuts (J/K move, X exclude, / search, Space load preview)
+document.addEventListener("keydown", async (ev) => {
+  const activeTag = document.activeElement?.tagName.toLowerCase();
+  if (
+    activeTag === "input" ||
+    activeTag === "textarea" ||
+    activeTag === "select"
+  ) {
+    if (ev.key === "Escape") {
+      (document.activeElement as HTMLElement).blur();
+    }
+    return;
+  }
+  if (state.tab !== "queue") return;
+  const batch = getSelectedBatch();
+  if (!batch) return;
+  const rows = getFilteredItems(batch);
+  if (rows.length === 0) return;
+
+  const idx = rows.findIndex((r) => r.uid === state.selectedItemUid);
+  if (ev.key === "j" || ev.key === "ArrowDown") {
+    ev.preventDefault();
+    const next = rows[Math.min(rows.length - 1, Math.max(0, idx + 1))];
+    if (next) {
+      state.selectedItemUid = next.uid;
+      render();
+    }
+  } else if (ev.key === "k" || ev.key === "ArrowUp") {
+    ev.preventDefault();
+    const prev = rows[Math.max(0, idx - 1)];
+    if (prev) {
+      state.selectedItemUid = prev.uid;
+      render();
+    }
+  } else if (ev.key === "x" || ev.key === "X") {
+    const cur = rows[idx];
+    if (!cur) return;
+    ev.preventDefault();
+    await api(`/api/batches/${encodeURIComponent(batch.id)}/items/exclude`, {
+      method: "POST",
+      body: JSON.stringify({
+        folder: cur.folder,
+        uid: cur.uid,
+        excluded: !cur.excluded,
+      }),
+    });
+    await refreshAll();
+  } else if (ev.key === "/") {
+    ev.preventDefault();
+    document.getElementById("tableSearch")?.focus();
+  } else if (ev.key === " ") {
+    const cur = rows[idx];
+    if (cur && !cur.has_cached_body && state.selectedAccountId) {
+      ev.preventDefault();
+      state.loadingPreviewUid = cur.uid;
+      render();
+      await api("/api/messages/preview", {
+        method: "POST",
+        body: JSON.stringify({
+          account_id: state.selectedAccountId,
+          folder: cur.folder,
+          uid: cur.uid,
+        }),
+      });
+      state.loadingPreviewUid = null;
+      await refreshAll();
+    }
+  }
+});
+
+// Live SSE Subscription
+function connectEvents(): void {
+  try {
+    const es = new EventSource("/api/events");
+    const reloadEvents = [
+      "batch_staged",
+      "batch_updated",
+      "batch_executed",
+      "batch_undone",
+      "accounts_updated",
+      "rules_updated",
+      "metrics_updated",
+      "settings_updated",
+      "mcp_activity",
+    ];
+    for (const evt of reloadEvents) {
+      es.addEventListener(evt, () => {
+        void refreshAll();
+      });
+    }
+    es.onerror = () => {
+      es.close();
+      window.setTimeout(connectEvents, 3000);
+    };
+  } catch {
+    // ignore if EventSource unavailable
+  }
+}
+
+void refreshAll();
+connectEvents();
