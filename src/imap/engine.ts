@@ -495,6 +495,49 @@ export class ImapEngine implements ImapEngineInterface {
     };
   }
 
+  private async safeArchive(
+    client: ImapFlow,
+    session: AccountSession,
+    uids: number[],
+    archiveFolder: string
+  ): Promise<{
+    uidMap?: Map<number, number>;
+    uidValidity: number | null;
+    stuckUids: Set<number>;
+  }> {
+    const uidSeq = uids.join(",");
+    const moveRes = await this.safeMove(client, session, uidSeq, archiveFolder);
+    const stuckUids = new Set<number>();
+
+    // Real Gmail IMAP quirk (verified live): `UID MOVE <uids> "[Gmail]/All Mail"`
+    // returns `[COPYUID <allMailUv> <srcUids> <allMailUids>]` without removing the
+    // messages from INBOX. Verify with live UID SEARCH; for any UID explicitly
+    // confirmed in visible [Gmail]/All Mail by COPYUID that is still in the source
+    // folder, run `UID STORE +FLAGS (\Deleted)` + `UID EXPUNGE` to strip the source
+    // folder label (archiving cleanly while keeping the message in All Mail).
+    if (session.isGmail && moveRes.uidMap && moveRes.uidMap.size > 0) {
+      const confirmedSrcUids = uids.filter((u) => moveRes.uidMap!.has(u));
+      if (confirmedSrcUids.length > 0) {
+        const stillPresent = await client.search(
+          { uid: confirmedSrcUids.join(",") },
+          { uid: true }
+        );
+        if (Array.isArray(stillPresent) && stillPresent.length > 0) {
+          await this.safeDelete(client, session, stillPresent.join(","));
+          const afterExpunge = await client.search(
+            { uid: stillPresent.join(",") },
+            { uid: true }
+          );
+          if (Array.isArray(afterExpunge)) {
+            for (const u of afterExpunge) stuckUids.add(u);
+          }
+        }
+      }
+    }
+
+    return { ...moveRes, stuckUids };
+  }
+
   private async safeCopy(
     client: ImapFlow,
     uidSeq: string,
@@ -1700,10 +1743,6 @@ export class ImapEngine implements ImapEngineInterface {
                     pushMappedMoveResult(it, moveRes, trashFolder);
                   }
                 } else if (batch.action_type === "archive") {
-                  // On BOTH Gmail and standard IMAP, UID MOVE from INBOX to archive_folder
-                  // ("[Gmail]/All Mail" on Gmail) cleanly removes the message from INBOX while
-                  // keeping all other labels intact and returning COPYUID for exact Undo.
-                  // (Gmail silently ignores `-X-GM-LABELS (\Inbox)` while INBOX is selected!)
                   const archiveFolder = freshAccount.archive_folder!;
                   if (folder.toLowerCase() === archiveFolder.toLowerCase()) {
                     for (const it of validChunk) {
@@ -1716,14 +1755,24 @@ export class ImapEngine implements ImapEngineInterface {
                       skippedCount++;
                     }
                   } else {
-                    const moveRes = await this.safeMove(
+                    const archRes = await this.safeArchive(
                       liveClient,
                       session,
-                      uidSeq,
+                      uids,
                       archiveFolder
                     );
                     for (const it of validChunk) {
-                      pushMappedMoveResult(it, moveRes, archiveFolder);
+                      if (archRes.stuckUids.has(it.uid)) {
+                        failedCount++;
+                        chunkResults.push({
+                          folder,
+                          uid: it.uid,
+                          state: "failed",
+                          last_error: `Message UID ${it.uid} remained in "${folder}" after archive attempt.`,
+                        });
+                      } else {
+                        pushMappedMoveResult(it, archRes, archiveFolder);
+                      }
                     }
                   }
                 } else if (batch.action_type === "label") {
@@ -1821,19 +1870,29 @@ export class ImapEngine implements ImapEngineInterface {
                           executedCount++;
                         }
                       } else {
-                        const moveRes = await this.safeMove(
+                        const archRes = await this.safeArchive(
                           liveClient,
                           session,
-                          uidSeq,
+                          uids,
                           allMail
                         );
                         for (const it of validChunk) {
-                          pushMappedMoveResult(
-                            it,
-                            moveRes,
-                            allMail,
-                            Boolean(hadBeforeMap.get(it.uid))
-                          );
+                          if (archRes.stuckUids.has(it.uid)) {
+                            failedCount++;
+                            chunkResults.push({
+                              folder,
+                              uid: it.uid,
+                              state: "failed",
+                              last_error: `Message UID ${it.uid} remained in "${folder}" after archive attempt.`,
+                            });
+                          } else {
+                            pushMappedMoveResult(
+                              it,
+                              archRes,
+                              allMail,
+                              Boolean(hadBeforeMap.get(it.uid))
+                            );
+                          }
                         }
                       }
                     } catch (step2Err) {

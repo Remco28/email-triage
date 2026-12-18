@@ -639,18 +639,13 @@ export class MockImapServer {
             folder === "[Google Mail]/All Mail");
 
         if (isGmailAllMailDest) {
-          // Real Gmail: UID MOVE from INBOX to [Gmail]/All Mail removes \Inbox while
-          // preserving all other labels and updating/reusing the All Mail entry.
-          const updatedLabels = (msg.gmLabels ?? []).filter((l) =>
-            folder && folder.toUpperCase() === "INBOX"
-              ? l.toLowerCase() !== "\\inbox"
-              : true
-          );
+          // Match REAL Gmail IMAP: UID MOVE to [Gmail]/All Mail returns COPYUID for the
+          // All Mail entry (preserving labels) WITHOUT expunging from INBOX!
           const existingAll = msg.gmMsgid
             ? dstBox.messages.find((x) => x.gmMsgid === msg.gmMsgid)
             : undefined;
           if (existingAll) {
-            existingAll.gmLabels = [...updatedLabels];
+            existingAll.gmLabels = [...(msg.gmLabels ?? [])];
             dstUids.push(existingAll.uid);
           } else {
             const newUid = dstBox.nextUid++;
@@ -658,7 +653,7 @@ export class MockImapServer {
               ...msg,
               uid: newUid,
               flags: [...msg.flags],
-              gmLabels: [...updatedLabels],
+              gmLabels: [...(msg.gmLabels ?? [])],
             });
             dstUids.push(newUid);
           }
@@ -701,8 +696,14 @@ export class MockImapServer {
       }
 
       if (isMove) {
-        const movedSet = new Set(srcUids);
-        srcBox.messages = srcBox.messages.filter((x) => !movedSet.has(x.uid));
+        const isGmailAllMailMove =
+          this.capabilities.includes("X-GM-EXT-1") &&
+          (targetName === "[Gmail]/All Mail" ||
+            targetName === "[Google Mail]/All Mail");
+        if (!isGmailAllMailMove) {
+          const movedSet = new Set(srcUids);
+          srcBox.messages = srcBox.messages.filter((x) => !movedSet.has(x.uid));
+        }
       }
 
       if (isMove) {
@@ -831,6 +832,11 @@ export class MockImapServer {
       const folder = getSelected();
       const box = folder ? this.mailboxes.get(folder) : null;
       if (box) {
+        const isGmailInbox =
+          this.capabilities.includes("X-GM-EXT-1") &&
+          folder !== null &&
+          folder.toUpperCase() === "INBOX";
+        const expunged: MockEmail[] = [];
         if (upper.startsWith("UID EXPUNGE ")) {
           const setStr = rest.slice("UID EXPUNGE ".length).trim();
           const targetUids = new Set(
@@ -839,13 +845,32 @@ export class MockImapServer {
               box.messages.map((x) => x.uid)
             )
           );
-          box.messages = box.messages.filter(
-            (m) => !(targetUids.has(m.uid) && m.flags.includes("\\Deleted"))
-          );
+          box.messages = box.messages.filter((m) => {
+            const remove = targetUids.has(m.uid) && m.flags.includes("\\Deleted");
+            if (remove) expunged.push(m);
+            return !remove;
+          });
         } else {
-          box.messages = box.messages.filter(
-            (m) => !m.flags.includes("\\Deleted")
-          );
+          box.messages = box.messages.filter((m) => {
+            const remove = m.flags.includes("\\Deleted");
+            if (remove) expunged.push(m);
+            return !remove;
+          });
+        }
+        if (isGmailInbox && expunged.length > 0) {
+          const allMail = this.mailboxes.get("[Gmail]/All Mail");
+          if (allMail) {
+            for (const m of expunged) {
+              const am = m.gmMsgid
+                ? allMail.messages.find((x) => x.gmMsgid === m.gmMsgid)
+                : undefined;
+              if (am && am.gmLabels) {
+                am.gmLabels = am.gmLabels.filter(
+                  (l) => l.toLowerCase() !== "\\inbox"
+                );
+              }
+            }
+          }
         }
       }
       send(`${tag} OK EXPUNGE completed`);
