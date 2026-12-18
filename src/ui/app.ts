@@ -214,7 +214,7 @@ const state: AppState = {
     (prefersDark ? "dark" : "light"),
   health: null,
   accounts: [],
-  selectedAccountId: null,
+  selectedAccountId: localStorage.getItem("email-triage:selected-account") || null,
   batches: [],
   batchDetails: {},
   previewCache: {},
@@ -277,6 +277,15 @@ function clearInlineConfirm(): void {
   }
   state.confirmDismissBatchId = null;
   state.confirmDeleteAccountId = null;
+}
+
+function setSelectedAccountId(id: string | null): void {
+  state.selectedAccountId = id;
+  if (id) {
+    localStorage.setItem("email-triage:selected-account", id);
+  } else {
+    localStorage.removeItem("email-triage:selected-account");
+  }
 }
 
 function loadStoredPaneWidth(key: string): number | null {
@@ -947,7 +956,9 @@ async function refreshAll(opts?: {
       !state.selectedAccountId ||
       !state.accounts.some((a) => a.id === state.selectedAccountId)
     ) {
-      state.selectedAccountId = state.accounts[0]?.id ?? null;
+      setSelectedAccountId(state.accounts[0]?.id ?? null);
+    } else {
+      localStorage.setItem("email-triage:selected-account", state.selectedAccountId);
     }
   }
   if (batchRes.ok) {
@@ -2502,7 +2513,7 @@ document.addEventListener("click", async (ev) => {
 document.addEventListener("change", (ev) => {
   const target = ev.target as HTMLSelectElement;
   if (target.id === "accountSwitcher") {
-    state.selectedAccountId = target.value;
+    setSelectedAccountId(target.value);
     state.selectedBatchId = null;
     state.selectedItemKey = null;
     state.expandedHistoryBatchId = null;

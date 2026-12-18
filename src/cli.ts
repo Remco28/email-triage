@@ -19,7 +19,7 @@ function printHelp(): void {
   console.log(`Email Triage v0.1.0 — Local-first, agent-operated, human-approved email cleanup
 
 Usage:
-  email-triage serve [--port 4820] [--open] [--data-dir <dir>] [--stdin-control]
+  email-triage [serve] [--port 4820] [--open] [--data-dir <dir>] [--stdin-control]
       Start the local daemon on loopback (127.0.0.1). Start this yourself (never via an AI agent).
       Prints a one-time Human UI Unlock Code required to unlock the Review UI.
       Pass --open to launch the Review UI in your default browser.
@@ -50,7 +50,12 @@ function assertLoopbackHost(host: string): string {
 
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
-  const cmd = args[0] ?? "serve";
+  const firstArg = args[0];
+  const cmd =
+    !firstArg ||
+    (firstArg.startsWith("-") && firstArg !== "-h" && firstArg !== "--help")
+      ? "serve"
+      : firstArg;
 
   if (cmd === "-h" || cmd === "--help" || cmd === "help") {
     printHelp();
