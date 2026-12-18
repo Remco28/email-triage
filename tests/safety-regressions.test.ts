@@ -602,36 +602,47 @@ describe("Safety Regressions: MCP Guardrails, Decisions & Protection", () => {
       true
     );
 
-    // Mock Decisions API returning:
-    // - uid 6: confident "no" (0.94) -> must go to protected_uids (act_on is ["yes"])
+    // Mock Decisions API (official live /v1beta/decisions object schema) returning:
+    // - uid 6: confident "no" (noul=0.06, confidence=0.94) -> must go to protected_uids (act_on is ["yes"])
     // - uid 7: OMITTED question answer -> must escalate to escalate_tier2_uids (no 0.5 fallback)
-    // - uid 8: confident "yes" (0.96) -> high_certainty_uids
+    // - uid 8: confident "yes" (noul=0.96, confidence=0.96) -> high_certainty_uids
     const runner = new DecisionsRunner(repo, secrets, async (_url, init) => {
       const body = JSON.parse(String(init?.body ?? "{}")) as {
-        contents?: Array<{ parts?: Array<{ text?: string }> }>;
+        model?: string;
+        input?: Array<{ type?: string; text?: string }>;
+        questions?: Record<string, { type?: string; instructions?: string }>;
       };
-      const text = body.contents?.[0]?.parts?.[0]?.text ?? "";
+      expect(body.model).toBe("gemini-decision-2");
+      expect(Array.isArray(body.input)).toBe(true);
+      expect(body.questions && !Array.isArray(body.questions)).toBe(true);
+      const text = body.input?.[0]?.text ?? "";
       if (text.includes("Definitely keep me")) {
         return new Response(
           JSON.stringify({
-            decisions: [{ id: "q1", answer: "no", confidence: 0.94 }],
+            answers: { q1: { noul: 0.06, confidence: 0.94 } },
+            usage: { total_input_tokens: 120 },
           }),
           { status: 200, headers: { "Content-Type": "application/json" } }
         );
       }
       if (text.includes("Missing model answer")) {
         return new Response(
-          JSON.stringify({ decisions: [] }),
+          JSON.stringify({ answers: {}, usage: { total_input_tokens: 120 } }),
           { status: 200, headers: { "Content-Type": "application/json" } }
         );
       }
       return new Response(
         JSON.stringify({
-          decisions: [{ id: "q1", answer: "yes", confidence: 0.96 }],
+          answers: { q1: { noul: 0.96, confidence: 0.96 } },
+          usage: { total_input_tokens: 120 },
         }),
         { status: 200, headers: { "Content-Type": "application/json" } }
       );
     });
+
+    // Also verify verifyApiKey() sends the exact live /v1beta/decisions object schema!
+    const verifyRes = await runner.verifyApiKey("fake-key");
+    expect(verifyRes.ok).toBe(true);
 
     const evalRes = await runner.evaluateBatch({
       account_id: acct.id,
@@ -1602,20 +1613,22 @@ describe("Safety Regressions: Preview CSP, Sanitizer, Bounded Fetch, Vault & Ins
         daemon.secrets,
         async (_url, init) => {
           const body = JSON.parse(String(init?.body ?? "{}")) as {
-            contents?: Array<{ parts?: Array<{ text?: string }> }>;
+            input?: Array<{ type?: string; text?: string }>;
+            questions?: Record<string, unknown>;
           };
-          const text = body.contents?.[0]?.parts?.[0]?.text ?? "";
+          expect(body.questions && !Array.isArray(body.questions)).toBe(true);
+          const text = body.input?.[0]?.text ?? "";
           if (text.includes("Live answered test")) {
             return new Response(
               JSON.stringify({
-                decisions: [{ id: "q1", answer: "yes", confidence: true }],
+                answers: { q1: { noul: 0.95, confidence: true } },
               }),
               { status: 200, headers: { "Content-Type": "application/json" } }
             );
           }
           return new Response(
             JSON.stringify({
-              decisions: [{ id: "q1", answer: "yes", confidence: 0.96 }],
+              answers: { q1: { noul: 0.96, confidence: 0.96 } },
             }),
             { status: 200, headers: { "Content-Type": "application/json" } }
           );

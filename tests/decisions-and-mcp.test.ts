@@ -100,20 +100,28 @@ describe("Milestones 3 & 4: Decisions API Triage, Thread Protection & Live MCP S
 
   const mockDecisionsFetch: FetchLike = async (_url, init) => {
     const body = JSON.parse(String(init?.body ?? "{}")) as {
-      contents?: Array<{ parts?: Array<{ text?: string }> }>;
+      model?: string;
+      input?: Array<{ type?: string; text?: string }>;
+      questions?: Record<string, { type?: string; instructions?: string }>;
     };
-    const text = body.contents?.[0]?.parts?.[0]?.text ?? "";
+    // Verify official live /v1beta/decisions wire schema!
+    expect(body.model).toBe("gemini-decision-2");
+    expect(Array.isArray(body.input)).toBe(true);
+    expect(body.input?.[0]?.type).toBe("text");
+    expect(body.questions && !Array.isArray(body.questions)).toBe(true);
+    expect(body.questions?.["is_pure_promo"]?.type).toBe("noul");
+
+    const text = body.input?.[0]?.text ?? "";
     const isAmbig = text.includes("Member Co-op Reward Reminder");
     return new Response(
       JSON.stringify({
-        decisions: [
-          {
-            id: "is_pure_promo",
-            answer: isAmbig ? "yes" : "yes",
+        answers: {
+          is_pure_promo: {
+            noul: isAmbig ? 0.78 : 0.98,
             confidence: isAmbig ? 0.78 : 0.98,
           },
-        ],
-        usageMetadata: { promptTokenCount: 220 },
+        },
+        usage: { total_input_tokens: 220 },
       }),
       { status: 200, headers: { "content-type": "application/json" } }
     );

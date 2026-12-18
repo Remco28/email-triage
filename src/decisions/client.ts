@@ -12,7 +12,7 @@ import type {
 
 const DECISIONS_ENDPOINT =
   "https://generativelanguage.googleapis.com/v1beta/decisions";
-const DEFAULT_MODEL = "models/gemini-decision-2";
+const DEFAULT_MODEL = "gemini-decision-2";
 const INPUT_COST_PER_MILLION_USD = 0.1;
 
 export type FetchLike = (
@@ -69,37 +69,46 @@ function buildCompactContext(
 
 function toApiQuestions(
   questions: DecisionQuestion[]
-): Array<Record<string, unknown>> {
-  return questions.map((q) => {
+): Record<string, Record<string, unknown>> {
+  const out: Record<string, Record<string, unknown>> = {};
+  for (const q of questions) {
     if (q.type === "noul") {
-      return {
-        id: q.id,
-        question: q.instructions,
-        type: "NOUL",
+      out[q.id] = {
+        type: "noul",
+        instructions: q.instructions,
+      };
+    } else if (q.type === "score") {
+      const levels =
+        Array.isArray(q.criteria) && q.criteria.length >= 2
+          ? q.criteria
+          : ["Low", "Medium", "High"];
+      out[q.id] = {
+        type: "score",
+        instructions: q.instructions,
+        criteria: levels,
+      };
+    } else {
+      const choices =
+        q.criteria && !Array.isArray(q.criteria)
+          ? q.criteria
+          : { a: "Option A", b: "Option B" };
+      out[q.id] = {
+        type: "choice",
+        instructions: q.instructions,
+        criteria: choices,
       };
     }
-    if (q.type === "score") {
-      const levels = Array.isArray(q.criteria)
-        ? q.criteria
-        : ["Low", "Medium", "High"];
-      return {
-        id: q.id,
-        question: q.instructions,
-        type: "SCORE",
-        rubric: levels,
-      };
-    }
-    const choices =
-      q.criteria && !Array.isArray(q.criteria)
-        ? q.criteria
-        : { a: "Option A", b: "Option B" };
-    return {
-      id: q.id,
-      question: q.instructions,
-      type: "CHOICE",
-      choices,
-    };
-  });
+  }
+  return out;
+}
+
+function parseStrictFiniteNumber(v: unknown): number {
+  if (typeof v === "number") return Number.isFinite(v) ? v : Number.NaN;
+  if (typeof v === "string" && v.trim() !== "") {
+    const n = Number(v);
+    return Number.isFinite(n) ? n : Number.NaN;
+  }
+  return Number.NaN;
 }
 
 function parseDecisionResponse(
@@ -115,16 +124,29 @@ function parseDecisionResponse(
   inputTokens: number;
 } {
   const answers: DecisionItemResult["answers"] = {};
-  const rawResults = (raw["decisions"] ??
-    raw["results"] ??
-    raw["answers"] ??
-    []) as Array<Record<string, unknown>>;
 
-  // Build strict ID map when IDs are present; reject duplicate IDs cleanly
+  // Official live /v1beta/decisions returns `answers` as an object keyed by question ID:
+  //   { answers: { q1: { noul: 0.96, confidence: 0.94 }, q2: { choice: "promo", confidence: 0.89 } }, usage: { total_input_tokens: ... } }
+  // Also accept array-shaped `decisions`/`results` for backward-compatible test mocks.
+  const answersMap =
+    typeof raw["answers"] === "object" &&
+    raw["answers"] !== null &&
+    !Array.isArray(raw["answers"])
+      ? (raw["answers"] as Record<string, unknown>)
+      : null;
+
+  const rawArray = answersMap
+    ? []
+    : ((raw["decisions"] ?? raw["results"] ?? raw["answers"] ?? []) as Array<
+        Record<string, unknown>
+      >);
+
+  // Build strict ID map when array items carry IDs; reject duplicate IDs cleanly
   const byId = new Map<string, Record<string, unknown>>();
   let anyHasId = false;
   let hasDuplicateId = false;
-  for (const r of rawResults) {
+  for (const r of rawArray) {
+    if (typeof r !== "object" || r === null) continue;
     const rid = r["id"] !== undefined && r["id"] !== null ? String(r["id"]) : "";
     if (rid) {
       anyHasId = true;
@@ -134,7 +156,7 @@ function parseDecisionResponse(
   }
 
   const canUsePositional =
-    !anyHasId && rawResults.length === questions.length;
+    !answersMap && !anyHasId && rawArray.length === questions.length;
 
   let hasMissingOrInvalid = hasDuplicateId;
   let hasGatingQuestions = false;
@@ -144,11 +166,17 @@ function parseDecisionResponse(
 
   for (let i = 0; i < questions.length; i++) {
     const q = questions[i]!;
-    const found = anyHasId
-      ? byId.get(q.id)
-      : canUsePositional
-        ? rawResults[i]
-        : undefined;
+    let found: Record<string, unknown> | undefined;
+    if (answersMap) {
+      const entry = answersMap[q.id];
+      if (typeof entry === "object" && entry !== null && !Array.isArray(entry)) {
+        found = entry as Record<string, unknown>;
+      }
+    } else if (anyHasId) {
+      found = byId.get(q.id);
+    } else if (canUsePositional) {
+      found = rawArray[i];
+    }
 
     const actOn =
       Array.isArray(q.act_on) && q.act_on.length > 0
@@ -163,35 +191,76 @@ function parseDecisionResponse(
       continue;
     }
 
-    const rawLabel = found["answer"] ?? found["choice"] ?? found["label"];
-    if (rawLabel === undefined || rawLabel === null || String(rawLabel).trim() === "") {
+    let label: string | null = null;
+    let confNum = Number.NaN;
+    let probs: Record<string, number> | undefined =
+      typeof found["probabilities"] === "object" &&
+      found["probabilities"] !== null &&
+      !Array.isArray(found["probabilities"])
+        ? (found["probabilities"] as Record<string, number>)
+        : undefined;
+
+    // 1. Live /v1beta/decisions `noul` shape: { noul: <p_yes 0..1>, confidence?: <0..1> }
+    if (q.type === "noul" && found["noul"] !== undefined) {
+      const pYes = parseStrictFiniteNumber(found["noul"]);
+      if (Number.isFinite(pYes) && pYes >= 0 && pYes <= 1) {
+        label = pYes >= 0.5 ? "yes" : "no";
+        confNum =
+          found["confidence"] !== undefined
+            ? parseStrictFiniteNumber(found["confidence"])
+            : Math.max(pYes, 1 - pYes);
+        probs = probs ?? { yes: pYes, no: 1 - pYes };
+      }
+    } else if (
+      q.type === "score" &&
+      found["score"] !== undefined &&
+      found["answer"] === undefined &&
+      found["label"] === undefined
+    ) {
+      // 2. Live /v1beta/decisions `score` shape: { score: <0..N-1>, confidence: <0..1> }
+      const scoreVal = parseStrictFiniteNumber(found["score"]);
+      if (Number.isFinite(scoreVal) && scoreVal >= 0) {
+        const rounded = Math.round(scoreVal);
+        label =
+          Array.isArray(q.criteria) && q.criteria[rounded] !== undefined
+            ? String(q.criteria[rounded]).trim()
+            : String(rounded);
+        confNum = parseStrictFiniteNumber(
+          found["confidence"] ?? found["probability"]
+        );
+      }
+    } else {
+      // 3. `choice` / explicit answer shape: { choice|answer|label|value, confidence|probability }
+      const rawLabel =
+        found["choice"] ?? found["answer"] ?? found["label"] ?? found["value"];
+      if (
+        rawLabel !== undefined &&
+        rawLabel !== null &&
+        String(rawLabel).trim() !== ""
+      ) {
+        label = String(rawLabel).trim();
+      }
+      confNum = parseStrictFiniteNumber(
+        found["confidence"] ?? found["probability"]
+      );
+      if (!Number.isFinite(confNum) && label && probs && label in probs) {
+        confNum = parseStrictFiniteNumber(probs[label]);
+      }
+    }
+
+    if (!label) {
       hasMissingOrInvalid = true;
       answers[q.id] = { label: "unknown", confidence: 0 };
       if (actOn) allGatingMatchActOn = false;
       continue;
     }
-    const label = String(rawLabel).trim();
 
-    // Do not fall back to a question's numeric `score` as confidence; require explicit numeric confidence/probability
-    const rawConf = found["confidence"] ?? found["probability"];
-    const confNum =
-      typeof rawConf === "number"
-        ? rawConf
-        : typeof rawConf === "string" && rawConf.trim() !== ""
-          ? Number(rawConf)
-          : Number.NaN;
     if (!Number.isFinite(confNum) || confNum < 0 || confNum > 1) {
       hasMissingOrInvalid = true;
       answers[q.id] = { label, confidence: 0 };
       if (actOn) allGatingMatchActOn = false;
       continue;
     }
-
-    const probs =
-      typeof found["probabilities"] === "object" &&
-      found["probabilities"] !== null
-        ? (found["probabilities"] as Record<string, number>)
-        : undefined;
 
     answers[q.id] = {
       label,
@@ -213,8 +282,15 @@ function parseDecisionResponse(
       ? Math.min(...gatingConfidences)
       : 0;
 
-  const usage = raw["usageMetadata"] as Record<string, unknown> | undefined;
-  const inputTokens = Number(usage?.["promptTokenCount"] ?? 0);
+  const usage = (raw["usage"] ?? raw["usageMetadata"]) as
+    | Record<string, unknown>
+    | undefined;
+  const inputTokens = Number(
+    usage?.["total_input_tokens"] ??
+      usage?.["inputTokenCount"] ??
+      usage?.["promptTokenCount"] ??
+      0
+  );
 
   return {
     answers,
@@ -223,7 +299,7 @@ function parseDecisionResponse(
     allGatingMatchActOn,
     anyGatingConfidentlyDisqualifies,
     hasGatingQuestions,
-    inputTokens,
+    inputTokens: Number.isFinite(inputTokens) ? inputTokens : 0,
   };
 }
 
@@ -253,16 +329,18 @@ export class DecisionsRunner {
         },
         body: JSON.stringify({
           model: DEFAULT_MODEL,
-          contents: [
-            { parts: [{ text: "Subject: Weekly 50% off sale newsletter" }] },
-          ],
-          questions: [
+          input: [
             {
-              id: "is_promo",
-              question: "Is this a promotional marketing email?",
-              type: "NOUL",
+              type: "text",
+              text: "Subject: Weekly 50% off sale newsletter",
             },
           ],
+          questions: {
+            is_promo: {
+              type: "noul",
+              instructions: "Is this a promotional marketing email?",
+            },
+          },
         }),
       });
       if (!res.ok) {
@@ -453,8 +531,12 @@ export class DecisionsRunner {
 
         const payload = {
           model: DEFAULT_MODEL,
-          systemInstruction: input.rubric.goal,
-          contents: [{ parts: [{ text: contextText }] }],
+          input: [
+            {
+              type: "text",
+              text: `${input.rubric.goal}\n\n${contextText}`,
+            },
+          ],
           questions: toApiQuestions(input.rubric.questions),
         };
 
