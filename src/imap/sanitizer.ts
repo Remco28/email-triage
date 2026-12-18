@@ -46,18 +46,21 @@ function escapeHtml(text: string): string {
 /**
  * Strips HTML tags, CSS, scripts, and tracking noise into clean plain text capped at maxChars.
  */
-export function htmlToPlainText(html: string, maxChars = MAX_SNIPPET_CHARS): string {
+export function htmlToPlainText(
+  html: string,
+  maxChars = MAX_SNIPPET_CHARS
+): string {
   const cap = Math.min(Math.max(maxChars, 100), MAX_SNIPPET_CHARS);
   let text = html
     .replace(/<!--[\s\S]*?-->/g, " ")
-    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, " ")
-    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, " ")
-    .replace(/<head\b[^>]*>[\s\S]*?<\/head>/gi, " ")
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script\s*>/gi, " ")
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style\s*>/gi, " ")
+    .replace(/<head\b[^>]*>[\s\S]*?<\/head\s*>/gi, " ")
     .replace(/<(br|p|div|tr|li|h[1-6])\b[^>]*>/gi, "\n")
     .replace(/<[^>]+>/g, " ");
 
   text = decodeEntities(text)
-    .replace(/\u200b|\u200c|\u200d|\ufeff|\u034f|\u00ad/g, "") // zero-width / preheader spacer chars
+    .replace(/\u200b|\u200c|\u200d|\ufeff|\u034f|\u00ad/g, "")
     .replace(/[ \t\f\v]+/g, " ")
     .replace(/\n[ \t]+/g, "\n")
     .replace(/\n{3,}/g, "\n\n")
@@ -70,8 +73,9 @@ export function htmlToPlainText(html: string, maxChars = MAX_SNIPPET_CHARS): str
 }
 
 /**
- * Produces XSS-safe HTML with all remote images/trackers rewritten to `data-blocked-src`
- * so previews never fire remote requests unless the user explicitly clicks "Load images".
+ * Produces preview HTML with remote images rewritten to `data-blocked-src` and active/media/resource
+ * elements stripped. Always paired with a strict browser Content-Security-Policy inside the
+ * `sandbox=""` iframe so no remote request can fire without explicit user opt-in (F11a).
  */
 export function sanitizeHtmlForPreview(rawHtml: string): {
   html: string;
@@ -79,36 +83,51 @@ export function sanitizeHtmlForPreview(rawHtml: string): {
 } {
   let blockedImageCount = 0;
 
-  // 1. Strip dangerous / noisy elements completely
+  // 1. Strip dangerous, active, stylesheet, and alternate network-bearing elements
   let safe = rawHtml
     .replace(/<!--[\s\S]*?-->/g, "")
-    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, "")
-    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, "")
-    .replace(/<head\b[^>]*>[\s\S]*?<\/head>/gi, "")
-    .replace(/<iframe\b[^>]*>[\s\S]*?<\/iframe>/gi, "")
-    .replace(/<object\b[^>]*>[\s\S]*?<\/object>/gi, "")
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script\s*>/gi, "")
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style\s*>/gi, "")
+    .replace(/<head\b[^>]*>[\s\S]*?<\/head\s*>/gi, "")
+    .replace(/<iframe\b[^>]*>[\s\S]*?<\/iframe\s*>/gi, "")
+    .replace(/<object\b[^>]*>[\s\S]*?<\/object\s*>/gi, "")
     .replace(/<embed\b[^>]*\/?>/gi, "")
-    .replace(/<form\b[^>]*>[\s\S]*?<\/form>/gi, "")
-    .replace(/<svg\b[^>]*>[\s\S]*?<\/svg>/gi, "")
-    .replace(/<(link|meta|base|title)\b[^>]*\/?>/gi, "")
-    .replace(/<\/?(html|body)\b[^>]*>/gi, "");
+    .replace(/<form\b[^>]*>[\s\S]*?<\/form\s*>/gi, "")
+    .replace(/<svg\b[^>]*>[\s\S]*?<\/svg\s*>/gi, "")
+    .replace(/<(video|audio)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, "")
+    .replace(/<(video|audio|source|track|input|link|meta|base|title)\b[^>]*\/?>/gi, "")
+    .replace(/<\/?(html|body|picture)\b[^>]*>/gi, "");
 
-  // 2. Strip inline event handlers (onclick=, onload=, etc.)
-  safe = safe.replace(/\s+on[a-z]+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, "");
+  // Normalize HTML parser alias `<image` to `<img`
+  safe = safe.replace(/<image\b/gi, "<img");
 
-  // 3. Neutralize javascript:/vbscript:/data:text/html URLs in href/src/action
+  // 2. Strip inline event handlers and untrusted resource/placeholder attributes before rewriting
+  safe = safe
+    .replace(/\s+on[a-z]+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, "")
+    .replace(/\s+data-blocked-src\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, "")
+    .replace(/\s+(?:srcset|poster|background)\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, () => {
+      blockedImageCount++;
+      return "";
+    });
+
+  // 3. Neutralize javascript:/vbscript:/data:text/html URLs in href/action/xlink:href
   safe = safe.replace(
     /\s+(href|action|xlink:href)\s*=\s*("|\')?\s*(javascript:|vbscript:|data:text\/html)[^"'\s>]*\2?/gi,
     ' $1="#"'
   );
 
-  // 4. Strip CSS background url(...) remote trackers from inline style attributes
-  safe = safe.replace(/url\s*\(\s*(['"]?)\s*https?:\/\/[^)]+\)/gi, () => {
-    blockedImageCount++;
-    return "none";
-  });
+  // 4. Strip CSS remote url(...) (both http(s):// and protocol-relative //) & image-set()
+  safe = safe
+    .replace(/url\s*\(\s*(['"]?)\s*(?:https?:)?\/\/[^)]+\)/gi, () => {
+      blockedImageCount++;
+      return "none";
+    })
+    .replace(/image-set\s*\([^)]*\)/gi, () => {
+      blockedImageCount++;
+      return "none";
+    });
 
-  // 5. Rewrite every external <img src="http..."> to data-blocked-src so zero trackers fire
+  // 5. Rewrite every external <img src="http..."> or "//..." to data-blocked-src
   safe = safe.replace(/<img\b([^>]*)>/gi, (_match, attrs: string) => {
     const srcMatch = attrs.match(
       /\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i
@@ -125,17 +144,18 @@ export function sanitizeHtmlForPreview(rawHtml: string): {
       return "";
     }
 
+    const cleanedAttrs = attrs
+      .replace(/\bsrc\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "")
+      .replace(/\bsrcset\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "");
+
     if (/^https?:\/\//i.test(src) || /^\/\//.test(src)) {
       blockedImageCount++;
-      const cleanedAttrs = attrs
-        .replace(/\bsrc\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/i, "")
-        .replace(/\bsrcset\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "");
       const safeSrc = escapeHtml(src.startsWith("//") ? `https:${src}` : src);
       return `<img data-blocked-src="${safeSrc}"${cleanedAttrs}>`;
     }
 
-    if (/^data:image\/(png|jpeg|jpg|gif|webp);base64,/i.test(src)) {
-      return `<img${attrs}>`;
+    if (/^data:image\/(png|jpeg|jpg|gif|webp);base64,[a-z0-9+/=\s]+$/i.test(src)) {
+      return `<img src="${escapeHtml(src)}"${cleanedAttrs}>`;
     }
 
     return "";
@@ -185,7 +205,8 @@ export function sanitizeEmailBody(input: {
     return {
       plain_snippet: plain || "(Empty message body)",
       sanitized_html:
-        res.html || `<pre style="white-space:pre-wrap;font-family:inherit;margin:0">${escapeHtml(plain)}</pre>`,
+        res.html ||
+        `<pre style="white-space:pre-wrap;font-family:inherit;margin:0">${escapeHtml(plain)}</pre>`,
       blocked_image_count: res.blockedImageCount,
     };
   }

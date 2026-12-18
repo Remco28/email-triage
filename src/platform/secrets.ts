@@ -29,7 +29,6 @@ export function createSecretStore(paths: AppPaths): SecretStore {
     return new WindowsDpapiSecretStore(paths);
   }
   if (LinuxKeyringSecretStore.isAvailable()) {
-    // Wrap libsecret with vault fallback in case keyring is locked/unavailable at runtime
     return new ResilientSecretStore(
       new LinuxKeyringSecretStore(),
       new EncryptedVaultStore(paths)
@@ -38,7 +37,7 @@ export function createSecretStore(paths: AppPaths): SecretStore {
   return new EncryptedVaultStore(paths);
 }
 
-class ResilientSecretStore implements SecretStore {
+export class ResilientSecretStore implements SecretStore {
   private useFallback = false;
 
   constructor(
@@ -76,15 +75,29 @@ class ResilientSecretStore implements SecretStore {
     return await this.fallback.get(key);
   }
 
+  /**
+   * F23c: Always attempts deletion from BOTH primary and fallback backends,
+   * even after fallback mode activated, and surfaces any incomplete cleanup error.
+   */
   async delete(key: string): Promise<void> {
-    if (!this.useFallback) {
-      try {
-        await this.primary.delete(key);
-      } catch {
-        this.useFallback = true;
-      }
+    const errors: string[] = [];
+    try {
+      await this.primary.delete(key);
+    } catch (err) {
+      errors.push(
+        `primary (${this.primary.backendName}): ${err instanceof Error ? err.message : String(err)}`
+      );
     }
-    await this.fallback.delete(key);
+    try {
+      await this.fallback.delete(key);
+    } catch (err) {
+      errors.push(
+        `fallback (${this.fallback.backendName}): ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+    if (errors.length > 0) {
+      throw new Error(`Incomplete credential deletion for "${key}": ${errors.join("; ")}`);
+    }
   }
 
   async has(key: string): Promise<boolean> {

@@ -5,11 +5,21 @@ export class EphemeralJanitor {
 
   constructor(
     private readonly repo: TriageRepository,
-    private readonly intervalMs = 15 * 60_000
+    private readonly intervalMs = 15 * 60_000,
+    private readonly onPurge?: (purgedCount: number) => void
   ) {}
 
   runOnce(): number {
-    return this.repo.purgeEphemeralBodies(null, "expired");
+    const purged = this.repo.purgeEphemeralBodies(null, "expired");
+    if (purged > 0) {
+      try {
+        this.repo.db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+      } catch {
+        // Ignore checkpoint contention; WAL will checkpoint on next quiet cycle
+      }
+      this.onPurge?.(purged);
+    }
+    return purged;
   }
 
   start(): void {

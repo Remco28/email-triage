@@ -1,17 +1,34 @@
 export type AuthType = "app_password" | "xoauth2";
 export type ProviderKind = "gmail" | "outlook" | "generic";
-export type DeleteMode = "trash" | "expunge";
+export type DeleteMode = "trash";
 export type TriageStatus =
   | "unprocessed"
   | "clustered"
   | "scored"
   | "staged"
   | "whitelisted"
+  | "kept"
   | "executed";
 export type DecisionTier = "tier1_decisions" | "tier2_agent" | "rule";
+export type DecisionBucket = "high_certainty" | "escalate_tier2" | "protect";
 export type SenderRuleType = "whitelist" | "auto_stage_marketing" | "note";
 export type ActionType = "trash" | "archive" | "label" | "label_and_archive";
-export type BatchStatus = "pending" | "executed" | "undone" | "dismissed";
+export type BatchStatus =
+  | "pending"
+  | "executing"
+  | "executed"
+  | "undoing"
+  | "undone"
+  | "dismissed";
+
+export type BatchItemExecutionState =
+  | "pending"
+  | "in_flight"
+  | "executed"
+  | "undone"
+  | "skipped"
+  | "failed"
+  | "uncertain";
 
 export interface AccountRecord {
   id: string;
@@ -27,6 +44,7 @@ export interface AccountRecord {
   sent_folder: string | null;
   archive_folder: string | null;
   delete_mode: DeleteMode;
+  self_addresses: string[];
   last_connected_at: string | null;
   created_at: string;
 }
@@ -39,6 +57,8 @@ export interface FolderStateRecord {
   total_messages: number;
   unseen_messages: number;
   last_uid_synced: number;
+  full_sync_completed_uidvalidity: number | null;
+  full_sync_completed_at: string | null;
   updated_at: string;
 }
 
@@ -67,7 +87,9 @@ export interface MessageRecord {
   triage_status: TriageStatus;
   decision_score: number | null;
   decision_tier: DecisionTier | null;
+  decision_bucket: DecisionBucket | null;
   decision_reason: string | null;
+  protected_reason: string | null;
   staged_at: string | null;
   updated_at: string;
 }
@@ -76,6 +98,7 @@ export interface EphemeralBodyRecord {
   account_id: string;
   folder: string;
   uid: number;
+  uidvalidity: number;
   plain_snippet: string;
   sanitized_html: string;
   blocked_image_count: number;
@@ -118,10 +141,15 @@ export interface ActionBatchItemRecord {
   category: string;
   reason: string;
   excluded: boolean;
-  execution_state: "pending" | "executed" | "undone" | "skipped" | "failed";
+  execution_state: BatchItemExecutionState;
   result_uid: number | null;
+  result_uidvalidity: number | null;
+  dest_folder: string | null;
   original_folder: string;
   message_id: string | null;
+  gm_msgid: string | null;
+  had_target_label_before: boolean;
+  last_error: string | null;
 }
 
 export interface ActionBatchItemView extends ActionBatchItemRecord {
@@ -137,17 +165,24 @@ export interface ActionBatchItemView extends ActionBatchItemRecord {
   plain_snippet?: string;
   sanitized_html?: string;
   blocked_image_count?: number;
+  expires_at?: string;
 }
 
 export interface ActionBatchDetail extends ActionBatchRecord {
   total_count: number;
   active_count: number;
   excluded_count: number;
+  executed_count: number;
+  failed_count: number;
+  skipped_count: number;
+  uncertain_count: number;
   high_certainty_count: number;
   escalated_count: number;
   replied_thread_count: number;
   primary_sender: string;
   uidvalidity_verified: boolean;
+  sent_sync_verified: boolean;
+  sent_synced_at: string | null;
   items: ActionBatchItemView[];
 }
 
@@ -217,6 +252,11 @@ export interface DecisionQuestion {
   type: "noul" | "score" | "choice";
   instructions: string;
   criteria?: string[] | Record<string, string>;
+  /**
+   * Explicit answer values (case-insensitive) that support taking the batch action.
+   * Required on at least one question to ever classify messages as `high_certainty`.
+   */
+  act_on?: string[];
 }
 
 export interface DecisionRubric {
@@ -241,7 +281,7 @@ export interface DecisionItemResult {
     }
   >;
   overall_confidence: number;
-  bucket: "high_certainty" | "escalate_tier2" | "protect";
+  bucket: DecisionBucket;
   protection_reasons: string[];
 }
 
@@ -251,3 +291,6 @@ export const BANDWIDTH_GMAIL_LIMIT_BYTES = 2500 * 1024 * 1024; // 2,500 MB
 export const DEFAULT_PREFLIGHT_COUNT_GATE = 2000;
 export const DEFAULT_SNIPPET_TTL_MINUTES = 24 * 60;
 export const MAX_SNIPPET_CHARS = 2000;
+export const MAX_BATCH_STAGE_ITEMS = 1000;
+export const IMAP_MUTATION_CHUNK_SIZE = 50;
+export const MAX_BODY_FETCH_BYTES = 65_536;

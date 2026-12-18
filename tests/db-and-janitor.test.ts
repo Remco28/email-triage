@@ -92,6 +92,8 @@ describe("Milestone 1: SQLite Staging Layer, Janitor & Encrypted Vault", () => {
         imap_port: 993,
         username: "frank@company.com",
         secret_ref: "imap_ws",
+        trash_folder: "[Gmail]/Trash",
+        sent_folder: "[Gmail]/Sent Mail",
       });
 
       repo.upsertMessages([

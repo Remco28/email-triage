@@ -26,6 +26,11 @@ export interface MockMailbox {
   messages: MockEmail[];
 }
 
+export interface MockImapOptions {
+  capabilities?: string[];
+  createDefaultGmailFolders?: boolean;
+}
+
 function imapQuote(str: string): string {
   return `"${str.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
 }
@@ -114,14 +119,31 @@ function unquote(s: string): string {
   return t;
 }
 
+function parseLabelList(raw: string): string[] {
+  const out: string[] = [];
+  const re = /"((?:\\.|[^"])*)"|([^\s()]+)/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(raw)) !== null) {
+    const val =
+      m[1] !== undefined
+        ? m[1].replace(/\\"/g, '"').replace(/\\\\/g, "\\")
+        : m[2]!;
+    if (val) out.push(val);
+  }
+  return out;
+}
+
 /**
- * Lightweight real-TCP IMAP4rev1 server (supporting Gmail X-GM-EXT-1, MOVE, UIDPLUS, SPECIAL-USE)
- * for deterministic, zero-network integration testing of ImapFlow and our ImapEngine.
+ * Lightweight real-TCP IMAP4rev1 server (supporting configurable capabilities,
+ * Gmail X-GM-EXT-1 labels/emailId, MOVE, UIDPLUS, SPECIAL-USE, partial fetches,
+ * and fault injection) for deterministic integration testing.
  */
 export class MockImapServer {
   private server: Server | null = null;
   private readonly sockets = new Set<Socket>();
   public readonly mailboxes = new Map<string, MockMailbox>();
+  public readonly capabilities: string[];
+  public readonly rejectCommands = new Set<string>();
   public totalConnectionsOpened = 0;
   public currentConnections = 0;
   public maxConcurrentConnections = 0;
@@ -129,35 +151,52 @@ export class MockImapServer {
 
   constructor(
     public readonly validUser = "tester@gmail.com",
-    public readonly validPass = "abcd-efgh-ijkl-mnop"
+    public readonly validPass = "abcd-efgh-ijkl-mnop",
+    opts?: MockImapOptions
   ) {
+    this.capabilities = opts?.capabilities ?? [
+      "IMAP4rev1",
+      "UIDPLUS",
+      "MOVE",
+      "SPECIAL-USE",
+      "X-GM-EXT-1",
+      "LITERAL+",
+    ];
+
     this.mailboxes.set("INBOX", {
       name: "INBOX",
       uidValidity: 1001,
       nextUid: 1,
       messages: [],
     });
-    this.mailboxes.set("[Gmail]/Sent Mail", {
-      name: "[Gmail]/Sent Mail",
-      specialUse: "\\Sent",
-      uidValidity: 1002,
-      nextUid: 1,
-      messages: [],
-    });
-    this.mailboxes.set("[Gmail]/Trash", {
-      name: "[Gmail]/Trash",
-      specialUse: "\\Trash",
-      uidValidity: 1003,
-      nextUid: 1,
-      messages: [],
-    });
-    this.mailboxes.set("[Gmail]/All Mail", {
-      name: "[Gmail]/All Mail",
-      specialUse: "\\All",
-      uidValidity: 1004,
-      nextUid: 1,
-      messages: [],
-    });
+
+    if (opts?.createDefaultGmailFolders !== false) {
+      this.mailboxes.set("[Gmail]/Sent Mail", {
+        name: "[Gmail]/Sent Mail",
+        specialUse: "\\Sent",
+        uidValidity: 1002,
+        nextUid: 1,
+        messages: [],
+      });
+      this.mailboxes.set("[Gmail]/Trash", {
+        name: "[Gmail]/Trash",
+        specialUse: "\\Trash",
+        uidValidity: 1003,
+        nextUid: 1,
+        messages: [],
+      });
+      this.mailboxes.set("[Gmail]/All Mail", {
+        name: "[Gmail]/All Mail",
+        specialUse: "\\All",
+        uidValidity: 1004,
+        nextUid: 1,
+        messages: [],
+      });
+    }
+  }
+
+  private get capLine(): string {
+    return this.capabilities.join(" ");
   }
 
   addEmail(
@@ -176,9 +215,16 @@ export class MockImapServer {
     }
     const uid = email.uid ?? box.nextUid++;
     if (uid >= box.nextUid) box.nextUid = uid + 1;
+    const gmMsgid = email.gmMsgid ?? String(200000 + uid);
     const rec: MockEmail = {
       ...email,
       uid,
+      gmMsgid,
+      gmLabels: email.gmLabels
+        ? [...email.gmLabels]
+        : folder === "INBOX"
+          ? ["\\Inbox"]
+          : [],
     };
     box.messages.push(rec);
     return rec;
@@ -232,9 +278,7 @@ export class MockImapServer {
       if (!socket.destroyed) socket.write(`${line}\r\n`);
     };
 
-    send(
-      "* OK [CAPABILITY IMAP4rev1 UIDPLUS MOVE SPECIAL-USE X-GM-EXT-1 LITERAL+] Mock Gmail IMAP ready"
-    );
+    send(`* OK [CAPABILITY ${this.capLine}] Mock IMAP ready`);
 
     socket.on("close", () => {
       this.sockets.delete(socket);
@@ -248,11 +292,34 @@ export class MockImapServer {
         const line = buffer.slice(0, idx);
         buffer = buffer.slice(idx + 2);
         if (!line.trim()) continue;
-        this.processLine(line, send, () => selectedFolder, (f) => {
-          selectedFolder = f;
-        }, socket);
+        this.processLine(
+          line,
+          send,
+          () => selectedFolder,
+          (f) => {
+            selectedFolder = f;
+          },
+          socket
+        );
       }
     });
+  }
+
+  ensureMailbox(name: string, specialUse?: string): MockMailbox {
+    let box = this.mailboxes.get(name);
+    if (!box) {
+      box = {
+        name,
+        specialUse,
+        uidValidity: 2000 + this.mailboxes.size,
+        nextUid: 1,
+        messages: [],
+      };
+      this.mailboxes.set(name, box);
+    } else if (specialUse && !box.specialUse) {
+      box.specialUse = specialUse;
+    }
+    return box;
   }
 
   private processLine(
@@ -269,7 +336,7 @@ export class MockImapServer {
     const upper = rest.toUpperCase();
 
     if (upper === "CAPABILITY") {
-      send("* CAPABILITY IMAP4rev1 UIDPLUS MOVE SPECIAL-USE X-GM-EXT-1");
+      send(`* CAPABILITY ${this.capLine}`);
       send(`${tag} OK CAPABILITY completed`);
       return;
     }
@@ -297,9 +364,7 @@ export class MockImapServer {
       const user = m ? unquote(m[1]!) : "";
       const pass = m ? unquote(m[3]!) : "";
       if (user === this.validUser && pass === this.validPass) {
-        send(
-          `${tag} OK [CAPABILITY IMAP4rev1 UIDPLUS MOVE SPECIAL-USE X-GM-EXT-1] LOGIN completed`
-        );
+        send(`${tag} OK [CAPABILITY ${this.capLine}] LOGIN completed`);
       } else {
         send(`${tag} NO [AUTHENTICATIONFAILED] Invalid credentials`);
       }
@@ -310,7 +375,6 @@ export class MockImapServer {
       const m = rest.match(/^LIST\s+("([^"]*)"|\S+)\s+("([^"]*)"|\S+)/i);
       const mailboxPattern = m ? unquote(m[3]!) : "*";
       if (mailboxPattern === "") {
-        // RFC 3501 hierarchy delimiter probe: return empty root name only
         send('* LIST (\\Noselect) "/" ""');
         send(`${tag} OK LIST completed`);
         return;
@@ -327,14 +391,7 @@ export class MockImapServer {
 
     if (upper.startsWith("CREATE ")) {
       const folder = unquote(rest.slice(7));
-      if (!this.mailboxes.has(folder)) {
-        this.mailboxes.set(folder, {
-          name: folder,
-          uidValidity: 2000 + this.mailboxes.size,
-          nextUid: 1,
-          messages: [],
-        });
-      }
+      this.ensureMailbox(folder);
       send(`${tag} OK CREATE completed`);
       return;
     }
@@ -383,6 +440,10 @@ export class MockImapServer {
     }
 
     if (upper.startsWith("UID SEARCH ")) {
+      if (this.rejectCommands.has("SEARCH")) {
+        send(`${tag} NO Mock SEARCH rejected`);
+        return;
+      }
       const folder = getSelected();
       const box = folder ? this.mailboxes.get(folder) : null;
       if (!box) {
@@ -391,6 +452,23 @@ export class MockImapServer {
       }
       const query = rest.slice("UID SEARCH ".length);
       let results = [...box.messages];
+
+      const uidSetMatch = query.match(/\bUID\s+(\S+)/i);
+      if (uidSetMatch) {
+        const allowed = new Set(
+          parseUidSet(
+            uidSetMatch[1]!,
+            box.messages.map((x) => x.uid)
+          )
+        );
+        results = results.filter((m) => allowed.has(m.uid));
+      }
+
+      const gmMsgIdMatch = query.match(/X-GM-MSGID\s+("([^"]*)"|\S+)/i);
+      if (gmMsgIdMatch) {
+        const needle = unquote(gmMsgIdMatch[1]!);
+        results = results.filter((m) => String(m.gmMsgid ?? "") === needle);
+      }
 
       const fromMatch = query.match(/FROM\s+("([^"]*)"|\S+)/i);
       if (fromMatch) {
@@ -411,8 +489,9 @@ export class MockImapServer {
       );
       if (hdrMsgIdMatch) {
         const needle = unquote(hdrMsgIdMatch[1]!).toLowerCase();
-        results = results.filter(
-          (m) => m.messageId.toLowerCase() === needle
+        // Real IMAP HEADER search is substring matching
+        results = results.filter((m) =>
+          m.messageId.toLowerCase().includes(needle)
         );
       }
 
@@ -482,12 +561,23 @@ export class MockImapServer {
         const hdrFieldMatch = fetchSpec.match(
           /BODY\.PEEK\[HEADER\.FIELDS\s+\(([^)]+)\)\]/i
         );
+        const partialBodyMatch = fetchSpec.match(
+          /BODY(?:\.PEEK)?\[\]<(\d+)\.(\d+)>/i
+        );
         if (hdrFieldMatch) {
           const fields = hdrFieldMatch[1]!.trim().split(/\s+/);
           const hdrStr = buildHeaders(msg, fields);
           const len = Buffer.byteLength(hdrStr, "utf8");
           parts.push(
             `BODY[HEADER.FIELDS (${hdrFieldMatch[1]!})] {${len}}\r\n${hdrStr}`
+          );
+        } else if (partialBodyMatch) {
+          const start = Number(partialBodyMatch[1]!);
+          const maxLen = Number(partialBodyMatch[2]!);
+          const rawBuf = Buffer.from(rawFull, "utf8");
+          const slice = rawBuf.subarray(start, start + maxLen);
+          parts.push(
+            `BODY[]<${start}> {${slice.length}}\r\n${slice.toString("utf8")}`
           );
         } else if (
           fetchUpper.includes("BODY.PEEK[]") ||
@@ -506,6 +596,14 @@ export class MockImapServer {
 
     if (upper.startsWith("UID COPY ") || upper.startsWith("UID MOVE ")) {
       const isMove = upper.startsWith("UID MOVE ");
+      if (isMove && this.rejectCommands.has("MOVE")) {
+        send(`${tag} NO Mock MOVE rejected`);
+        return;
+      }
+      if (!isMove && this.rejectCommands.has("COPY")) {
+        send(`${tag} NO Mock COPY rejected`);
+        return;
+      }
       const folder = getSelected();
       const srcBox = folder ? this.mailboxes.get(folder) : null;
       if (!srcBox) {
@@ -518,16 +616,7 @@ export class MockImapServer {
         return;
       }
       const targetName = unquote(m[2]!);
-      let dstBox = this.mailboxes.get(targetName);
-      if (!dstBox) {
-        dstBox = {
-          name: targetName,
-          uidValidity: 2000 + this.mailboxes.size,
-          nextUid: 1,
-          messages: [],
-        };
-        this.mailboxes.set(targetName, dstBox);
-      }
+      const dstBox = this.ensureMailbox(targetName);
 
       const srcUids = parseUidSet(
         m[1]!,
@@ -540,7 +629,12 @@ export class MockImapServer {
         if (idx < 0) continue;
         const msg = srcBox.messages[idx]!;
         const newUid = dstBox.nextUid++;
-        dstBox.messages.push({ ...msg, uid: newUid });
+        dstBox.messages.push({
+          ...msg,
+          uid: newUid,
+          flags: [...msg.flags],
+          gmLabels: [...(msg.gmLabels ?? [])],
+        });
         dstUids.push(newUid);
       }
 
@@ -559,20 +653,103 @@ export class MockImapServer {
     }
 
     if (upper.startsWith("UID STORE ")) {
+      if (this.rejectCommands.has("STORE")) {
+        send(`${tag} NO Mock STORE rejected`);
+        return;
+      }
       const folder = getSelected();
       const box = folder ? this.mailboxes.get(folder) : null;
-      if (box && upper.includes("\\DELETED")) {
-        const m = rest.match(/^UID STORE\s+(\S+)\s+/i);
-        if (m) {
+      if (box) {
+        const labelMatch = rest.match(
+          /^UID STORE\s+(\S+)\s+([+-])X-GM-LABELS(?:\.SILENT)?\s+\((.*)\)$/i
+        );
+        if (labelMatch) {
+          const op = labelMatch[2]!;
+          const labels = parseLabelList(labelMatch[3]!);
           const uids = new Set(
             parseUidSet(
-              m[1]!,
+              labelMatch[1]!,
               box.messages.map((x) => x.uid)
             )
           );
+          const toRemoveFromBox = new Set<number>();
+
           for (const msg of box.messages) {
-            if (uids.has(msg.uid) && !msg.flags.includes("\\Deleted")) {
-              msg.flags.push("\\Deleted");
+            if (!uids.has(msg.uid)) continue;
+            msg.gmLabels = msg.gmLabels ?? [];
+            for (const lbl of labels) {
+              if (op === "+") {
+                if (!msg.gmLabels.some((l) => l.toLowerCase() === lbl.toLowerCase())) {
+                  msg.gmLabels.push(lbl);
+                }
+                if (lbl.toLowerCase() === "\\inbox") {
+                  const inbox = this.ensureMailbox("INBOX");
+                  if (!inbox.messages.some((x) => x.gmMsgid === msg.gmMsgid)) {
+                    inbox.messages.push({
+                      ...msg,
+                      uid: inbox.nextUid++,
+                      gmLabels: [...msg.gmLabels],
+                    });
+                  }
+                } else {
+                  const lblBox = this.ensureMailbox(lbl);
+                  if (!lblBox.messages.some((x) => x.gmMsgid === msg.gmMsgid)) {
+                    lblBox.messages.push({
+                      ...msg,
+                      uid: lblBox.nextUid++,
+                      gmLabels: [...msg.gmLabels],
+                    });
+                  }
+                }
+              } else {
+                msg.gmLabels = msg.gmLabels.filter(
+                  (l) => l.toLowerCase() !== lbl.toLowerCase()
+                );
+                if (lbl.toLowerCase() === "\\inbox" && folder === "INBOX") {
+                  // Archiving from Gmail INBOX moves/keeps it in [Gmail]/All Mail and removes from INBOX
+                  const allMail = this.ensureMailbox("[Gmail]/All Mail");
+                  const existingAll = allMail.messages.find(
+                    (x) => x.gmMsgid === msg.gmMsgid
+                  );
+                  if (existingAll) {
+                    existingAll.gmLabels = [...msg.gmLabels];
+                  } else {
+                    allMail.messages.push({
+                      ...msg,
+                      uid: allMail.nextUid++,
+                      gmLabels: [...msg.gmLabels],
+                    });
+                  }
+                  toRemoveFromBox.add(msg.uid);
+                } else if (lbl.toLowerCase() !== "\\inbox") {
+                  const lblBox = this.mailboxes.get(lbl);
+                  if (lblBox) {
+                    lblBox.messages = lblBox.messages.filter(
+                      (x) => x.gmMsgid !== msg.gmMsgid
+                    );
+                  }
+                }
+              }
+            }
+          }
+          if (toRemoveFromBox.size > 0) {
+            box.messages = box.messages.filter(
+              (m) => !toRemoveFromBox.has(m.uid)
+            );
+          }
+        } else if (upper.includes("\\DELETED")) {
+          const m = rest.match(/^UID STORE\s+(\S+)\s+/i);
+          if (m) {
+            const uids = new Set(
+              parseUidSet(
+                m[1]!,
+                box.messages.map((x) => x.uid)
+              )
+            );
+            for (const msg of box.messages) {
+              if (uids.has(msg.uid) && !msg.flags.includes("\\Deleted")) {
+                msg.flags.push("\\Deleted");
+              }
             }
           }
         }
@@ -582,12 +759,29 @@ export class MockImapServer {
     }
 
     if (upper === "EXPUNGE" || upper.startsWith("UID EXPUNGE ")) {
+      if (this.rejectCommands.has("EXPUNGE")) {
+        send(`${tag} NO Mock EXPUNGE rejected`);
+        return;
+      }
       const folder = getSelected();
       const box = folder ? this.mailboxes.get(folder) : null;
       if (box) {
-        box.messages = box.messages.filter(
-          (m) => !m.flags.includes("\\Deleted")
-        );
+        if (upper.startsWith("UID EXPUNGE ")) {
+          const setStr = rest.slice("UID EXPUNGE ".length).trim();
+          const targetUids = new Set(
+            parseUidSet(
+              setStr,
+              box.messages.map((x) => x.uid)
+            )
+          );
+          box.messages = box.messages.filter(
+            (m) => !(targetUids.has(m.uid) && m.flags.includes("\\Deleted"))
+          );
+        } else {
+          box.messages = box.messages.filter(
+            (m) => !m.flags.includes("\\Deleted")
+          );
+        }
       }
       send(`${tag} OK EXPUNGE completed`);
       return;

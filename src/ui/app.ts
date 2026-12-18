@@ -25,6 +25,7 @@ interface AccountInfo {
   sent_folder: string | null;
   archive_folder: string | null;
   last_connected_at: string | null;
+  sent_sync_verified?: boolean;
   active_connections?: number;
   folders: FolderState[];
   today_metrics: SyncMetrics;
@@ -42,6 +43,7 @@ interface BatchItem {
   reason: string;
   excluded: boolean;
   execution_state: string;
+  last_error?: string | null;
   subject: string;
   sender_address: string;
   sender_domain: string;
@@ -54,6 +56,7 @@ interface BatchItem {
   plain_snippet?: string;
   sanitized_html?: string;
   blocked_image_count?: number;
+  expires_at?: string;
 }
 
 interface BatchDetail {
@@ -63,18 +66,30 @@ interface BatchDetail {
   action_type: "trash" | "archive" | "label" | "label_and_archive";
   target_label: string | null;
   summary_reason: string;
-  status: "pending" | "executed" | "undone" | "dismissed";
+  status:
+    | "pending"
+    | "executing"
+    | "executed"
+    | "undoing"
+    | "undone"
+    | "dismissed";
   created_at: string;
   executed_at: string | null;
   undone_at: string | null;
   total_count: number;
   active_count: number;
   excluded_count: number;
+  executed_count: number;
+  failed_count: number;
+  skipped_count: number;
+  uncertain_count: number;
   high_certainty_count: number;
   escalated_count: number;
   replied_thread_count: number;
   primary_sender: string;
   uidvalidity_verified: boolean;
+  sent_sync_verified: boolean;
+  sent_synced_at: string | null;
   items: BatchItem[];
 }
 
@@ -99,21 +114,25 @@ interface McpActivity {
 interface HealthData {
   version: string;
   daemon_url: string;
-  secret_backend: string;
-  active_imap_connections: number;
-  decisions_api_configured: boolean;
-  decisions_api_masked: string | null;
-  bandwidth_warn_bytes: number;
-  bandwidth_pause_bytes: number;
-  mcp_activity: McpActivity[];
+  secret_backend?: string;
+  active_imap_connections?: number;
+  decisions_api_configured?: boolean;
+  decisions_api_masked?: string | null;
+  bandwidth_warn_bytes?: number;
+  bandwidth_pause_bytes?: number;
+  mcp_activity?: McpActivity[];
   platform: string;
   is_wsl: boolean;
+  unlocked?: boolean;
 }
 
 type TabName = "queue" | "mcp" | "accounts" | "history";
 type McpClientKey = "t3" | "claude" | "codex" | "antigravity";
 
 interface AppState {
+  sessionToken: string | null;
+  unlockError: string | null;
+  unlocking: boolean;
   tab: TabName;
   theme: "light" | "dark";
   health: HealthData | null;
@@ -121,11 +140,11 @@ interface AppState {
   selectedAccountId: string | null;
   batches: BatchDetail[];
   selectedBatchId: string | null;
-  selectedItemUid: number | null;
+  selectedItemKey: string | null;
   searchQuery: string;
   rules: SenderRule[];
   loadExternalImages: Record<string, boolean>;
-  loadingPreviewUid: number | null;
+  loadingPreviewKey: string | null;
   mcpClient: McpClientKey;
   mcpCopied: boolean;
   busyBatchId: string | null;
@@ -141,6 +160,9 @@ const prefersDark =
   window.matchMedia?.("(prefers-color-scheme: dark)").matches;
 
 const state: AppState = {
+  sessionToken: sessionStorage.getItem("email-triage:session"),
+  unlockError: null,
+  unlocking: false,
   tab: "queue",
   theme:
     (localStorage.getItem("email-triage:theme") as "light" | "dark" | null) ??
@@ -150,11 +172,11 @@ const state: AppState = {
   selectedAccountId: null,
   batches: [],
   selectedBatchId: null,
-  selectedItemUid: null,
+  selectedItemKey: null,
   searchQuery: "",
   rules: [],
   loadExternalImages: {},
-  loadingPreviewUid: null,
+  loadingPreviewKey: null,
   mcpClient: "t3",
   mcpCopied: false,
   busyBatchId: null,
@@ -164,6 +186,66 @@ const state: AppState = {
   addingAccount: false,
   savingApiKey: false,
 };
+
+let eventSource: EventSource | null = null;
+let sseReconnectTimer: number | null = null;
+
+function itemSelectionKey(item: Pick<BatchItem, "folder" | "uid">): string {
+  return `${item.folder}:${item.uid}`;
+}
+
+function itemConsentKey(
+  item: Pick<BatchItem, "account_id" | "folder" | "uidvalidity" | "uid">
+): string {
+  return `${item.account_id}:${item.folder}:${item.uidvalidity}:${item.uid}`;
+}
+
+function isBodyFresh(item: BatchItem): boolean {
+  if (!item.has_cached_body) return false;
+  if (!item.expires_at) return true;
+  const exp = Date.parse(item.expires_at);
+  return Number.isNaN(exp) || exp > Date.now();
+}
+
+function evictExpiredBodiesInState(): boolean {
+  let changed = false;
+  const now = Date.now();
+  for (const b of state.batches) {
+    for (const it of b.items) {
+      if (it.has_cached_body && it.expires_at) {
+        const exp = Date.parse(it.expires_at);
+        if (!Number.isNaN(exp) && exp <= now) {
+          it.has_cached_body = false;
+          delete it.plain_snippet;
+          delete it.sanitized_html;
+          delete it.blocked_image_count;
+          delete it.expires_at;
+          changed = true;
+        }
+      }
+    }
+  }
+  return changed;
+}
+
+function clearPrivateState(): void {
+  state.sessionToken = null;
+  sessionStorage.removeItem("email-triage:session");
+  state.accounts = [];
+  state.batches = [];
+  state.rules = [];
+  state.selectedBatchId = null;
+  state.selectedItemKey = null;
+  state.loadExternalImages = {};
+  if (eventSource) {
+    eventSource.close();
+    eventSource = null;
+  }
+  if (sseReconnectTimer !== null) {
+    window.clearTimeout(sseReconnectTimer);
+    sseReconnectTimer = null;
+  }
+}
 
 function applyTheme(): void {
   document.documentElement.setAttribute("data-theme", state.theme);
@@ -215,7 +297,7 @@ function actionLabel(batch: BatchDetail): string {
 
 function actionVerb(batch: BatchDetail, acct: AccountInfo | null): string {
   const n = batch.active_count.toLocaleString();
-  const trashName = acct?.trash_folder || "[Gmail]/Trash";
+  const trashName = acct?.trash_folder || "Trash";
   switch (batch.action_type) {
     case "trash":
       return `Move ${n} message${batch.active_count === 1 ? "" : "s"} to ${trashName}`;
@@ -294,24 +376,51 @@ function getMcpSnippets(daemonUrl: string): Record<
 async function api<T>(
   path: string,
   init?: RequestInit
-): Promise<{ ok: boolean; error?: string } & T> {
+): Promise<{ ok: boolean; status?: number; error?: string } & T> {
+  const headers: Record<string, string> = {
+    "content-type": "application/json",
+    ...(init?.headers as Record<string, string> | undefined),
+  };
+  if (state.sessionToken) {
+    headers["authorization"] = `Bearer ${state.sessionToken}`;
+  }
   const res = await fetch(path, {
     ...init,
-    headers: {
-      "content-type": "application/json",
-      ...(init?.headers ?? {}),
-    },
+    headers,
   });
-  return (await res.json()) as { ok: boolean; error?: string } & T;
+  if (res.status === 401 && path !== "/api/auth/unlock") {
+    clearPrivateState();
+    render();
+    return {
+      ok: false,
+      status: 401,
+      error: "Session locked. Enter the startup unlock code.",
+    } as { ok: boolean; status?: number; error?: string } & T;
+  }
+  const json = (await res.json().catch(() => ({
+    ok: false,
+    error: `HTTP ${res.status}`,
+  }))) as { ok: boolean; error?: string } & T;
+  return { ...json, status: res.status };
 }
 
 async function refreshAll(): Promise<void> {
+  if (!state.sessionToken) {
+    render();
+    return;
+  }
+
   const [healthRes, acctRes, batchRes, ruleRes] = await Promise.all([
     api<HealthData>("/api/health"),
     api<{ accounts: AccountInfo[] }>("/api/accounts"),
     api<{ batches: BatchDetail[] }>("/api/batches"),
     api<{ rules: SenderRule[] }>("/api/rules"),
   ]);
+
+  if (!state.sessionToken) {
+    render();
+    return;
+  }
 
   if (healthRes.ok) state.health = healthRes;
   if (acctRes.ok) {
@@ -330,6 +439,7 @@ async function refreshAll(): Promise<void> {
     state.rules = ruleRes.rules;
   }
 
+  evictExpiredBodiesInState();
   ensureValidSelections();
   render();
 }
@@ -346,7 +456,8 @@ function getPendingBatches(): BatchDetail[] {
   const acct = getSelectedAccount();
   return state.batches.filter(
     (b) =>
-      b.status === "pending" && (!acct || b.account_id === acct.id)
+      (b.status === "pending" || b.status === "executing") &&
+      (!acct || b.account_id === acct.id)
   );
 }
 
@@ -354,7 +465,9 @@ function getHistoryBatches(): BatchDetail[] {
   const acct = getSelectedAccount();
   return state.batches.filter(
     (b) =>
-      (b.status === "executed" || b.status === "undone") &&
+      (b.status === "executed" ||
+        b.status === "undoing" ||
+        b.status === "undone") &&
       (!acct || b.account_id === acct.id)
   );
 }
@@ -384,23 +497,34 @@ function ensureValidSelections(): void {
   const batch = getSelectedBatch();
   state.selectedBatchId = batch?.id ?? null;
   if (!batch) {
-    state.selectedItemUid = null;
+    state.selectedItemKey = null;
     return;
   }
   const rows = getFilteredItems(batch);
-  if (!rows.some((r) => r.uid === state.selectedItemUid)) {
-    state.selectedItemUid = rows[0]?.uid ?? null;
+  if (!rows.some((r) => itemSelectionKey(r) === state.selectedItemKey)) {
+    state.selectedItemKey = rows[0] ? itemSelectionKey(rows[0]) : null;
   }
 }
 
+/**
+ * F11a: Browser-enforced Content-Security-Policy placed FIRST inside the sandboxed iframe srcdoc.
+ * Blocks all network fetches (srcset, video poster, table background, CSS url(), @import, etc.)
+ * until the user explicitly clicks "Load images".
+ */
 function buildIframeSrcdoc(item: BatchItem, loadImages: boolean): string {
   let html = item.sanitized_html ?? "";
   if (loadImages) {
     html = html.replace(/\bdata-blocked-src=/gi, "src=");
   }
+  const csp = loadImages
+    ? "default-src 'none'; style-src 'unsafe-inline'; img-src data: https: http:; font-src data:;"
+    : "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:;";
+
   return `<!DOCTYPE html>
 <html>
 <head>
+<meta http-equiv="Content-Security-Policy" content="${csp}" />
+<meta name="referrer" content="no-referrer" />
 <meta charset="utf-8" />
 <style>
   body {
@@ -419,6 +543,29 @@ function buildIframeSrcdoc(item: BatchItem, loadImages: boolean): string {
 </head>
 <body>${html || `<pre style="white-space:pre-wrap;font-family:inherit;margin:0">${esc(item.plain_snippet || "No preview body loaded.")}</pre>`}</body>
 </html>`;
+}
+
+function renderLockScreen(): string {
+  return `<div class="page-view" style="max-width:460px;margin:48px auto;">
+    <section class="section-block" style="border:1px solid var(--border-strong);background:var(--pane);padding:24px;">
+      <h1 class="page-h1" style="margin-bottom:6px;">Unlock Email Triage</h1>
+      <p class="page-desc" style="margin-bottom:14px;">
+        Enter the 8-character <strong>Human UI Unlock Code</strong> shown in the terminal or Windows system tray where you started Email Triage.
+        AI agents cannot approve batches or access this screen without your unlock session.
+      </p>
+      <form id="unlockForm" style="display:flex;flex-direction:column;gap:12px;">
+        <input class="input-field" id="unlockCodeInput" type="text" autocomplete="off" spellcheck="false" style="font-family:var(--font-mono);font-size:16px;letter-spacing:0.08em;text-transform:uppercase;" placeholder="XXXX-XXXX" required />
+        ${
+          state.unlockError
+            ? `<div class="notice-line error">${esc(state.unlockError)}</div>`
+            : ""
+        }
+        <button class="btn btn-solid" type="submit" ${state.unlocking ? "disabled" : ""}>
+          ${state.unlocking ? "Verifying..." : "Unlock Review UI"}
+        </button>
+      </form>
+    </section>
+  </div>`;
 }
 
 function renderStatsStrip(acct: AccountInfo | null): string {
@@ -455,7 +602,10 @@ function renderStatsStrip(acct: AccountInfo | null): string {
   </div>`;
 }
 
-function renderPreviewPane(batch: BatchDetail, item: BatchItem | null): string {
+function renderPreviewPane(
+  batch: BatchDetail,
+  item: BatchItem | null
+): string {
   if (!item) {
     return `<aside class="preview-pane">
       <div class="empty-state">
@@ -465,8 +615,9 @@ function renderPreviewPane(batch: BatchDetail, item: BatchItem | null): string {
     </aside>`;
   }
 
-  const key = `${item.folder}:${item.uid}`;
-  const loadImgs = Boolean(state.loadExternalImages[key]);
+  const consentKey = itemConsentKey(item);
+  const selKey = itemSelectionKey(item);
+  const loadImgs = Boolean(state.loadExternalImages[consentKey]);
   const pct = Math.round(item.confidence * 100);
   const tierLabel =
     item.tier === "tier2_agent"
@@ -475,16 +626,21 @@ function renderPreviewPane(batch: BatchDetail, item: BatchItem | null): string {
         ? "Rule"
         : "Tier 1 Decisions";
 
-  const srcdoc = item.has_cached_body
-    ? buildIframeSrcdoc(item, loadImgs)
-    : "";
+  const hasFreshBody = isBodyFresh(item);
+  const srcdoc = hasFreshBody ? buildIframeSrcdoc(item, loadImgs) : "";
+
+  const replyMeta = item.has_user_reply
+    ? " (User reply detected)"
+    : batch.sent_sync_verified
+      ? " (0 user replies verified)"
+      : " (Sent sync UNVERIFIED)";
 
   return `<aside class="preview-pane">
     <div class="preview-header">
       <h3 class="preview-subject">${esc(item.subject)}</h3>
       <div class="preview-meta">
         <span>From: <strong>${esc(item.sender_address)}</strong></span>
-        <span>${esc(formatDateShort(item.sent_at))} | UID ${item.uid} | ${item.thread_message_count} msg thread${item.has_user_reply ? " (User reply detected)" : " (0 user replies)"}</span>
+        <span>${esc(formatDateShort(item.sent_at))} | ${esc(item.folder)} UID ${item.uid} | ${item.thread_message_count} msg thread${replyMeta}</span>
       </div>
       <div class="preview-actions">
         <button class="btn btn-sm" data-exclude-item="${item.uid}" data-folder="${esc(item.folder)}" data-excluded="${item.excluded ? "0" : "1"}" type="button">
@@ -501,28 +657,24 @@ function renderPreviewPane(batch: BatchDetail, item: BatchItem | null): string {
     </div>
 
     ${
-      item.has_cached_body
-        ? `${
-            (item.blocked_image_count ?? 0) > 0
-              ? `<div class="tracker-banner">
-                  <span>${
-                    loadImgs
-                      ? "External images loaded for this preview."
-                      : `${item.blocked_image_count} external image(s) and trackers blocked.`
-                  }</span>
-                  <button class="btn btn-sm" data-toggle-images="${esc(key)}" type="button">
-                    ${loadImgs ? "Block images" : "Load images"}
-                  </button>
-                </div>`
-              : ""
-          }
+      hasFreshBody
+        ? `<div class="tracker-banner">
+              <span>${
+                loadImgs
+                  ? "External images loaded for this preview."
+                  : `External network loads blocked by CSP${(item.blocked_image_count ?? 0) > 0 ? ` (${item.blocked_image_count} image/tracker tag(s) recognized)` : ""}.`
+              }</span>
+              <button class="btn btn-sm" data-toggle-images="${esc(consentKey)}" type="button">
+                ${loadImgs ? "Block images" : "Load images"}
+              </button>
+            </div>
           <div class="preview-frame-wrap">
             <iframe class="preview-iframe" sandbox="" srcdoc="${esc(srcdoc)}" title="Sanitized email preview"></iframe>
           </div>`
         : `<div class="empty-state" style="padding:28px 16px;border:1px dashed var(--border-strong);background:var(--bg);">
-            <p style="margin:0;">Body not downloaded yet (header-only pass).</p>
-            <button class="btn btn-sm btn-solid" data-fetch-preview="${item.uid}" data-folder="${esc(item.folder)}" ${state.loadingPreviewUid === item.uid ? "disabled" : ""} type="button">
-              ${state.loadingPreviewUid === item.uid ? "Fetching body..." : "Fetch ephemeral preview"}
+            <p style="margin:0;">Body not downloaded or TTL expired.</p>
+            <button class="btn btn-sm btn-solid" data-fetch-preview="${item.uid}" data-folder="${esc(item.folder)}" ${state.loadingPreviewKey === selKey ? "disabled" : ""} type="button">
+              ${state.loadingPreviewKey === selKey ? "Fetching body..." : "Fetch ephemeral preview"}
             </button>
           </div>`
     }
@@ -558,14 +710,21 @@ function renderQueueView(acct: AccountInfo | null): string {
 
   const rows = getFilteredItems(batch);
   const selectedItem =
-    rows.find((r) => r.uid === state.selectedItemUid) ?? rows[0] ?? null;
+    rows.find((r) => itemSelectionKey(r) === state.selectedItemKey) ??
+    rows[0] ??
+    null;
 
   const highPct =
     batch.total_count > 0
       ? Math.round((batch.high_certainty_count / batch.total_count) * 1000) / 10
       : 100;
   const midPct = Math.max(0, Math.round((100 - highPct) * 10) / 10);
-  const isBusy = state.busyBatchId === batch.id;
+  const isBusy =
+    state.busyBatchId === batch.id || batch.status === "executing";
+
+  const replyBadge = batch.sent_sync_verified
+    ? `<strong class="${batch.replied_thread_count > 0 ? "warn-strong" : ""}">${batch.replied_thread_count} replied thread${batch.replied_thread_count === 1 ? "" : "s"} (Sent verified${batch.sent_synced_at ? ` ${esc(formatRelative(batch.sent_synced_at))}` : ""})</strong>`
+    : `<strong class="warn-strong">Reply check UNVERIFIED (sync Sent first)</strong>`;
 
   return `<div class="workspace-3pane">
     <aside class="chunk-rail">
@@ -605,7 +764,7 @@ function renderQueueView(acct: AccountInfo | null): string {
 
         <div class="invariants-row">
           <span>Safety checks: <strong class="${batch.uidvalidity_verified ? "" : "warn-strong"}">${batch.uidvalidity_verified ? "UIDVALIDITY verified" : "UIDVALIDITY mismatch detected"}</strong></span>
-          <span><strong class="${batch.replied_thread_count > 0 ? "warn-strong" : ""}">${batch.replied_thread_count} replied thread${batch.replied_thread_count === 1 ? "" : "s"}</strong></span>
+          <span>${replyBadge}</span>
           <span><strong>Reversible via Undo</strong></span>
         </div>
 
@@ -643,18 +802,20 @@ function renderQueueView(acct: AccountInfo | null): string {
             ${rows
               .map((r) => {
                 const pct = Math.round(r.confidence * 100);
-                const isWarn = pct < 95;
-                const isSel = selectedItem?.uid === r.uid;
+                const isWarn = pct < 95 || r.tier !== "tier1_decisions";
+                const rKey = itemSelectionKey(r);
+                const isSel =
+                  selectedItem && itemSelectionKey(selectedItem) === rKey;
                 const tierShort =
                   r.tier === "tier2_agent"
                     ? "Tier 2 Agent"
                     : r.tier === "rule"
                       ? "Rule"
                       : "Tier 1 Decisions";
-                return `<tr class="${isSel ? "selected " : ""}${r.excluded ? "excluded" : ""}" data-select-uid="${r.uid}">
+                return `<tr class="${isSel ? "selected " : ""}${r.excluded ? "excluded" : ""}" data-select-item-key="${esc(rKey)}">
                   <td class="subj-cell">
                     <div>${esc(r.subject)}</div>
-                    <div class="subj-meta">${esc(r.sender_address)}</div>
+                    <div class="subj-meta">${esc(r.sender_address)} · ${esc(r.folder)}</div>
                   </td>
                   <td style="white-space:nowrap;">${esc(formatDateShort(r.sent_at))}</td>
                   <td>
@@ -701,7 +862,7 @@ function renderMcpView(): string {
     <div class="page-header">
       <div>
         <h1 class="page-h1">Connect AI Agent (MCP)</h1>
-        <p class="page-desc">Connect T3 Code, Claude Code, Codex, or Antigravity to this local daemon. Credentials never leave this process, and agents cannot delete messages without your click.</p>
+        <p class="page-desc">Connect T3 Code, Claude Code, Codex, or Antigravity to this local daemon. Agents authenticate with a stage-only token and cannot execute or undo batches without your unlocked Review UI session.</p>
       </div>
     </div>
 
@@ -710,13 +871,13 @@ function renderMcpView(): string {
         <h2 class="section-title">1. Local Daemon &amp; Guardrail Status</h2>
         <div class="kv-table">
           <span class="kv-k">Daemon endpoint</span><span class="kv-v">${esc(daemonUrl)}</span>
-          <span class="kv-k">MCP bridge binary</span><span class="kv-v">email-triage-mcp (stdio to loopback HTTP)</span>
+          <span class="kv-k">MCP bridge binary</span><span class="kv-v">email-triage-mcp (stdio to authenticated loopback HTTP)</span>
           <span class="kv-k">Credential store</span><span class="kv-v">${esc(state.health?.secret_backend ?? "encrypted")}</span>
-          <span class="kv-k">Mutation policy</span><span class="kv-v status-ok">Stage only (human approval required in UI)</span>
+          <span class="kv-k">Mutation policy</span><span class="kv-v status-ok">Stage only (human unlock + UI click required)</span>
           <span class="kv-k">Active IMAP conns</span><span class="kv-v">${state.health?.active_imap_connections ?? 0} (max 1 per account)</span>
         </div>
         <div style="font-size:13px;color:var(--muted);">
-          Once registered, open T3 Code and ask: <em>"Inspect my connected Gmail account, find high-volume marketing senders, separate receipts from promos, and stage review batches."</em>
+          Once registered, open T3 Code and ask: <em>"Inspect my connected Gmail account, sync Sent and Inbox headers, find high-volume marketing senders, separate receipts from promos, and stage review batches."</em>
         </div>
       </section>
 
@@ -805,7 +966,7 @@ function renderAccountsView(): string {
                       </div>
                     </div>
                     <div style="font-size:12px;color:var(--muted);">
-                      ${esc(a.imap_host)}:${a.imap_port} | Provider: ${esc(a.provider_kind)} | Trash: ${esc(a.trash_folder || "auto")}
+                      ${esc(a.imap_host)}:${a.imap_port} | Provider: ${esc(a.provider_kind)} | Trash: ${esc(a.trash_folder || "unverified (Trash disabled)")}
                     </div>
                     <div style="font-size:12px;color:var(--muted);">
                       Inbox: <strong>${inbox ? inbox.total_messages.toLocaleString() : "—"}</strong> |
@@ -918,7 +1079,7 @@ function renderHistoryView(): string {
     <div class="page-header">
       <div>
         <h1 class="page-h1">Executed Action History &amp; Undo</h1>
-        <p class="page-desc">Every executed batch records its source folder and message identifiers so you can revert mistakes in one click.</p>
+        <p class="page-desc">Every executed batch records destination folder, mailbox generation, and message identity so Undo stays exact and retryable.</p>
       </div>
     </div>
     ${
@@ -933,29 +1094,41 @@ function renderHistoryView(): string {
                 <th>Executed</th>
                 <th>Batch</th>
                 <th>Action</th>
-                <th>Count</th>
+                <th>Results</th>
                 <th>Status</th>
                 <th>Revert</th>
               </tr>
             </thead>
             <tbody>
               ${history
-                .map(
-                  (b) => `<tr>
+                .map((b) => {
+                  const summary = [
+                    `${b.executed_count} executed`,
+                    b.skipped_count > 0 ? `${b.skipped_count} skipped` : "",
+                    b.failed_count > 0 ? `${b.failed_count} failed` : "",
+                    b.uncertain_count > 0
+                      ? `${b.uncertain_count} uncertain`
+                      : "",
+                  ]
+                    .filter(Boolean)
+                    .join(", ");
+                  const canUndo =
+                    b.status === "executed" && b.executed_count > 0;
+                  return `<tr>
                     <td style="white-space:nowrap;">${esc(b.executed_at ? formatRelative(b.executed_at) : "—")}</td>
                     <td style="font-weight:600;">${esc(b.title)}</td>
                     <td class="${actionClass(b.action_type)}">${esc(actionLabel(b))}</td>
-                    <td>${b.active_count.toLocaleString()}</td>
+                    <td>${esc(summary || `${b.total_count} total`)}</td>
                     <td>${esc(b.status)}</td>
                     <td>
                       ${
-                        b.status === "executed"
+                        canUndo
                           ? `<button class="row-btn" data-undo-batch="${esc(b.id)}" ${state.busyBatchId === b.id ? "disabled" : ""} type="button">${state.busyBatchId === b.id ? "Undoing..." : "Undo batch"}</button>`
-                          : `<span class="status-muted">Undone</span>`
+                          : `<span class="status-muted">${b.status === "undone" ? "Undone" : "No reversible items"}</span>`
                       }
                     </td>
-                  </tr>`
-                )
+                  </tr>`;
+                })
                 .join("")}
             </tbody>
           </table>`
@@ -967,6 +1140,24 @@ function render(): void {
   applyTheme();
   const root = document.getElementById("app");
   if (!root) return;
+
+  if (!state.sessionToken) {
+    root.innerHTML = `
+      <header class="topbar">
+        <div class="brand-group">
+          <span class="wordmark">
+            <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="5" width="18" height="14" rx="1"/><path d="m3 7 9 6 9-6"/></svg>
+            Email Triage
+          </span>
+        </div>
+        <div class="topbar-right">
+          <button class="btn btn-sm" id="themeToggle" type="button">${state.theme === "dark" ? "Light" : "Dark"}</button>
+        </div>
+      </header>
+      ${renderLockScreen()}
+    `;
+    return;
+  }
 
   const acct = getSelectedAccount();
   const pendingCount = getPendingBatches().length;
@@ -1006,6 +1197,7 @@ function render(): void {
       </nav>
 
       <div class="topbar-right">
+        <button class="btn btn-sm" id="lockBtn" type="button">Lock</button>
         <button class="btn btn-sm" id="themeToggle" type="button">${state.theme === "dark" ? "Light" : "Dark"}</button>
       </div>
     </header>
@@ -1072,13 +1264,6 @@ async function handleSaveApiKey(verify: boolean): Promise<void> {
 document.addEventListener("click", async (ev) => {
   const target = ev.target as HTMLElement;
 
-  const navBtn = target.closest<HTMLElement>("[data-nav]");
-  if (navBtn) {
-    state.tab = navBtn.dataset["nav"] as TabName;
-    render();
-    return;
-  }
-
   if (target.id === "themeToggle") {
     state.theme = state.theme === "dark" ? "light" : "dark";
     localStorage.setItem("email-triage:theme", state.theme);
@@ -1086,10 +1271,26 @@ document.addEventListener("click", async (ev) => {
     return;
   }
 
+  if (target.id === "lockBtn") {
+    await api("/api/auth/lock", { method: "POST", body: "{}" }).catch(
+      () => undefined
+    );
+    clearPrivateState();
+    render();
+    return;
+  }
+
+  const navBtn = target.closest<HTMLElement>("[data-nav]");
+  if (navBtn) {
+    state.tab = navBtn.dataset["nav"] as TabName;
+    render();
+    return;
+  }
+
   const batchBtn = target.closest<HTMLElement>("[data-select-batch]");
   if (batchBtn) {
     state.selectedBatchId = batchBtn.dataset["selectBatch"] ?? null;
-    state.selectedItemUid = null;
+    state.selectedItemKey = null;
     ensureValidSelections();
     render();
     return;
@@ -1103,10 +1304,16 @@ document.addEventListener("click", async (ev) => {
     const uid = Number(excludeBtn.dataset["excludeItem"]);
     const folder = excludeBtn.dataset["folder"] || "INBOX";
     const excluded = excludeBtn.dataset["excluded"] === "1";
-    await api(`/api/batches/${encodeURIComponent(batch.id)}/items/exclude`, {
-      method: "POST",
-      body: JSON.stringify({ folder, uid, excluded }),
-    });
+    const res = await api(
+      `/api/batches/${encodeURIComponent(batch.id)}/items/exclude`,
+      {
+        method: "POST",
+        body: JSON.stringify({ folder, uid, excluded }),
+      }
+    );
+    if (!res.ok) {
+      showToast(res.error ?? "Could not update item exclusion.");
+    }
     await refreshAll();
     return;
   }
@@ -1142,7 +1349,7 @@ document.addEventListener("click", async (ev) => {
     const uid = Number(fetchPrev.dataset["fetchPreview"]);
     const folder = fetchPrev.dataset["folder"] || "INBOX";
     if (!state.selectedAccountId) return;
-    state.loadingPreviewUid = uid;
+    state.loadingPreviewKey = `${folder}:${uid}`;
     render();
     await api("/api/messages/preview", {
       method: "POST",
@@ -1152,14 +1359,14 @@ document.addEventListener("click", async (ev) => {
         uid,
       }),
     });
-    state.loadingPreviewUid = null;
+    state.loadingPreviewKey = null;
     await refreshAll();
     return;
   }
 
-  const row = target.closest<HTMLElement>("[data-select-uid]");
+  const row = target.closest<HTMLElement>("[data-select-item-key]");
   if (row && !target.closest("button")) {
-    state.selectedItemUid = Number(row.dataset["selectUid"]);
+    state.selectedItemKey = row.dataset["selectItemKey"] ?? null;
     render();
     return;
   }
@@ -1170,7 +1377,14 @@ document.addEventListener("click", async (ev) => {
     state.busyBatchId = batchId;
     render();
     const res = await api<{
-      result?: { executed_count: number; purged_body_rows: number };
+      result?: {
+        executed_count: number;
+        skipped_count: number;
+        failed_count: number;
+        uncertain_count: number;
+        purged_body_rows: number;
+        errors: string[];
+      };
     }>(`/api/batches/${encodeURIComponent(batchId)}/execute`, {
       method: "POST",
       body: "{}",
@@ -1179,9 +1393,18 @@ document.addEventListener("click", async (ev) => {
     if (!res.ok) {
       showToast(`Execution error: ${res.error}`);
     } else {
+      const r = res.result;
+      const parts = [
+        `Executed ${r?.executed_count ?? 0}`,
+        r?.skipped_count ? `${r.skipped_count} skipped` : "",
+        r?.failed_count ? `${r.failed_count} failed` : "",
+        r?.uncertain_count ? `${r.uncertain_count} uncertain` : "",
+        `purged ${r?.purged_body_rows ?? 0} cached bodies`,
+      ].filter(Boolean);
+      const errNote = r?.errors?.length ? ` — ${r.errors[0]}` : "";
       showToast(
-        `Executed ${res.result?.executed_count ?? 0} message(s) and purged ${res.result?.purged_body_rows ?? 0} cached bodies.`,
-        batchId
+        `${parts.join(", ")}.${errNote}`,
+        (r?.executed_count ?? 0) > 0 ? batchId : undefined
       );
     }
     await refreshAll();
@@ -1193,15 +1416,34 @@ document.addEventListener("click", async (ev) => {
     const batchId = undoBtn.dataset["undoBatch"]!;
     state.busyBatchId = batchId;
     render();
-    const res = await api<{ result?: { restored_count: number } }>(
-      `/api/batches/${encodeURIComponent(batchId)}/undo`,
-      { method: "POST", body: "{}" }
-    );
+    const res = await api<{
+      result?: {
+        restored_count: number;
+        failed_count: number;
+        remaining_executed_count: number;
+        errors: string[];
+      };
+    }>(`/api/batches/${encodeURIComponent(batchId)}/undo`, {
+      method: "POST",
+      body: "{}",
+    });
     state.busyBatchId = null;
     if (!res.ok) {
       showToast(`Undo error: ${res.error}`);
     } else {
-      showToast(`Restored ${res.result?.restored_count ?? 0} message(s).`);
+      const r = res.result;
+      const parts = [
+        `Restored ${r?.restored_count ?? 0} message(s)`,
+        r?.failed_count ? `${r.failed_count} failed` : "",
+        r?.remaining_executed_count
+          ? `${r.remaining_executed_count} remaining (click Undo to retry)`
+          : "",
+      ].filter(Boolean);
+      const errNote = r?.errors?.length ? ` — ${r.errors[0]}` : "";
+      showToast(
+        `${parts.join(", ")}.${errNote}`,
+        (r?.remaining_executed_count ?? 0) > 0 ? batchId : undefined
+      );
     }
     await refreshAll();
     return;
@@ -1210,11 +1452,15 @@ document.addEventListener("click", async (ev) => {
   const dismissBtn = target.closest<HTMLElement>("[data-dismiss-batch]");
   if (dismissBtn) {
     const batchId = dismissBtn.dataset["dismissBatch"]!;
-    await api(`/api/batches/${encodeURIComponent(batchId)}/dismiss`, {
+    const res = await api(`/api/batches/${encodeURIComponent(batchId)}/dismiss`, {
       method: "POST",
       body: "{}",
     });
-    showToast("Batch dismissed without touching your mailbox.");
+    showToast(
+      res.ok
+        ? "Batch dismissed without touching your mailbox."
+        : `Dismiss failed: ${res.error}`
+    );
     await refreshAll();
     return;
   }
@@ -1249,7 +1495,9 @@ document.addEventListener("click", async (ev) => {
       body: "{}",
     });
     showToast(
-      res.ok ? "IMAP TLS connection and folder stats verified." : `Test failed: ${res.error}`
+      res.ok
+        ? "IMAP TLS connection and folder stats verified."
+        : `Test failed: ${res.error}`
     );
     await refreshAll();
     return;
@@ -1261,9 +1509,12 @@ document.addEventListener("click", async (ev) => {
     if (!window.confirm("Remove this account and its local staging cache?")) {
       return;
     }
-    await api(`/api/accounts/${encodeURIComponent(id)}`, {
+    const res = await api(`/api/accounts/${encodeURIComponent(id)}`, {
       method: "DELETE",
     });
+    if (!res.ok) {
+      showToast(`Remove account failed: ${res.error}`);
+    }
     await refreshAll();
     return;
   }
@@ -1282,7 +1533,9 @@ document.addEventListener("click", async (ev) => {
       method: "POST",
       body: JSON.stringify({ mode: "all_bodies" }),
     });
-    showToast(`Purged ${res.purged_rows ?? 0} ephemeral body rows from SQLite.`);
+    showToast(
+      `Purged ${res.purged_rows ?? 0} ephemeral body rows from SQLite.`
+    );
     await refreshAll();
     return;
   }
@@ -1298,7 +1551,8 @@ document.addEventListener("change", (ev) => {
   if (target.id === "accountSwitcher") {
     state.selectedAccountId = target.value;
     state.selectedBatchId = null;
-    state.selectedItemUid = null;
+    state.selectedItemKey = null;
+    state.loadExternalImages = {};
     ensureValidSelections();
     render();
   }
@@ -1320,6 +1574,33 @@ document.addEventListener("input", (ev) => {
 
 document.addEventListener("submit", async (ev) => {
   const form = ev.target as HTMLFormElement;
+  if (form.id === "unlockForm") {
+    ev.preventDefault();
+    const inp = document.getElementById(
+      "unlockCodeInput"
+    ) as HTMLInputElement | null;
+    const code = inp?.value.trim() ?? "";
+    if (!code) return;
+    state.unlocking = true;
+    state.unlockError = null;
+    render();
+    const res = await api<{ session_token?: string }>("/api/auth/unlock", {
+      method: "POST",
+      body: JSON.stringify({ code }),
+    });
+    state.unlocking = false;
+    if (!res.ok || !res.session_token) {
+      state.unlockError = res.error ?? "Invalid unlock code.";
+      render();
+      return;
+    }
+    state.sessionToken = res.session_token;
+    sessionStorage.setItem("email-triage:session", res.session_token);
+    connectEvents();
+    await refreshAll();
+    return;
+  }
+
   if (form.id === "addAccountForm") {
     ev.preventDefault();
     const fd = new FormData(form);
@@ -1380,6 +1661,7 @@ document.addEventListener("submit", async (ev) => {
 
 // Keyboard Triage Shortcuts (J/K move, X exclude, / search, Space load preview)
 document.addEventListener("keydown", async (ev) => {
+  if (!state.sessionToken) return;
   const activeTag = document.activeElement?.tagName.toLowerCase();
   if (
     activeTag === "input" ||
@@ -1397,42 +1679,50 @@ document.addEventListener("keydown", async (ev) => {
   const rows = getFilteredItems(batch);
   if (rows.length === 0) return;
 
-  const idx = rows.findIndex((r) => r.uid === state.selectedItemUid);
+  const idx = rows.findIndex(
+    (r) => itemSelectionKey(r) === state.selectedItemKey
+  );
   if (ev.key === "j" || ev.key === "ArrowDown") {
     ev.preventDefault();
     const next = rows[Math.min(rows.length - 1, Math.max(0, idx + 1))];
     if (next) {
-      state.selectedItemUid = next.uid;
+      state.selectedItemKey = itemSelectionKey(next);
       render();
     }
   } else if (ev.key === "k" || ev.key === "ArrowUp") {
     ev.preventDefault();
     const prev = rows[Math.max(0, idx - 1)];
     if (prev) {
-      state.selectedItemUid = prev.uid;
+      state.selectedItemKey = itemSelectionKey(prev);
       render();
     }
   } else if (ev.key === "x" || ev.key === "X") {
     const cur = rows[idx];
     if (!cur) return;
     ev.preventDefault();
-    await api(`/api/batches/${encodeURIComponent(batch.id)}/items/exclude`, {
-      method: "POST",
-      body: JSON.stringify({
-        folder: cur.folder,
-        uid: cur.uid,
-        excluded: !cur.excluded,
-      }),
-    });
+    const res = await api(
+      `/api/batches/${encodeURIComponent(batch.id)}/items/exclude`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          folder: cur.folder,
+          uid: cur.uid,
+          excluded: !cur.excluded,
+        }),
+      }
+    );
+    if (!res.ok) {
+      showToast(res.error ?? "Could not update item exclusion.");
+    }
     await refreshAll();
   } else if (ev.key === "/") {
     ev.preventDefault();
     document.getElementById("tableSearch")?.focus();
   } else if (ev.key === " ") {
     const cur = rows[idx];
-    if (cur && !cur.has_cached_body && state.selectedAccountId) {
+    if (cur && !isBodyFresh(cur) && state.selectedAccountId) {
       ev.preventDefault();
-      state.loadingPreviewUid = cur.uid;
+      state.loadingPreviewKey = itemSelectionKey(cur);
       render();
       await api("/api/messages/preview", {
         method: "POST",
@@ -1442,16 +1732,38 @@ document.addEventListener("keydown", async (ev) => {
           uid: cur.uid,
         }),
       });
-      state.loadingPreviewUid = null;
+      state.loadingPreviewKey = null;
       await refreshAll();
     }
   }
 });
 
-// Live SSE Subscription
+// Evict expired previews on tab focus & periodic tick (F24a)
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible" && state.sessionToken) {
+    if (evictExpiredBodiesInState()) render();
+    void refreshAll();
+  }
+});
+
+window.setInterval(() => {
+  if (state.sessionToken && evictExpiredBodiesInState()) {
+    render();
+  }
+}, 30_000);
+
+// Live SSE Subscription (Authenticated via ?s= token)
 function connectEvents(): void {
+  if (!state.sessionToken) return;
+  if (eventSource) {
+    eventSource.close();
+    eventSource = null;
+  }
   try {
-    const es = new EventSource("/api/events");
+    const es = new EventSource(
+      `/api/events?s=${encodeURIComponent(state.sessionToken)}`
+    );
+    eventSource = es;
     const reloadEvents = [
       "batch_staged",
       "batch_updated",
@@ -1462,6 +1774,7 @@ function connectEvents(): void {
       "metrics_updated",
       "settings_updated",
       "mcp_activity",
+      "cache_purged",
     ];
     for (const evt of reloadEvents) {
       es.addEventListener(evt, () => {
@@ -1470,12 +1783,28 @@ function connectEvents(): void {
     }
     es.onerror = () => {
       es.close();
-      window.setTimeout(connectEvents, 3000);
+      eventSource = null;
+      if (state.sessionToken) {
+        sseReconnectTimer = window.setTimeout(connectEvents, 3000);
+      }
     };
   } catch {
     // ignore if EventSource unavailable
   }
 }
 
-void refreshAll();
-connectEvents();
+async function boot(): Promise<void> {
+  if (state.sessionToken) {
+    const st = await api<{ unlocked?: boolean }>("/api/auth/status");
+    if (!st.ok || !st.unlocked) {
+      clearPrivateState();
+    } else {
+      connectEvents();
+      await refreshAll();
+      return;
+    }
+  }
+  render();
+}
+
+void boot();

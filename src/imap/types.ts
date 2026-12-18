@@ -42,6 +42,8 @@ export interface ImapHeaderSyncResult {
   total_matching: number;
   uidvalidity: number;
   uidvalidity_changed: boolean;
+  cursor_reset: boolean;
+  pruned_count: number;
   bytes_downloaded: number;
   daily_bytes_used: number;
   daily_bytes_remaining: number;
@@ -53,6 +55,7 @@ export interface ImapBatchExecutionResult {
   executed_count: number;
   skipped_count: number;
   failed_count: number;
+  uncertain_count: number;
   purged_body_rows: number;
   uidvalidity_mismatch: boolean;
   errors: string[];
@@ -62,6 +65,7 @@ export interface ImapBatchUndoResult {
   batch_id: string;
   restored_count: number;
   failed_count: number;
+  remaining_executed_count: number;
   errors: string[];
 }
 
@@ -103,9 +107,13 @@ export interface ImapEngineInterface {
     paused_for_bandwidth: boolean;
   }>;
 
-  executeActionBatch(batch: ActionBatchDetail): Promise<ImapBatchExecutionResult>;
+  executeActionBatch(
+    batchId: string | ActionBatchDetail
+  ): Promise<ImapBatchExecutionResult>;
 
-  undoActionBatch(batch: ActionBatchDetail): Promise<ImapBatchUndoResult>;
+  undoActionBatch(
+    batchId: string | ActionBatchDetail
+  ): Promise<ImapBatchUndoResult>;
 
   getActiveConnectionCount(accountId?: string): number;
 

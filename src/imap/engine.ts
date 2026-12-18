@@ -4,13 +4,21 @@ import type { TriageRepository } from "../db/repository.ts";
 import { computeThreadKey } from "../db/repository.ts";
 import { accountSecretKey, type SecretStore } from "../platform/secrets.ts";
 import {
+  collectProtectionReasons,
+  isReservedSystemLabel,
+} from "../shared/protection.ts";
+import {
   BANDWIDTH_HARD_PAUSE_BYTES,
   BANDWIDTH_WARN_BYTES,
   DEFAULT_PREFLIGHT_COUNT_GATE,
   DEFAULT_SNIPPET_TTL_MINUTES,
+  IMAP_MUTATION_CHUNK_SIZE,
+  MAX_BODY_FETCH_BYTES,
   MAX_SNIPPET_CHARS,
   type AccountRecord,
   type ActionBatchDetail,
+  type ActionBatchItemView,
+  type BatchItemExecutionState,
   type EphemeralBodyRecord,
   type MessageRecord,
   type ProviderKind,
@@ -32,6 +40,14 @@ interface AccountSession {
   queue: Promise<unknown>;
   capabilities: Set<string>;
   isGmail: boolean;
+}
+
+export class ConflictError extends Error {
+  readonly statusCode = 409;
+  constructor(message: string) {
+    super(message);
+    this.name = "ConflictError";
+  }
 }
 
 const BACKOFF_MS = [400, 1200, 2800];
@@ -132,21 +148,63 @@ function buildSearchObject(criteria?: SearchCriteria): SearchObject {
   return hasAny ? obj : { all: true };
 }
 
+function hasAnySearchCriteria(criteria?: SearchCriteria): boolean {
+  if (!criteria) return false;
+  return Boolean(
+    criteria.from ||
+      criteria.to ||
+      criteria.subject ||
+      criteria.text ||
+      criteria.since ||
+      criteria.before ||
+      criteria.unseen === true ||
+      (criteria.larger_bytes && criteria.larger_bytes > 0) ||
+      criteria.gmail_raw
+  );
+}
+
+function requireLiveUidValidity(client: ImapFlow): number {
+  const raw =
+    client.mailbox && typeof client.mailbox === "object"
+      ? client.mailbox.uidValidity
+      : undefined;
+  if (raw === undefined || raw === null) {
+    throw new Error("IMAP server did not report mailbox UIDVALIDITY.");
+  }
+  const num = Number(raw);
+  if (!Number.isFinite(num) || num <= 0) {
+    throw new Error(`Invalid mailbox UIDVALIDITY: ${String(raw)}`);
+  }
+  return num;
+}
+
+function chunkArray<T>(arr: T[], size: number): T[][] {
+  const out: T[][] = [];
+  for (let i = 0; i < arr.length; i += size) {
+    out.push(arr.slice(i, i + size));
+  }
+  return out;
+}
+
 /**
  * Guardrailed, single-connection-per-account IMAP engine.
  * - Strictly 1 active IMAP connection per account via serialized FIFO command queue.
- * - Header-only default sync with RFC 5322 + Gmail X-GM-THRID threading capture.
- * - UIDVALIDITY verification prior to any destructive or label mutation.
- * - Rolling 24h bandwidth tracking with warn (500 MB) and body-fetch pause (1,500 MB).
+ * - Mandatory TLS or STARTTLS (plaintext fallback forbidden outside explicit local test fixtures).
+ * - Capability-checked mutations (never uses ImapFlow's unsafe COPY+DELETE fallback or mailbox-wide EXPUNGE).
+ * - Per-chunk SQLite persistence, live UIDVALIDITY verification, exact identity Undo, and execute-time protection rechecks.
  */
 export class ImapEngine implements ImapEngineInterface {
   private readonly sessions = new Map<string, AccountSession>();
+  private readonly closingAccounts = new Set<string>();
+  // Tracks unfiltered sync runs that began from cursor_uid === null for a given (account, folder, uidvalidity)
+  private readonly unfilteredSyncOrigins = new Set<string>();
 
   constructor(
     private readonly repo: TriageRepository,
     private readonly secrets: SecretStore,
     private readonly opts?: {
       rejectUnauthorized?: boolean;
+      allowInsecureLocalTest?: boolean;
       preflightThreshold?: number;
       bandwidthWarnBytes?: number;
       bandwidthPauseBytes?: number;
@@ -171,7 +229,16 @@ export class ImapEngine implements ImapEngineInterface {
   /**
    * Serializes every IMAP command for a given account through its single connection.
    */
-  private enqueue<T>(accountId: string, fn: (session: AccountSession) => Promise<T>): Promise<T> {
+  private enqueue<T>(
+    accountId: string,
+    fn: (session: AccountSession) => Promise<T>,
+    allowWhileClosing = false
+  ): Promise<T> {
+    if (!allowWhileClosing && this.closingAccounts.has(accountId)) {
+      return Promise.reject(
+        new ConflictError(`Account ${accountId} is currently closing.`)
+      );
+    }
     const session = this.getSession(accountId);
     const run = session.queue.then(
       () => fn(session),
@@ -217,10 +284,21 @@ export class ImapEngine implements ImapEngineInterface {
         ? { user: account.username, accessToken: secret }
         : { user: account.username, pass: secret };
 
+    // F17: Mandatory TLS or STARTTLS. Never silently downgrade to plaintext!
+    const isLocalTest =
+      this.opts?.allowInsecureLocalTest === true &&
+      (account.imap_host === "127.0.0.1" || account.imap_host === "localhost");
+    const useImplicitTls = account.use_tls || (!isLocalTest && account.imap_port === 993);
+
     const client = new ImapFlow({
       host: account.imap_host,
       port: account.imap_port,
-      secure: account.use_tls,
+      secure: useImplicitTls,
+      ...(useImplicitTls
+        ? {}
+        : isLocalTest
+          ? {}
+          : { doSTARTTLS: true }),
       auth,
       logger: false,
       tls: {
@@ -236,19 +314,22 @@ export class ImapEngine implements ImapEngineInterface {
       }
     });
     client.on("error", () => {
-      // Errors are surfaced through active promises; prevent unhandled emitter crash
+      // Errors are surfaced through active promises
     });
 
     await client.connect();
     session.client = client;
     session.capabilities = new Set(Array.from(client.capabilities.keys()));
-    session.isGmail =
-      session.capabilities.has("X-GM-EXT-1") ||
-      account.imap_host.toLowerCase().includes("gmail.com");
+    // Require advertised X-GM-EXT-1 capability for Gmail-specific mutations
+    session.isGmail = session.capabilities.has("X-GM-EXT-1");
 
     return client;
   }
 
+  /**
+   * Retry wrapper ONLY for read-only IMAP operations (verify, count, header sync).
+   * Mutations NEVER run inside withRetry.
+   */
   private async withRetry<T>(
     accountId: string,
     account: AccountRecord,
@@ -294,6 +375,167 @@ export class ImapEngine implements ImapEngineInterface {
     return account;
   }
 
+  // ---------- Safe IMAP Mutation Primitives (F04, F05, F10) ----------
+
+  private async assertSafeLabelTarget(
+    client: ImapFlow,
+    account: AccountRecord,
+    label: string
+  ): Promise<void> {
+    if (isReservedSystemLabel(label, account)) {
+      throw new Error(
+        `Forbidden label target "${label}": cannot target INBOX or a system/special-use folder.`
+      );
+    }
+    const boxes = await client.list();
+    const match = boxes.find(
+      (b) => b.path.toLowerCase() === label.trim().toLowerCase()
+    );
+    if (match) {
+      if (match.specialUse) {
+        throw new Error(
+          `Forbidden label target "${label}": server marks it as special-use (${match.specialUse}).`
+        );
+      }
+      if (match.flags && match.flags.has("\\Noselect")) {
+        throw new Error(
+          `Forbidden label target "${label}": folder is non-selectable.`
+        );
+      }
+    }
+  }
+
+  private async safeMove(
+    client: ImapFlow,
+    session: AccountSession,
+    uidSeq: string,
+    destination: string
+  ): Promise<{ uidMap?: Map<number, number>; uidValidity: number | null }> {
+    if (session.capabilities.has("MOVE")) {
+      const res = await client.messageMove(uidSeq, destination, { uid: true });
+      if (!res || typeof res !== "object") {
+        throw new Error(
+          `IMAP UID MOVE to "${destination}" was rejected by server.`
+        );
+      }
+      const uv =
+        "uidValidity" in res && res.uidValidity !== undefined
+          ? Number(res.uidValidity)
+          : null;
+      return {
+        uidMap: "uidMap" in res ? (res.uidMap as Map<number, number> | undefined) : undefined,
+        uidValidity: uv && Number.isFinite(uv) ? uv : null,
+      };
+    }
+
+    // Explicit safe fallback ONLY when UIDPLUS is supported (never rely on ImapFlow's unsafe move.js fallback!)
+    if (!session.capabilities.has("UIDPLUS")) {
+      throw new Error(
+        `Server supports neither MOVE nor UIDPLUS; refusing unsafe move to "${destination}".`
+      );
+    }
+
+    const copyRes = await client.messageCopy(uidSeq, destination, { uid: true });
+    if (!copyRes || typeof copyRes !== "object") {
+      throw new Error(
+        `IMAP UID COPY to "${destination}" failed; originals left untouched.`
+      );
+    }
+    const uidMap =
+      "uidMap" in copyRes
+        ? (copyRes.uidMap as Map<number, number> | undefined)
+        : undefined;
+    if (!uidMap || uidMap.size === 0) {
+      throw new Error(
+        `IMAP UID COPY to "${destination}" returned no COPYUID mapping; refusing to delete originals.`
+      );
+    }
+
+    const copiedSourceSeq = Array.from(uidMap.keys()).join(",");
+    await this.safeDelete(client, session, copiedSourceSeq);
+
+    const uv =
+      "uidValidity" in copyRes && copyRes.uidValidity !== undefined
+        ? Number(copyRes.uidValidity)
+        : null;
+    return {
+      uidMap,
+      uidValidity: uv && Number.isFinite(uv) ? uv : null,
+    };
+  }
+
+  private async safeCopy(
+    client: ImapFlow,
+    uidSeq: string,
+    destination: string
+  ): Promise<{ uidMap?: Map<number, number>; uidValidity: number | null }> {
+    const res = await client.messageCopy(uidSeq, destination, { uid: true });
+    if (!res || typeof res !== "object") {
+      throw new Error(
+        `IMAP UID COPY to "${destination}" was rejected by server.`
+      );
+    }
+    const uv =
+      "uidValidity" in res && res.uidValidity !== undefined
+        ? Number(res.uidValidity)
+        : null;
+    return {
+      uidMap: "uidMap" in res ? (res.uidMap as Map<number, number> | undefined) : undefined,
+      uidValidity: uv && Number.isFinite(uv) ? uv : null,
+    };
+  }
+
+  private async safeDelete(
+    client: ImapFlow,
+    session: AccountSession,
+    uidSeq: string
+  ): Promise<void> {
+    if (!session.capabilities.has("UIDPLUS")) {
+      throw new Error(
+        "Server lacks UIDPLUS; refusing delete to prevent mailbox-wide EXPUNGE."
+      );
+    }
+    const flagged = await client.messageFlagsAdd(uidSeq, ["\\Deleted"], {
+      uid: true,
+    });
+    if (!flagged) {
+      throw new Error("Failed to flag messages \\Deleted before UID EXPUNGE.");
+    }
+    const deleted = await client.messageDelete(uidSeq, { uid: true });
+    if (!deleted) {
+      throw new Error("IMAP UID EXPUNGE rejected by server.");
+    }
+  }
+
+  private async safeGmailLabels(
+    client: ImapFlow,
+    session: AccountSession,
+    uidSeq: string,
+    labels: string[],
+    mode: "add" | "remove"
+  ): Promise<void> {
+    if (!session.capabilities.has("X-GM-EXT-1")) {
+      throw new Error("Gmail X-GM-EXT-1 capability is required for label operations.");
+    }
+    const ok =
+      mode === "add"
+        ? await client.messageFlagsAdd(uidSeq, labels, {
+            uid: true,
+            useLabels: true,
+          })
+        : await client.messageFlagsRemove(uidSeq, labels, {
+            uid: true,
+            useLabels: true,
+          });
+    if (!ok) {
+      throw new Error(
+        `Gmail label ${mode} (${labels.join(", ")}) rejected by server.`
+      );
+    }
+  }
+
+  // ---------- Discovery, Count, Header Sync ----------
+
   async verifyAndDiscover(
     account: AccountRecord,
     secretOverride?: string
@@ -315,40 +557,85 @@ export class ImapEngine implements ImapEngineInterface {
             ? "outlook"
             : "generic";
 
+        const selectableByLower = new Map<string, string>();
         const keyFoldersToStat: Array<{
           path: string;
           specialUse: string | null;
         }> = [];
 
         for (const box of list) {
+          const isNoSelect = Boolean(box.flags && box.flags.has("\\Noselect"));
+          if (!isNoSelect) {
+            selectableByLower.set(box.path.toLowerCase(), box.path);
+          }
+
+          // Prefer extension-reported SPECIAL-USE (not name guesses)
           const su = box.specialUse ?? null;
-          if (su === "\\Trash") trashFolder = box.path;
-          if (su === "\\Sent") sentFolder = box.path;
-          if (su === "\\Archive" || su === "\\All") {
+          const isExtension =
+            "specialUseSource" in box
+              ? (box as { specialUseSource?: string }).specialUseSource === "extension"
+              : true;
+
+          if (!isNoSelect && su === "\\Trash" && (isExtension || !trashFolder)) {
+            trashFolder = box.path;
+          }
+          if (!isNoSelect && su === "\\Sent" && (isExtension || !sentFolder)) {
+            sentFolder = box.path;
+          }
+          if (
+            !isNoSelect &&
+            (su === "\\Archive" || su === "\\All") &&
+            (isExtension || !archiveFolder)
+          ) {
             if (!archiveFolder || su === "\\Archive") {
               archiveFolder = box.path;
             }
           }
           if (
-            box.path.toUpperCase() === "INBOX" ||
-            su === "\\Trash" ||
-            su === "\\Sent" ||
-            su === "\\Archive" ||
-            su === "\\All"
+            !isNoSelect &&
+            (box.path.toUpperCase() === "INBOX" ||
+              su === "\\Trash" ||
+              su === "\\Sent" ||
+              su === "\\Archive" ||
+              su === "\\All")
           ) {
             keyFoldersToStat.push({ path: box.path, specialUse: su });
           }
         }
 
-        // Fallbacks when server omits SPECIAL-USE attributes
+        // F26c / B7: Only fall back to well-known names if that exact selectable folder EXISTS in LIST!
         if (!trashFolder) {
-          trashFolder = isGmail ? "[Gmail]/Trash" : "Trash";
+          for (const candidate of isGmail
+            ? ["[Gmail]/Trash", "[Google Mail]/Trash"]
+            : ["Trash", "Deleted Items", "Deleted Messages"]) {
+            const found = selectableByLower.get(candidate.toLowerCase());
+            if (found) {
+              trashFolder = found;
+              break;
+            }
+          }
         }
         if (!sentFolder) {
-          sentFolder = isGmail ? "[Gmail]/Sent Mail" : "Sent";
+          for (const candidate of isGmail
+            ? ["[Gmail]/Sent Mail", "[Google Mail]/Sent Mail"]
+            : ["Sent", "Sent Items", "Sent Messages"]) {
+            const found = selectableByLower.get(candidate.toLowerCase());
+            if (found) {
+              sentFolder = found;
+              break;
+            }
+          }
         }
         if (!archiveFolder) {
-          archiveFolder = isGmail ? "[Gmail]/All Mail" : "Archive";
+          for (const candidate of isGmail
+            ? ["[Gmail]/All Mail", "[Google Mail]/All Mail"]
+            : ["Archive"]) {
+            const found = selectableByLower.get(candidate.toLowerCase());
+            if (found) {
+              archiveFolder = found;
+              break;
+            }
+          }
         }
 
         if (keyFoldersToStat.length === 0) {
@@ -364,12 +651,12 @@ export class ImapEngine implements ImapEngineInterface {
               uidValidity: true,
               uidNext: true,
             });
-            const uidvalidity = Number(st.uidValidity ?? 1);
+            const uidvalidity = Number(st.uidValidity ?? 0);
             const total = Number(st.messages ?? 0);
             const unseen = Number(st.unseen ?? 0);
             const uidnext = st.uidNext ? Number(st.uidNext) : null;
 
-            if (this.repo.getAccount(account.id)) {
+            if (uidvalidity > 0 && this.repo.getAccount(account.id)) {
               this.repo.upsertFolderState({
                 account_id: account.id,
                 folder: item.path,
@@ -428,8 +715,12 @@ export class ImapEngine implements ImapEngineInterface {
     return this.withRetry(accountId, account, async (client) => {
       const lock = await client.getMailboxLock(folder);
       try {
-        const uidvalidity = Number(client.mailbox && typeof client.mailbox === "object" ? client.mailbox.uidValidity ?? 1 : 1);
-        const totalInFolder = Number(client.mailbox && typeof client.mailbox === "object" ? client.mailbox.exists ?? 0 : 0);
+        const uidvalidity = requireLiveUidValidity(client);
+        const totalInFolder = Number(
+          client.mailbox && typeof client.mailbox === "object"
+            ? client.mailbox.exists ?? 0
+            : 0
+        );
         this.repo.upsertFolderState({
           account_id: accountId,
           folder,
@@ -438,14 +729,19 @@ export class ImapEngine implements ImapEngineInterface {
         });
 
         const searchObj = buildSearchObject(criteria);
-        const uids = (await client.search(searchObj, { uid: true })) || [];
-        const sorted = Array.isArray(uids) ? [...uids].sort((a, b) => a - b) : [];
+        const rawUids = await client.search(searchObj, { uid: true });
+        if (rawUids === false) {
+          throw new Error(`IMAP SEARCH failed in folder "${folder}".`);
+        }
+        const sorted = Array.isArray(rawUids)
+          ? [...rawUids].sort((a, b) => a - b)
+          : [];
 
         return {
           account_id: accountId,
           folder,
           count: sorted.length,
-          estimated_header_bytes: sorted.length * 1400, // ~1.4 KB average header payload
+          estimated_header_bytes: sorted.length * 1400,
           uidvalidity,
           exceeds_preflight_gate: sorted.length > threshold,
           preflight_threshold: threshold,
@@ -457,112 +753,172 @@ export class ImapEngine implements ImapEngineInterface {
     });
   }
 
-  async syncHeadersBatch(
-    accountId: string,
-    folder = "INBOX",
+  private async syncHeadersOnClient(
+    client: ImapFlow,
+    session: AccountSession,
+    account: AccountRecord,
+    folder: string,
     opts?: {
       batch_size?: number;
       cursor_uid?: number | null;
       criteria?: SearchCriteria;
     }
   ): Promise<ImapHeaderSyncResult> {
-    const account = this.requireAccount(accountId);
     const batchSize = Math.min(Math.max(opts?.batch_size ?? 500, 1), 1000);
-    const cursorUid = opts?.cursor_uid ?? null;
     const warnLimit = this.opts?.bandwidthWarnBytes ?? BANDWIDTH_WARN_BYTES;
     const pauseLimit =
       this.opts?.bandwidthPauseBytes ?? BANDWIDTH_HARD_PAUSE_BYTES;
+    const isUnfiltered = !hasAnySearchCriteria(opts?.criteria);
 
-    return this.withRetry(accountId, account, async (client, session) => {
-      const lock = await client.getMailboxLock(folder);
-      try {
-        const uidvalidity = Number(
-          client.mailbox && typeof client.mailbox === "object"
-            ? client.mailbox.uidValidity ?? 1
-            : 1
-        );
-        const totalInFolder = Number(
-          client.mailbox && typeof client.mailbox === "object"
-            ? client.mailbox.exists ?? 0
-            : 0
-        );
+    const lock = await client.getMailboxLock(folder);
+    try {
+      const uidvalidity = requireLiveUidValidity(client);
+      const totalInFolder = Number(
+        client.mailbox && typeof client.mailbox === "object"
+          ? client.mailbox.exists ?? 0
+          : 0
+      );
 
-        const fsResult = this.repo.upsertFolderState({
-          account_id: accountId,
+      const fsResult = this.repo.upsertFolderState({
+        account_id: account.id,
+        folder,
+        uidvalidity,
+        total_messages: totalInFolder,
+      });
+
+      const syncOriginKey = `${account.id}:${folder}:${uidvalidity}`;
+      let effectiveCursor = opts?.cursor_uid ?? null;
+      let cursorReset = false;
+
+      // F22: Reset stale cursor automatically when UIDVALIDITY changed!
+      if (fsResult.uidvalidityChanged && effectiveCursor !== null) {
+        effectiveCursor = null;
+        cursorReset = true;
+        this.unfilteredSyncOrigins.delete(syncOriginKey);
+      }
+
+      if (isUnfiltered && effectiveCursor === null) {
+        this.unfilteredSyncOrigins.add(syncOriginKey);
+      }
+
+      const searchObj = buildSearchObject(opts?.criteria);
+      const rawUids = await client.search(searchObj, { uid: true });
+      // F22 safety: search() returns false on failure — NEVER treat false as an empty mailbox!
+      if (rawUids === false) {
+        throw new Error(`IMAP SEARCH failed in folder "${folder}".`);
+      }
+      const allUids = Array.isArray(rawUids)
+        ? [...rawUids].sort((a, b) => a - b)
+        : [];
+
+      const remainingUids =
+        effectiveCursor !== null
+          ? allUids.filter((u) => u > effectiveCursor)
+          : allUids;
+      const pageUids = remainingUids.slice(0, batchSize);
+      const nextCursor =
+        remainingUids.length > batchSize
+          ? pageUids[pageUids.length - 1] ?? null
+          : null;
+
+      // Determine whether this completes a full unfiltered sweep from the start (or incremental top-up after one)
+      const prevFullSync =
+        fsResult.state.full_sync_completed_uidvalidity === uidvalidity;
+      const completesFullSync =
+        isUnfiltered &&
+        nextCursor === null &&
+        (this.unfilteredSyncOrigins.has(syncOriginKey) ||
+          effectiveCursor === null ||
+          prevFullSync);
+
+      let prunedCount = 0;
+      if (completesFullSync) {
+        prunedCount = this.repo.pruneMissingFolderUids(
+          account.id,
           folder,
-          uidvalidity,
-          total_messages: totalInFolder,
-        });
+          allUids
+        );
+      }
 
-        const searchObj = buildSearchObject(opts?.criteria);
-        const rawUids = (await client.search(searchObj, { uid: true })) || [];
-        const allUids = Array.isArray(rawUids)
-          ? [...rawUids].sort((a, b) => a - b)
-          : [];
-
-        const remainingUids =
-          cursorUid !== null ? allUids.filter((u) => u > cursorUid) : allUids;
-        const pageUids = remainingUids.slice(0, batchSize);
-        const nextCursor =
-          remainingUids.length > batchSize
-            ? pageUids[pageUids.length - 1] ?? null
-            : null;
-
-        if (pageUids.length === 0) {
-          const metrics = this.repo.getTodayMetrics(accountId);
-          return {
-            account_id: accountId,
+      if (pageUids.length === 0) {
+        if (completesFullSync) {
+          this.repo.upsertFolderState({
+            account_id: account.id,
             folder,
-            fetched_count: 0,
-            next_cursor_uid: null,
-            total_matching: allUids.length,
             uidvalidity,
-            uidvalidity_changed: fsResult.uidvalidityChanged,
-            bytes_downloaded: 0,
-            daily_bytes_used: metrics.bytes_downloaded,
-            daily_bytes_remaining: Math.max(
-              0,
-              pauseLimit - metrics.bytes_downloaded
-            ),
-            bandwidth_warning: metrics.bytes_downloaded >= warnLimit,
-          };
+            total_messages: totalInFolder,
+            mark_full_sync_complete: true,
+          });
         }
-
-        const uidSeq = pageUids.join(",");
-        let bytesDownloaded = 0;
-        const records: Array<Omit<MessageRecord, "updated_at">> = [];
-        const selfEmail = account.username.trim().toLowerCase();
-
-        const fetchQuery: Record<string, unknown> = {
-          uid: true,
-          flags: true,
-          size: true,
-          envelope: true,
-          headers: [
-            "from",
-            "to",
-            "cc",
-            "subject",
-            "date",
-            "message-id",
-            "in-reply-to",
-            "references",
-            "list-unsubscribe",
-          ],
+        const metrics = this.repo.getTodayMetrics(account.id);
+        return {
+          account_id: account.id,
+          folder,
+          fetched_count: 0,
+          next_cursor_uid: null,
+          total_matching: allUids.length,
+          uidvalidity,
+          uidvalidity_changed: fsResult.uidvalidityChanged,
+          cursor_reset: cursorReset,
+          pruned_count: prunedCount,
+          bytes_downloaded: 0,
+          daily_bytes_used: metrics.bytes_downloaded,
+          daily_bytes_remaining: Math.max(
+            0,
+            pauseLimit - metrics.bytes_downloaded
+          ),
+          bandwidth_warning: metrics.bytes_downloaded >= warnLimit,
         };
-        if (session.isGmail) {
-          fetchQuery["threadId"] = true;
-          fetchQuery["emailId"] = true;
-          fetchQuery["labels"] = true;
-        }
+      }
 
+      const uidSeq = pageUids.join(",");
+      let bytesDownloaded = 0;
+      const records: Array<
+        Omit<MessageRecord, "updated_at" | "decision_bucket" | "protected_reason">
+      > = [];
+      const selfEmails = new Set(
+        [
+          account.username.trim().toLowerCase(),
+          ...account.self_addresses.map((a) => a.toLowerCase()),
+        ].filter(Boolean)
+      );
+      const isSentFolder =
+        account.sent_folder !== null
+          ? folder === account.sent_folder
+          : folder.toLowerCase().includes("sent");
+      const learnedSentSenders: string[] = [];
+
+      const fetchQuery: Record<string, unknown> = {
+        uid: true,
+        flags: true,
+        size: true,
+        envelope: true,
+        headers: [
+          "from",
+          "to",
+          "cc",
+          "subject",
+          "date",
+          "message-id",
+          "in-reply-to",
+          "references",
+          "list-unsubscribe",
+        ],
+      };
+      if (session.isGmail) {
+        fetchQuery["threadId"] = true;
+        fetchQuery["emailId"] = true;
+        fetchQuery["labels"] = true;
+      }
+
+      try {
         for await (const msg of client.fetch(uidSeq, fetchQuery, {
           uid: true,
         })) {
           const headerBuf = Buffer.isBuffer(msg.headers)
             ? msg.headers
             : Buffer.alloc(0);
-          bytesDownloaded += headerBuf.length + 256; // envelope + framing overhead
+          bytesDownloaded += headerBuf.length + 256;
 
           const hdrMap = parseRawHeaders(headerBuf);
           const env = msg.envelope;
@@ -603,13 +959,17 @@ export class ImapEngine implements ImapEngineInterface {
             ? new Date(env.date).toISOString()
             : new Date().toISOString();
           const hasListUnsub = hdrMap.has("list-unsubscribe");
+          const hasSentLabel = gmLabels.some(
+            (l) => l.toLowerCase() === "\\sent"
+          );
+          if (isSentFolder && fromAddr !== "unknown@unknown") {
+            learnedSentSenders.push(fromAddr);
+          }
           const isFromSelf =
-            fromAddr === selfEmail ||
-            folder.toLowerCase().includes("sent") ||
-            (account.sent_folder !== null && folder === account.sent_folder);
+            selfEmails.has(fromAddr) || isSentFolder || hasSentLabel;
 
           records.push({
-            account_id: accountId,
+            account_id: account.id,
             folder,
             uid: msg.uid,
             uidvalidity,
@@ -637,43 +997,71 @@ export class ImapEngine implements ImapEngineInterface {
             staged_at: null,
           });
         }
-
-        this.repo.upsertMessages(records);
-        const maxUid = pageUids[pageUids.length - 1] ?? 0;
-        this.repo.upsertFolderState({
-          account_id: accountId,
-          folder,
-          uidvalidity,
-          total_messages: totalInFolder,
-          last_uid_synced: maxUid,
-        });
-
-        const metrics = this.repo.recordMetrics(accountId, {
-          bytes_downloaded: bytesDownloaded,
-          headers_fetched: records.length,
-        });
-
-        return {
-          account_id: accountId,
-          folder,
-          fetched_count: records.length,
-          next_cursor_uid: nextCursor,
-          total_matching: allUids.length,
-          uidvalidity,
-          uidvalidity_changed: fsResult.uidvalidityChanged,
-          bytes_downloaded: bytesDownloaded,
-          daily_bytes_used: metrics.bytes_downloaded,
-          daily_bytes_remaining: Math.max(
-            0,
-            pauseLimit - metrics.bytes_downloaded
-          ),
-          bandwidth_warning: metrics.bytes_downloaded >= warnLimit,
-        };
       } finally {
-        lock.release();
+        if (bytesDownloaded > 0 || records.length > 0) {
+          this.repo.recordMetrics(account.id, {
+            bytes_downloaded: bytesDownloaded,
+            headers_fetched: records.length,
+          });
+        }
       }
-    });
+
+      if (learnedSentSenders.length > 0) {
+        this.repo.addSelfAddresses(account.id, learnedSentSenders);
+      }
+
+      this.repo.upsertMessages(records);
+      const maxUid = pageUids[pageUids.length - 1] ?? 0;
+      this.repo.upsertFolderState({
+        account_id: account.id,
+        folder,
+        uidvalidity,
+        total_messages: totalInFolder,
+        last_uid_synced: isUnfiltered ? maxUid : undefined,
+        mark_full_sync_complete: completesFullSync,
+      });
+
+      const metrics = this.repo.getTodayMetrics(account.id);
+
+      return {
+        account_id: account.id,
+        folder,
+        fetched_count: records.length,
+        next_cursor_uid: nextCursor,
+        total_matching: allUids.length,
+        uidvalidity,
+        uidvalidity_changed: fsResult.uidvalidityChanged,
+        cursor_reset: cursorReset,
+        pruned_count: prunedCount,
+        bytes_downloaded: bytesDownloaded,
+        daily_bytes_used: metrics.bytes_downloaded,
+        daily_bytes_remaining: Math.max(
+          0,
+          pauseLimit - metrics.bytes_downloaded
+        ),
+        bandwidth_warning: metrics.bytes_downloaded >= warnLimit,
+      };
+    } finally {
+      lock.release();
+    }
   }
+
+  async syncHeadersBatch(
+    accountId: string,
+    folder = "INBOX",
+    opts?: {
+      batch_size?: number;
+      cursor_uid?: number | null;
+      criteria?: SearchCriteria;
+    }
+  ): Promise<ImapHeaderSyncResult> {
+    const account = this.requireAccount(accountId);
+    return this.withRetry(accountId, account, (client, session) =>
+      this.syncHeadersOnClient(client, session, account, folder, opts)
+    );
+  }
+
+  // ---------- Bounded, UIDVALIDITY-Guarded Ephemeral Snippets (F14, F18) ----------
 
   async fetchEphemeralSnippets(
     accountId: string,
@@ -702,50 +1090,103 @@ export class ImapEngine implements ImapEngineInterface {
     const pauseLimit =
       this.opts?.bandwidthPauseBytes ?? BANDWIDTH_HARD_PAUSE_BYTES;
 
-    const snippets: EphemeralBodyRecord[] = [];
-    const missingUids: number[] = [];
+    // F18: Cache check, bandwidth admission, and download ALL run inside the per-account queue!
+    return this.enqueue(accountId, async (session) => {
+      const folderState = this.repo.getFolderState(accountId, folder);
+      const expectedUv = folderState?.uidvalidity;
 
-    for (const uid of uids) {
-      if (!opts?.force_refresh) {
-        const cached = this.repo.getEphemeralBody(accountId, folder, uid);
-        if (cached) {
-          snippets.push(cached);
-          continue;
+      const snippets: EphemeralBodyRecord[] = [];
+      const missingUids: number[] = [];
+
+      for (const uid of uids) {
+        if (!opts?.force_refresh) {
+          const cached = this.repo.getEphemeralBody(
+            accountId,
+            folder,
+            uid,
+            expectedUv
+          );
+          if (cached) {
+            snippets.push(cached);
+            continue;
+          }
         }
+        missingUids.push(uid);
       }
-      missingUids.push(uid);
-    }
 
-    if (missingUids.length === 0) {
-      const m = this.repo.getTodayMetrics(accountId);
-      return {
-        snippets,
-        bytes_downloaded: 0,
-        daily_bytes_remaining: Math.max(0, pauseLimit - m.bytes_downloaded),
-        paused_for_bandwidth: m.bytes_downloaded >= pauseLimit,
-      };
-    }
+      if (missingUids.length === 0) {
+        const m = this.repo.getTodayMetrics(accountId);
+        return {
+          snippets,
+          bytes_downloaded: 0,
+          daily_bytes_remaining: Math.max(0, pauseLimit - m.bytes_downloaded),
+          paused_for_bandwidth: m.bytes_downloaded >= pauseLimit,
+        };
+      }
 
-    const currentMetrics = this.repo.getTodayMetrics(accountId);
-    if (currentMetrics.bytes_downloaded >= pauseLimit) {
-      return {
-        snippets,
-        bytes_downloaded: 0,
-        daily_bytes_remaining: 0,
-        paused_for_bandwidth: true,
-      };
-    }
+      const startMetrics = this.repo.getTodayMetrics(accountId);
+      if (startMetrics.bytes_downloaded >= pauseLimit) {
+        return {
+          snippets,
+          bytes_downloaded: 0,
+          daily_bytes_remaining: 0,
+          paused_for_bandwidth: true,
+        };
+      }
 
-    return this.withRetry(accountId, account, async (client) => {
+      const client = await this.ensureConnected(session, account);
       const lock = await client.getMailboxLock(folder);
+      let bytesDownloaded = 0;
+      let fetchedBodies = 0;
+      let paused = false;
+
       try {
-        let bytesDownloaded = 0;
-        let fetchedBodies = 0;
+        // F14: Verify live mailbox UIDVALIDITY before fetching bodies!
+        const liveUidValidity = requireLiveUidValidity(client);
+        const fsRes = this.repo.upsertFolderState({
+          account_id: accountId,
+          folder,
+          uidvalidity: liveUidValidity,
+        });
+        if (fsRes.uidvalidityChanged) {
+          // Stale UIDs were invalidated; do not pair replacement messages with old headers
+          return {
+            snippets: [],
+            bytes_downloaded: 0,
+            daily_bytes_remaining: Math.max(
+              0,
+              pauseLimit - startMetrics.bytes_downloaded
+            ),
+            paused_for_bandwidth: false,
+          };
+        }
+
+        const remainingBudget = Math.max(
+          0,
+          pauseLimit - startMetrics.bytes_downloaded
+        );
+        if (remainingBudget <= 0) {
+          return {
+            snippets,
+            bytes_downloaded: 0,
+            daily_bytes_remaining: 0,
+            paused_for_bandwidth: true,
+          };
+        }
+
+        // Fetch bounded prefix per message (MAX_BODY_FETCH_BYTES = 64 KiB) to avoid pulling giant attachments!
+        const perMsgCap = Math.max(
+          1024,
+          Math.min(MAX_BODY_FETCH_BYTES, remainingBudget)
+        );
         const seq = missingUids.join(",");
 
         for await (const msg of client.fetch(
           seq,
-          { uid: true, source: true },
+          {
+            uid: true,
+            source: { start: 0, maxLength: perMsgCap },
+          },
           { uid: true }
         )) {
           const rawBuf = Buffer.isBuffer(msg.source)
@@ -774,6 +1215,7 @@ export class ImapEngine implements ImapEngineInterface {
             account_id: accountId,
             folder,
             uid: msg.uid,
+            uidvalidity: liveUidValidity,
             plain_snippet: sanitized.plain_snippet,
             sanitized_html: sanitized.sanitized_html,
             blocked_image_count: sanitized.blocked_image_count,
@@ -781,347 +1223,966 @@ export class ImapEngine implements ImapEngineInterface {
           });
           snippets.push(saved);
 
-          if (
-            currentMetrics.bytes_downloaded + bytesDownloaded >=
-            pauseLimit
-          ) {
+          if (startMetrics.bytes_downloaded + bytesDownloaded >= pauseLimit) {
+            paused = true;
             break;
           }
         }
-
-        const updatedMetrics = this.repo.recordMetrics(accountId, {
-          bytes_downloaded: bytesDownloaded,
-          bodies_fetched: fetchedBodies,
-        });
-
-        return {
-          snippets,
-          bytes_downloaded: bytesDownloaded,
-          daily_bytes_remaining: Math.max(
-            0,
-            pauseLimit - updatedMetrics.bytes_downloaded
-          ),
-          paused_for_bandwidth: updatedMetrics.bytes_downloaded >= pauseLimit,
-        };
       } finally {
         lock.release();
+        // Always record transferred bytes even if the fetch loop failed mid-way!
+        if (bytesDownloaded > 0 || fetchedBodies > 0) {
+          this.repo.recordMetrics(accountId, {
+            bytes_downloaded: bytesDownloaded,
+            bodies_fetched: fetchedBodies,
+          });
+        }
       }
+
+      const updatedMetrics = this.repo.getTodayMetrics(accountId);
+      return {
+        snippets,
+        bytes_downloaded: bytesDownloaded,
+        daily_bytes_remaining: Math.max(
+          0,
+          pauseLimit - updatedMetrics.bytes_downloaded
+        ),
+        paused_for_bandwidth:
+          paused || updatedMetrics.bytes_downloaded >= pauseLimit,
+      };
     });
   }
 
+  // ---------- Safe, Chunked, Persisted Execution (F03b, F04–F09, F12, F13) ----------
+
   async executeActionBatch(
-    batch: ActionBatchDetail
+    batchOrId: string | ActionBatchDetail
   ): Promise<ImapBatchExecutionResult> {
-    const account = this.requireAccount(batch.account_id);
-    const activeItems = batch.items.filter(
-      (it) => !it.excluded && it.execution_state === "pending"
-    );
-
-    if (activeItems.length === 0) {
-      return {
-        batch_id: batch.id,
-        executed_count: 0,
-        skipped_count: batch.items.length,
-        failed_count: 0,
-        purged_body_rows: 0,
-        uidvalidity_mismatch: false,
-        errors: [],
-      };
+    const batchId = typeof batchOrId === "string" ? batchOrId : batchOrId.id;
+    const preDetail = this.repo.getActionBatchDetail(batchId);
+    if (!preDetail) {
+      throw new Error(`Batch not found: ${batchId}`);
     }
+    const account = this.requireAccount(preDetail.account_id);
 
-    // Group active items by source folder
-    const byFolder = new Map<string, typeof activeItems>();
-    for (const it of activeItems) {
-      const arr = byFolder.get(it.folder) ?? [];
-      arr.push(it);
-      byFolder.set(it.folder, arr);
+    // F13: Atomic claim pending -> executing BEFORE entering queue or snapshotting items!
+    if (!this.repo.claimBatchForExecution(batchId)) {
+      throw new ConflictError(
+        `Batch ${batchId} is already ${preDetail.status} and cannot be executed.`
+      );
     }
 
     const errors: string[] = [];
     let executedCount = 0;
-    let skippedCount = batch.items.length - activeItems.length;
+    let skippedCount = 0;
     let failedCount = 0;
+    let uncertainCount = 0;
     let purgedBodyRows = 0;
     let uidvalidityMismatch = false;
 
-    const itemResults: Array<{
-      folder: string;
-      uid: number;
-      state: "executed" | "skipped" | "failed";
-      result_uid?: number | null;
-    }> = [];
+    let finalState = { fullyUndone: false, remainingExecuted: 0 };
+    try {
+      await this.enqueue(account.id, async (session) => {
+        // Reload authoritative batch detail AFTER claim (B3)
+        const batch = this.repo.getActionBatchDetail(batchId)!;
+        const freshAccount = this.requireAccount(batch.account_id);
 
-    for (const it of batch.items) {
-      if (it.excluded) {
-        itemResults.push({ folder: it.folder, uid: it.uid, state: "skipped" });
-      }
-    }
+        const activeItems = batch.items.filter(
+          (it) => !it.excluded && it.execution_state === "pending"
+        );
+        const excludedItems = batch.items.filter(
+          (it) => it.excluded && it.execution_state === "pending"
+        );
 
-    await this.withRetry(account.id, account, async (client, session) => {
-      const trashFolder =
-        account.trash_folder ??
-        (session.isGmail ? "[Gmail]/Trash" : "Trash");
-      const archiveFolder =
-        account.archive_folder ??
-        (session.isGmail ? "[Gmail]/All Mail" : "Archive");
-
-      // Ensure label folder exists if labeling
-      if (
-        (batch.action_type === "label" ||
-          batch.action_type === "label_and_archive") &&
-        batch.target_label
-      ) {
-        try {
-          await client.mailboxCreate(batch.target_label);
-        } catch {
-          // Folder/label already exists
-        }
-      }
-
-      for (const [folder, items] of byFolder.entries()) {
-        const lock = await client.getMailboxLock(folder);
-        try {
-          const liveUidValidity = Number(
-            client.mailbox && typeof client.mailbox === "object"
-              ? client.mailbox.uidValidity ?? 1
-              : 1
+        if (excludedItems.length > 0) {
+          this.repo.recordBatchItemResults(
+            batchId,
+            excludedItems.map((it) => ({
+              folder: it.folder,
+              uid: it.uid,
+              state: "skipped" as const,
+              last_error: "Excluded by user",
+            }))
           );
+          skippedCount += excludedItems.length;
+        }
 
-          const validItems: typeof items = [];
-          for (const it of items) {
-            if (it.uidvalidity !== liveUidValidity) {
-              uidvalidityMismatch = true;
-              skippedCount++;
-              itemResults.push({
-                folder,
-                uid: it.uid,
-                state: "skipped",
-              });
-              errors.push(
-                `UIDVALIDITY mismatch in ${folder} for UID ${it.uid} (expected ${it.uidvalidity}, server has ${liveUidValidity}). Skipped for safety.`
-              );
-            } else {
-              validItems.push(it);
-            }
-          }
+        if (activeItems.length === 0) {
+          this.repo.finalizeBatchExecution(batchId);
+          return;
+        }
 
-          if (validItems.length === 0) continue;
+        const client = await this.ensureConnected(session, freshAccount);
 
-          const uids = validItems.map((i) => i.uid);
-          const uidSeq = uids.join(",");
-
-          try {
-            if (batch.action_type === "trash") {
-              if (account.delete_mode === "expunge") {
-                await client.messageDelete(uidSeq, { uid: true });
-                for (const it of validItems) {
-                  itemResults.push({
-                    folder,
-                    uid: it.uid,
-                    state: "executed",
-                  });
-                  executedCount++;
-                }
-              } else {
-                const moveRes = await client.messageMove(uidSeq, trashFolder, {
-                  uid: true,
-                });
-                const uidMap =
-                  moveRes && typeof moveRes === "object" && "uidMap" in moveRes
-                    ? (moveRes.uidMap as Map<number, number> | undefined)
-                    : undefined;
-                for (const it of validItems) {
-                  itemResults.push({
-                    folder,
-                    uid: it.uid,
-                    state: "executed",
-                    result_uid: uidMap?.get(it.uid) ?? null,
-                  });
-                  executedCount++;
-                }
-              }
-            } else if (batch.action_type === "archive") {
-              const moveRes = await client.messageMove(uidSeq, archiveFolder, {
-                uid: true,
-              });
-              const uidMap =
-                moveRes && typeof moveRes === "object" && "uidMap" in moveRes
-                  ? (moveRes.uidMap as Map<number, number> | undefined)
-                  : undefined;
-              for (const it of validItems) {
-                itemResults.push({
-                  folder,
-                  uid: it.uid,
-                  state: "executed",
-                  result_uid: uidMap?.get(it.uid) ?? null,
-                });
-                executedCount++;
-              }
-            } else if (batch.action_type === "label") {
-              const target = batch.target_label || "Triaged";
-              const copyRes = await client.messageCopy(uidSeq, target, {
-                uid: true,
-              });
-              const uidMap =
-                copyRes && typeof copyRes === "object" && "uidMap" in copyRes
-                  ? (copyRes.uidMap as Map<number, number> | undefined)
-                  : undefined;
-              for (const it of validItems) {
-                itemResults.push({
-                  folder,
-                  uid: it.uid,
-                  state: "executed",
-                  result_uid: uidMap?.get(it.uid) ?? null,
-                });
-                executedCount++;
-              }
-            } else if (batch.action_type === "label_and_archive") {
-              const target = batch.target_label || "Triaged";
-              await client.messageCopy(uidSeq, target, { uid: true });
-              const moveRes = await client.messageMove(uidSeq, archiveFolder, {
-                uid: true,
-              });
-              const uidMap =
-                moveRes && typeof moveRes === "object" && "uidMap" in moveRes
-                  ? (moveRes.uidMap as Map<number, number> | undefined)
-                  : undefined;
-              for (const it of validItems) {
-                itemResults.push({
-                  folder,
-                  uid: it.uid,
-                  state: "executed",
-                  result_uid: uidMap?.get(it.uid) ?? null,
-                });
-                executedCount++;
-              }
-            }
-
-            // Immediately purge ephemeral bodies for executed messages
-            purgedBodyRows += this.repo.purgeEphemeralBodiesForUids(
-              account.id,
-              folder,
-              uids
+        // Pre-flight destination & capability verification before mutating anything
+        if (batch.action_type === "trash") {
+          if (!freshAccount.trash_folder) {
+            this.repo.releaseBatchClaim(batchId, "pending");
+            throw new Error(
+              "Trash folder is not verified for this account; cannot execute Trash."
             );
-          } catch (err) {
-            const msg = err instanceof Error ? err.message : String(err);
-            errors.push(`Execution error in ${folder}: ${msg}`);
-            for (const it of validItems) {
-              itemResults.push({ folder, uid: it.uid, state: "failed" });
-              failedCount++;
+          }
+          // F03a / F03b: Require full Sent sync and run quick incremental Sent top-up before Trash!
+          if (freshAccount.sent_folder) {
+            const sentStatus = this.repo.getSentSyncStatus(freshAccount.id);
+            if (!sentStatus.verified) {
+              this.repo.releaseBatchClaim(batchId, "pending");
+              throw new ConflictError(
+                `Cannot execute Trash before Sent folder ("${freshAccount.sent_folder}") has completed a full header sync.`
+              );
+            }
+            const sentFs = this.repo.getFolderState(
+              freshAccount.id,
+              freshAccount.sent_folder
+            );
+            if (sentFs) {
+              await this.syncHeadersOnClient(
+                client,
+                session,
+                freshAccount,
+                freshAccount.sent_folder,
+                {
+                  cursor_uid: sentFs.last_uid_synced,
+                  batch_size: 500,
+                }
+              );
             }
           }
-        } finally {
-          lock.release();
+        }
+
+        if (
+          batch.action_type === "archive" &&
+          !session.isGmail &&
+          !freshAccount.archive_folder
+        ) {
+          this.repo.releaseBatchClaim(batchId, "pending");
+          throw new Error(
+            "Archive folder is not verified for this account; cannot execute Archive."
+          );
+        }
+
+        if (
+          batch.action_type === "label" ||
+          batch.action_type === "label_and_archive"
+        ) {
+          const targetLabel = (batch.target_label || "Triaged").trim();
+          await this.assertSafeLabelTarget(client, freshAccount, targetLabel);
+          if (!session.isGmail) {
+            try {
+              await client.mailboxCreate(targetLabel);
+            } catch {
+              // Folder already exists
+            }
+          }
+        }
+
+        // F03b: Execute-time re-check of whitelist, replied threads & critical protections!
+        const allowedItems: ActionBatchItemView[] = [];
+        const newlyProtectedResults: Array<{
+          folder: string;
+          uid: number;
+          state: BatchItemExecutionState;
+          last_error: string;
+        }> = [];
+
+        for (const it of activeItems) {
+          const msg = this.repo.getMessage(
+            freshAccount.id,
+            it.folder,
+            it.uid
+          );
+          const isWl = this.repo.isSenderWhitelisted(
+            freshAccount.id,
+            msg?.sender_address ?? it.sender_address
+          );
+          const thread = msg
+            ? this.repo.inspectThreadHistory(freshAccount.id, msg.thread_key)
+            : null;
+          const cachedBody = this.repo.getEphemeralBody(
+            freshAccount.id,
+            it.folder,
+            it.uid,
+            it.uidvalidity
+          );
+          const reasons = collectProtectionReasons({
+            msg: msg ?? {
+              subject: it.subject,
+              protected_reason: null,
+              flags: [],
+            },
+            thread,
+            snippet: cachedBody?.plain_snippet ?? null,
+            isWhitelisted: isWl,
+            actionType: batch.action_type,
+          });
+          if (reasons.length > 0) {
+            skippedCount++;
+            const reasonText = `Skipped by execute-time protection: ${reasons.join("; ")}`;
+            errors.push(`UID ${it.uid}: ${reasonText}`);
+            newlyProtectedResults.push({
+              folder: it.folder,
+              uid: it.uid,
+              state: "skipped",
+              last_error: reasonText,
+            });
+          } else {
+            allowedItems.push(it);
+          }
+        }
+
+        if (newlyProtectedResults.length > 0) {
+          this.repo.recordBatchItemResults(batchId, newlyProtectedResults);
+        }
+
+        // Group allowed items by source folder and run in bounded chunks of 50
+        const byFolder = new Map<string, ActionBatchItemView[]>();
+        for (const it of allowedItems) {
+          const arr = byFolder.get(it.folder) ?? [];
+          arr.push(it);
+          byFolder.set(it.folder, arr);
+        }
+
+        for (const [folder, folderItems] of byFolder.entries()) {
+          const chunks = chunkArray(folderItems, IMAP_MUTATION_CHUNK_SIZE);
+
+          for (const chunk of chunks) {
+            // Reconnect cleanly before starting a new chunk if connection dropped
+            const liveClient = await this.ensureConnected(session, freshAccount);
+            const lock = await liveClient.getMailboxLock(folder);
+            try {
+              const liveUidValidity = requireLiveUidValidity(liveClient);
+
+              const validChunk: ActionBatchItemView[] = [];
+              const uvSkipped: Array<{
+                folder: string;
+                uid: number;
+                state: BatchItemExecutionState;
+                last_error: string;
+              }> = [];
+
+              for (const it of chunk) {
+                if (it.uidvalidity !== liveUidValidity) {
+                  uidvalidityMismatch = true;
+                  skippedCount++;
+                  const errMsg = `UIDVALIDITY mismatch in ${folder} for UID ${it.uid} (expected ${it.uidvalidity}, server has ${liveUidValidity}). Skipped for safety.`;
+                  errors.push(errMsg);
+                  uvSkipped.push({
+                    folder,
+                    uid: it.uid,
+                    state: "skipped",
+                    last_error: errMsg,
+                  });
+                } else {
+                  validChunk.push(it);
+                }
+              }
+
+              if (uvSkipped.length > 0) {
+                this.repo.recordBatchItemResults(batchId, uvSkipped);
+              }
+              if (validChunk.length === 0) continue;
+
+              // Mark chunk in_flight before sending IMAP mutation
+              this.repo.markItemsInFlight(
+                batchId,
+                validChunk.map((i) => ({ folder, uid: i.uid }))
+              );
+
+              const uids = validChunk.map((i) => i.uid);
+              const uidSeq = uids.join(",");
+              const chunkResults: Array<{
+                folder: string;
+                uid: number;
+                state: BatchItemExecutionState;
+                result_uid?: number | null;
+                result_uidvalidity?: number | null;
+                dest_folder?: string | null;
+                had_target_label_before?: boolean;
+                last_error?: string | null;
+              }> = [];
+
+              try {
+                if (batch.action_type === "trash") {
+                  const trashFolder = freshAccount.trash_folder!;
+                  const moveRes = await this.safeMove(
+                    liveClient,
+                    session,
+                    uidSeq,
+                    trashFolder
+                  );
+                  for (const it of validChunk) {
+                    chunkResults.push({
+                      folder,
+                      uid: it.uid,
+                      state: "executed",
+                      result_uid: moveRes.uidMap?.get(it.uid) ?? null,
+                      result_uidvalidity: moveRes.uidValidity,
+                      dest_folder: trashFolder,
+                    });
+                    executedCount++;
+                  }
+                } else if (batch.action_type === "archive") {
+                  if (session.isGmail && folder.toUpperCase() === "INBOX") {
+                    // Gmail archive: remove \Inbox label (preserves all other Gmail labels!)
+                    await this.safeGmailLabels(
+                      liveClient,
+                      session,
+                      uidSeq,
+                      ["\\Inbox"],
+                      "remove"
+                    );
+                    const allMail =
+                      freshAccount.archive_folder ?? "[Gmail]/All Mail";
+                    for (const it of validChunk) {
+                      chunkResults.push({
+                        folder,
+                        uid: it.uid,
+                        state: "executed",
+                        result_uid: null,
+                        result_uidvalidity: null,
+                        dest_folder: allMail,
+                      });
+                      executedCount++;
+                    }
+                  } else {
+                    const archiveFolder = freshAccount.archive_folder!;
+                    const moveRes = await this.safeMove(
+                      liveClient,
+                      session,
+                      uidSeq,
+                      archiveFolder
+                    );
+                    for (const it of validChunk) {
+                      chunkResults.push({
+                        folder,
+                        uid: it.uid,
+                        state: "executed",
+                        result_uid: moveRes.uidMap?.get(it.uid) ?? null,
+                        result_uidvalidity: moveRes.uidValidity,
+                        dest_folder: archiveFolder,
+                      });
+                      executedCount++;
+                    }
+                  }
+                } else if (batch.action_type === "label") {
+                  const target = (batch.target_label || "Triaged").trim();
+                  if (session.isGmail) {
+                    // Capture live label membership immediately before mutating (C3)
+                    const hadBeforeMap = await this.fetchLiveLabelPresence(
+                      liveClient,
+                      uidSeq,
+                      target
+                    );
+                    const toAdd = validChunk
+                      .filter((it) => !hadBeforeMap.get(it.uid))
+                      .map((it) => it.uid);
+                    if (toAdd.length > 0) {
+                      await this.safeGmailLabels(
+                        liveClient,
+                        session,
+                        toAdd.join(","),
+                        [target],
+                        "add"
+                      );
+                    }
+                    for (const it of validChunk) {
+                      chunkResults.push({
+                        folder,
+                        uid: it.uid,
+                        state: "executed",
+                        result_uid: it.uid,
+                        result_uidvalidity: liveUidValidity,
+                        dest_folder: folder,
+                        had_target_label_before: Boolean(
+                          hadBeforeMap.get(it.uid)
+                        ),
+                      });
+                      executedCount++;
+                    }
+                  } else {
+                    if (!session.capabilities.has("UIDPLUS")) {
+                      throw new Error(
+                        "Generic IMAP label requires UIDPLUS for safe COPYUID Undo."
+                      );
+                    }
+                    const copyRes = await this.safeCopy(
+                      liveClient,
+                      uidSeq,
+                      target
+                    );
+                    for (const it of validChunk) {
+                      chunkResults.push({
+                        folder,
+                        uid: it.uid,
+                        state: "executed",
+                        result_uid: copyRes.uidMap?.get(it.uid) ?? null,
+                        result_uidvalidity: copyRes.uidValidity,
+                        dest_folder: target,
+                        had_target_label_before: false,
+                      });
+                      executedCount++;
+                    }
+                  }
+                } else if (batch.action_type === "label_and_archive") {
+                  const target = (batch.target_label || "Triaged").trim();
+                  if (session.isGmail) {
+                    const hadBeforeMap = await this.fetchLiveLabelPresence(
+                      liveClient,
+                      uidSeq,
+                      target
+                    );
+                    const toAdd = validChunk
+                      .filter((it) => !hadBeforeMap.get(it.uid))
+                      .map((it) => it.uid);
+                    if (toAdd.length > 0) {
+                      await this.safeGmailLabels(
+                        liveClient,
+                        session,
+                        toAdd.join(","),
+                        [target],
+                        "add"
+                      );
+                    }
+                    // Step 2: Archive (remove \Inbox on INBOX, else move to All Mail)
+                    const allMail =
+                      freshAccount.archive_folder ?? "[Gmail]/All Mail";
+                    if (folder.toUpperCase() === "INBOX") {
+                      await this.safeGmailLabels(
+                        liveClient,
+                        session,
+                        uidSeq,
+                        ["\\Inbox"],
+                        "remove"
+                      );
+                      for (const it of validChunk) {
+                        chunkResults.push({
+                          folder,
+                          uid: it.uid,
+                          state: "executed",
+                          result_uid: null,
+                          result_uidvalidity: null,
+                          dest_folder: allMail,
+                          had_target_label_before: Boolean(
+                            hadBeforeMap.get(it.uid)
+                          ),
+                        });
+                        executedCount++;
+                      }
+                    } else {
+                      const moveRes = await this.safeMove(
+                        liveClient,
+                        session,
+                        uidSeq,
+                        allMail
+                      );
+                      for (const it of validChunk) {
+                        chunkResults.push({
+                          folder,
+                          uid: it.uid,
+                          state: "executed",
+                          result_uid: moveRes.uidMap?.get(it.uid) ?? null,
+                          result_uidvalidity: moveRes.uidValidity,
+                          dest_folder: allMail,
+                          had_target_label_before: Boolean(
+                            hadBeforeMap.get(it.uid)
+                          ),
+                        });
+                        executedCount++;
+                      }
+                    }
+                  } else {
+                    // Generic IMAP: filing into target folder IS label + archive (no duplicate copies!)
+                    const moveRes = await this.safeMove(
+                      liveClient,
+                      session,
+                      uidSeq,
+                      target
+                    );
+                    for (const it of validChunk) {
+                      chunkResults.push({
+                        folder,
+                        uid: it.uid,
+                        state: "executed",
+                        result_uid: moveRes.uidMap?.get(it.uid) ?? null,
+                        result_uidvalidity: moveRes.uidValidity,
+                        dest_folder: target,
+                        had_target_label_before: false,
+                      });
+                      executedCount++;
+                    }
+                  }
+                }
+
+                // Persist chunk immediately & purge bodies of confirmed executed messages
+                this.repo.recordBatchItemResults(batchId, chunkResults);
+                const executedUids = chunkResults
+                  .filter((r) => r.state === "executed")
+                  .map((r) => r.uid);
+                purgedBodyRows += this.repo.purgeEphemeralBodiesForUids(
+                  freshAccount.id,
+                  folder,
+                  executedUids
+                );
+              } catch (err) {
+                const msg = err instanceof Error ? err.message : String(err);
+                errors.push(`Execution error in ${folder}: ${msg}`);
+
+                // B2: For move-based operations, reconcile source folder via UID SEARCH to see
+                // which UIDs actually moved vs stayed!
+                const isMoveAction =
+                  batch.action_type === "trash" ||
+                  batch.action_type === "archive" ||
+                  batch.action_type === "label_and_archive";
+
+                let reconciledBySearch = false;
+                if (isMoveAction) {
+                  try {
+                    lock.release();
+                  } catch {
+                    // ignore double-release
+                  }
+                  try {
+                    const recClient = await this.ensureConnected(
+                      session,
+                      freshAccount
+                    );
+                    const recLock = await recClient.getMailboxLock(folder);
+                    try {
+                      const recUv = requireLiveUidValidity(recClient);
+                      if (recUv === liveUidValidity) {
+                        const stillThere = await recClient.search(
+                          { uid: uidSeq },
+                          { uid: true }
+                        );
+                        if (stillThere !== false && Array.isArray(stillThere)) {
+                          const presentSet = new Set(stillThere);
+                          const dest =
+                            batch.action_type === "trash"
+                              ? freshAccount.trash_folder
+                              : batch.action_type === "archive"
+                                ? freshAccount.archive_folder
+                                : session.isGmail
+                                  ? freshAccount.archive_folder ??
+                                    "[Gmail]/All Mail"
+                                  : (batch.target_label || "Triaged").trim();
+                          for (const it of validChunk) {
+                            if (!presentSet.has(it.uid)) {
+                              executedCount++;
+                              chunkResults.push({
+                                folder,
+                                uid: it.uid,
+                                state: "executed",
+                                result_uid: null,
+                                result_uidvalidity: null,
+                                dest_folder: dest,
+                                last_error:
+                                  "Moved before connection drop (reconciled by UID SEARCH)",
+                              });
+                            } else {
+                              failedCount++;
+                              chunkResults.push({
+                                folder,
+                                uid: it.uid,
+                                state: "failed",
+                                last_error: msg,
+                              });
+                            }
+                          }
+                          reconciledBySearch = true;
+                        }
+                      }
+                    } finally {
+                      recLock.release();
+                    }
+                  } catch {
+                    // Fall through to uncertain marking
+                  }
+                }
+
+                if (!reconciledBySearch) {
+                  for (const it of validChunk) {
+                    if (isRetryableImapError(err)) {
+                      uncertainCount++;
+                      chunkResults.push({
+                        folder,
+                        uid: it.uid,
+                        state: "uncertain",
+                        last_error: msg,
+                      });
+                    } else {
+                      failedCount++;
+                      chunkResults.push({
+                        folder,
+                        uid: it.uid,
+                        state: "failed",
+                        last_error: msg,
+                      });
+                    }
+                  }
+                }
+
+                this.repo.recordBatchItemResults(batchId, chunkResults);
+              }
+            } finally {
+              try {
+                lock.release();
+              } catch {
+                // Already released during reconnect reconcile
+              }
+            }
+          }
+        }
+
+        this.repo.finalizeBatchExecution(batchId);
+      });
+    } catch (err) {
+      // If pre-flight threw after claim, ensure claim isn't left stuck in 'executing'
+      const cur = this.repo.getActionBatchDetail(batchId);
+      if (cur && cur.status === "executing") {
+        if (executedCount > 0 || failedCount > 0 || uncertainCount > 0) {
+          this.repo.finalizeBatchExecution(batchId);
+        } else {
+          this.repo.releaseBatchClaim(batchId, "pending");
         }
       }
-    });
-
-    if (executedCount > 0 || failedCount === 0) {
-      this.repo.markBatchExecuted(batch.id, itemResults);
+      throw err;
     }
 
     return {
-      batch_id: batch.id,
+      batch_id: batchId,
       executed_count: executedCount,
       skipped_count: skippedCount,
       failed_count: failedCount,
+      uncertain_count: uncertainCount,
       purged_body_rows: purgedBodyRows,
       uidvalidity_mismatch: uidvalidityMismatch,
       errors,
     };
   }
 
-  async undoActionBatch(
-    batch: ActionBatchDetail
-  ): Promise<ImapBatchUndoResult> {
-    const account = this.requireAccount(batch.account_id);
-    const executedItems = batch.items.filter(
-      (it) => it.execution_state === "executed"
-    );
+  private async fetchLiveLabelPresence(
+    client: ImapFlow,
+    uidSeq: string,
+    targetLabel: string
+  ): Promise<Map<number, boolean>> {
+    const map = new Map<number, boolean>();
+    const lowerTarget = targetLabel.toLowerCase();
+    for await (const msg of client.fetch(
+      uidSeq,
+      { uid: true, labels: true },
+      { uid: true }
+    )) {
+      const labels = msg.labels ? Array.from(msg.labels) : [];
+      map.set(
+        msg.uid,
+        labels.some((l) => l.toLowerCase() === lowerTarget)
+      );
+    }
+    return map;
+  }
 
-    if (executedItems.length === 0) {
-      return {
-        batch_id: batch.id,
-        restored_count: 0,
-        failed_count: 0,
-        errors: [],
-      };
+  // ---------- Exact, Retryable, Non-Destructive Undo (F06, F08, F09) ----------
+
+  async undoActionBatch(
+    batchOrId: string | ActionBatchDetail
+  ): Promise<ImapBatchUndoResult> {
+    const batchId = typeof batchOrId === "string" ? batchOrId : batchOrId.id;
+    const preDetail = this.repo.getActionBatchDetail(batchId);
+    if (!preDetail) {
+      throw new Error(`Batch not found: ${batchId}`);
+    }
+    const account = this.requireAccount(preDetail.account_id);
+
+    if (!this.repo.claimBatchForUndo(batchId)) {
+      throw new ConflictError(
+        `Batch ${batchId} is currently '${preDetail.status}' and cannot be undone.`
+      );
     }
 
     let restoredCount = 0;
     let failedCount = 0;
     const errors: string[] = [];
 
-    await this.withRetry(account.id, account, async (client, session) => {
-      const trashFolder =
-        account.trash_folder ??
-        (session.isGmail ? "[Gmail]/Trash" : "Trash");
-      const archiveFolder =
-        account.archive_folder ??
-        (session.isGmail ? "[Gmail]/All Mail" : "Archive");
+    let finalState = { fullyUndone: false, remainingExecuted: 0 };
+    try {
+      await this.enqueue(account.id, async (session) => {
+        const batch = this.repo.getActionBatchDetail(batchId)!;
+        const freshAccount = this.requireAccount(batch.account_id);
+        const executedItems = batch.items.filter(
+          (it) => it.execution_state === "executed"
+        );
 
-      const sourceFolder =
-        batch.action_type === "trash"
-          ? trashFolder
-          : batch.action_type === "label"
-            ? batch.target_label || "Triaged"
-            : archiveFolder;
+        if (executedItems.length === 0) {
+          this.repo.finalizeBatchUndo(batchId);
+          return;
+        }
 
-      const lock = await client.getMailboxLock(sourceFolder);
-      try {
+        // Group items by their recorded destination folder (never guess from mutable account settings!)
+        const byDest = new Map<string, ActionBatchItemView[]>();
         for (const it of executedItems) {
-          try {
-            let uidToRestore: number | null = it.result_uid;
-            if (!uidToRestore && it.message_id) {
-              const found = await client.search(
-                { header: { "message-id": it.message_id } },
-                { uid: true }
-              );
-              if (Array.isArray(found) && found.length > 0) {
-                uidToRestore = found[0]!;
+          const dest =
+            it.dest_folder ??
+            (batch.action_type === "trash"
+              ? freshAccount.trash_folder
+              : batch.action_type === "label"
+                ? batch.target_label || "Triaged"
+                : freshAccount.archive_folder);
+          if (!dest) {
+            failedCount++;
+            const errMsg = `No recorded destination folder for UID ${it.uid}; cannot undo safely.`;
+            errors.push(errMsg);
+            this.repo.recordUndoItemResults(batchId, [
+              { folder: it.folder, uid: it.uid, restored: false, last_error: errMsg },
+            ]);
+            continue;
+          }
+          const arr = byDest.get(dest) ?? [];
+          arr.push(it);
+          byDest.set(dest, arr);
+        }
+
+        for (const [sourceFolder, items] of byDest.entries()) {
+          const chunks = chunkArray(items, IMAP_MUTATION_CHUNK_SIZE);
+
+          for (const chunk of chunks) {
+            let liveClient: ImapFlow;
+            try {
+              liveClient = await this.ensureConnected(session, freshAccount);
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : String(err);
+              errors.push(`Reconnect failed during undo: ${msg}`);
+              for (const it of chunk) {
+                failedCount++;
+                this.repo.recordUndoItemResults(batchId, [
+                  { folder: it.folder, uid: it.uid, restored: false, last_error: msg },
+                ]);
               }
-            }
-            if (!uidToRestore) {
-              failedCount++;
-              errors.push(
-                `Could not locate UID ${it.uid} in ${sourceFolder} for undo.`
-              );
               continue;
             }
 
-            if (batch.action_type === "label") {
-              // Remove the copied label entry
-              await client.messageDelete(String(uidToRestore), { uid: true });
-            } else {
-              await client.messageMove(
-                String(uidToRestore),
-                it.original_folder,
-                { uid: true }
-              );
+            const lock = await liveClient.getMailboxLock(sourceFolder);
+            try {
+              const liveDestUv = requireLiveUidValidity(liveClient);
+
+              for (const it of chunk) {
+                try {
+                  // Gmail label-only where message already had the label before our batch:
+                  // nothing was added, so restore is a safe no-op!
+                  if (
+                    batch.action_type === "label" &&
+                    it.had_target_label_before
+                  ) {
+                    restoredCount++;
+                    this.repo.recordUndoItemResults(batchId, [
+                      { folder: it.folder, uid: it.uid, restored: true },
+                    ]);
+                    continue;
+                  }
+
+                  const uidToRestore = await this.resolveUndoTargetUid(
+                    liveClient,
+                    session,
+                    it,
+                    liveDestUv,
+                    batch.action_type === "label" && !session.isGmail
+                  );
+
+                  if (batch.action_type === "label") {
+                    const targetLabel = (batch.target_label || "Triaged").trim();
+                    if (session.isGmail) {
+                      await this.safeGmailLabels(
+                        liveClient,
+                        session,
+                        String(uidToRestore),
+                        [targetLabel],
+                        "remove"
+                      );
+                    } else {
+                      await this.safeDelete(
+                        liveClient,
+                        session,
+                        String(uidToRestore)
+                      );
+                    }
+                  } else if (
+                    batch.action_type === "archive" &&
+                    session.isGmail &&
+                    it.original_folder.toUpperCase() === "INBOX"
+                  ) {
+                    await this.safeGmailLabels(
+                      liveClient,
+                      session,
+                      String(uidToRestore),
+                      ["\\Inbox"],
+                      "add"
+                    );
+                  } else if (
+                    batch.action_type === "label_and_archive" &&
+                    session.isGmail
+                  ) {
+                    const targetLabel = (batch.target_label || "Triaged").trim();
+                    if (!it.had_target_label_before) {
+                      await this.safeGmailLabels(
+                        liveClient,
+                        session,
+                        String(uidToRestore),
+                        [targetLabel],
+                        "remove"
+                      );
+                    }
+                    if (it.original_folder.toUpperCase() === "INBOX") {
+                      await this.safeGmailLabels(
+                        liveClient,
+                        session,
+                        String(uidToRestore),
+                        ["\\Inbox"],
+                        "add"
+                      );
+                    } else {
+                      await this.safeMove(
+                        liveClient,
+                        session,
+                        String(uidToRestore),
+                        it.original_folder
+                      );
+                    }
+                  } else {
+                    await this.safeMove(
+                      liveClient,
+                      session,
+                      String(uidToRestore),
+                      it.original_folder
+                    );
+                  }
+
+                  restoredCount++;
+                  this.repo.recordUndoItemResults(batchId, [
+                    { folder: it.folder, uid: it.uid, restored: true },
+                  ]);
+                } catch (err) {
+                  failedCount++;
+                  const msg = err instanceof Error ? err.message : String(err);
+                  errors.push(`Undo failed for UID ${it.uid}: ${msg}`);
+                  this.repo.recordUndoItemResults(batchId, [
+                    {
+                      folder: it.folder,
+                      uid: it.uid,
+                      restored: false,
+                      last_error: msg,
+                    },
+                  ]);
+                  // If the connection dropped, break out of inner loop so next chunk reconnects cleanly!
+                  if (isRetryableImapError(err)) {
+                    break;
+                  }
+                }
+              }
+            } finally {
+              lock.release();
             }
-            restoredCount++;
-          } catch (err) {
-            failedCount++;
-            errors.push(
-              `Undo failed for UID ${it.uid}: ${err instanceof Error ? err.message : String(err)}`
-            );
           }
         }
-      } finally {
-        lock.release();
-      }
-    });
-
-    if (restoredCount > 0) {
-      this.repo.markBatchUndone(batch.id);
+      });
+    } finally {
+      // Finalize undo status (only transitions to 'undone' if 0 executed items remain!)
+      finalState = this.repo.finalizeBatchUndo(batchId);
     }
 
     return {
-      batch_id: batch.id,
+      batch_id: batchId,
       restored_count: restoredCount,
       failed_count: failedCount,
+      remaining_executed_count: finalState.remainingExecuted,
       errors,
     };
+  }
+
+  /**
+   * F08: Exact Undo target resolution.
+   * 1. Use `result_uid` ONLY if `result_uidvalidity` is recorded and matches live mailbox UIDVALIDITY.
+   * 2. Otherwise search by Gmail `emailId` (X-GM-MSGID), requiring EXACTLY 1 match.
+   * 3. Otherwise (unless forbidden for generic destructive label-copy delete) search by Message-ID,
+   *    requiring EXACTLY 1 match AND exact envelope Message-ID verification (not substring!).
+   */
+  private async resolveUndoTargetUid(
+    client: ImapFlow,
+    session: AccountSession,
+    it: ActionBatchItemView,
+    liveDestUv: number,
+    requireExactCopyUid: boolean
+  ): Promise<number> {
+    if (
+      it.result_uid !== null &&
+      it.result_uidvalidity !== null &&
+      it.result_uidvalidity === liveDestUv
+    ) {
+      return it.result_uid;
+    }
+
+    if (requireExactCopyUid) {
+      throw new Error(
+        `Refusing generic label Undo for UID ${it.uid}: destination UIDVALIDITY changed or COPYUID missing.`
+      );
+    }
+
+    // Gmail exact identity search via X-GM-MSGID
+    if (session.isGmail && it.gm_msgid) {
+      const found = await client.search(
+        { emailId: it.gm_msgid },
+        { uid: true }
+      );
+      if (found === false || !Array.isArray(found)) {
+        throw new Error(`Gmail emailId search failed for UID ${it.uid}.`);
+      }
+      if (found.length === 1) {
+        return found[0]!;
+      }
+      if (found.length > 1) {
+        throw new Error(
+          `Ambiguous Gmail emailId match (${found.length} messages) for UID ${it.uid}; refusing unsafe undo.`
+        );
+      }
+    }
+
+    // Exact unique Message-ID fallback (verify exact header equality, never blindly take found[0]!)
+    if (it.message_id) {
+      const found = await client.search(
+        { header: { "message-id": it.message_id } },
+        { uid: true }
+      );
+      if (found === false || !Array.isArray(found) || found.length === 0) {
+        throw new Error(
+          `Could not locate UID ${it.uid} in destination mailbox for undo.`
+        );
+      }
+      if (found.length > 1) {
+        throw new Error(
+          `Ambiguous Message-ID match (${found.length} candidates) for UID ${it.uid}; refusing unsafe undo.`
+        );
+      }
+      const candidateUid = found[0]!;
+      let exactMatch = false;
+      for await (const msg of client.fetch(
+        String(candidateUid),
+        { uid: true, envelope: true },
+        { uid: true }
+      )) {
+        const envMid = msg.envelope?.messageId?.trim().toLowerCase();
+        if (envMid && envMid === it.message_id.trim().toLowerCase()) {
+          exactMatch = true;
+        }
+      }
+      if (!exactMatch) {
+        throw new Error(
+          `Message-ID substring search did not match exact Message-ID for UID ${it.uid}; refusing unsafe undo.`
+        );
+      }
+      return candidateUid;
+    }
+
+    throw new Error(
+      `Could not verify exact destination identity for UID ${it.uid} (missing matching UIDVALIDITY/gm_msgid/Message-ID).`
+    );
   }
 
   getActiveConnectionCount(accountId?: string): number {
@@ -1136,22 +2197,35 @@ export class ImapEngine implements ImapEngineInterface {
     return count;
   }
 
+  /**
+   * F21: Serializes account disconnect through the per-account queue so in-flight operations drain cleanly.
+   */
   async closeAccount(accountId: string): Promise<void> {
-    const s = this.sessions.get(accountId);
-    if (!s) return;
-    if (s.client) {
-      try {
-        await s.client.logout();
-      } catch {
-        try {
-          s.client.close();
-        } catch {
-          // ignore
-        }
-      }
-      s.client = null;
+    if (!this.sessions.has(accountId)) return;
+    this.closingAccounts.add(accountId);
+    try {
+      await this.enqueue(
+        accountId,
+        async (s) => {
+          if (s.client) {
+            try {
+              await s.client.logout();
+            } catch {
+              try {
+                s.client.close();
+              } catch {
+                // ignore
+              }
+            }
+            s.client = null;
+          }
+        },
+        true
+      );
+      this.sessions.delete(accountId);
+    } finally {
+      this.closingAccounts.delete(accountId);
     }
-    this.sessions.delete(accountId);
   }
 
   async closeAll(): Promise<void> {

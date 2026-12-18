@@ -1,43 +1,102 @@
 #!/usr/bin/env bun
+import { existsSync, readFileSync } from "node:fs";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
+import { resolveAppPaths } from "../shared/paths.ts";
+import { MAX_BATCH_STAGE_ITEMS } from "../shared/types.ts";
 import { SearchCriteriaSchema } from "./tools.ts";
 
-function getDaemonUrl(): string {
+function parseArg(flag: string): string | undefined {
   const args = process.argv.slice(2);
-  const idx = args.indexOf("--connect");
-  if (idx >= 0 && args[idx + 1]) {
-    return args[idx + 1]!.replace(/\/+$/, "");
+  const idx = args.indexOf(flag);
+  if (idx >= 0 && args[idx + 1]) return args[idx + 1]!;
+  return undefined;
+}
+
+function assertLoopbackDaemonUrl(rawUrl: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error(`Invalid daemon URL: "${rawUrl}"`);
   }
-  return (process.env["EMAIL_TRIAGE_URL"] ?? "http://127.0.0.1:4820").replace(
-    /\/+$/,
-    ""
-  );
+  if (parsed.protocol !== "http:") {
+    throw new Error(`Daemon URL must use http:// on loopback (got ${parsed.protocol})`);
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (host !== "127.0.0.1" && host !== "localhost" && host !== "[::1]" && host !== "::1") {
+    throw new Error(
+      `Refusing to send MCP bearer token to non-loopback host "${parsed.hostname}".`
+    );
+  }
+  return rawUrl.replace(/\/+$/, "");
+}
+
+function getDaemonUrl(): string {
+  const raw =
+    parseArg("--connect") ??
+    process.env["EMAIL_TRIAGE_URL"] ??
+    "http://127.0.0.1:4820";
+  return assertLoopbackDaemonUrl(raw);
 }
 
 function getClientName(): string {
-  const args = process.argv.slice(2);
-  const idx = args.indexOf("--client");
-  if (idx >= 0 && args[idx + 1]) return args[idx + 1]!;
-  return process.env["EMAIL_TRIAGE_CLIENT"] ?? "mcp-agent";
+  return (
+    parseArg("--client") ??
+    process.env["EMAIL_TRIAGE_CLIENT"] ??
+    "mcp-agent"
+  );
+}
+
+function getTokenFilePath(): string {
+  const explicit = parseArg("--token-file") ?? process.env["EMAIL_TRIAGE_TOKEN_FILE"];
+  if (explicit) return explicit;
+  const dataDir = parseArg("--data-dir") ?? process.env["EMAIL_TRIAGE_DATA_DIR"];
+  return resolveAppPaths(dataDir).tokenPath;
+}
+
+function readMcpToken(tokenFilePath?: string): string | null {
+  if (process.env["EMAIL_TRIAGE_TOKEN"]?.trim()) {
+    return process.env["EMAIL_TRIAGE_TOKEN"]!.trim();
+  }
+  const p = tokenFilePath ?? getTokenFilePath();
+  if (!existsSync(p)) return null;
+  try {
+    const t = readFileSync(p, "utf8").trim();
+    return t || null;
+  } catch {
+    return null;
+  }
 }
 
 export function createBridgedMcpServer(
   daemonUrl: string,
-  clientName = "mcp-agent"
+  clientName = "mcp-agent",
+  tokenFilePath?: string
 ): McpServer {
+  const safeUrl = assertLoopbackDaemonUrl(daemonUrl);
   const server = new McpServer({
     name: "email-triage",
     version: "0.1.0",
   });
 
   async function callDaemon(tool: string, args: Record<string, unknown>) {
+    // Re-read token on each call so daemon restarts rotate cleanly without restarting the agent!
+    const token = readMcpToken(tokenFilePath);
+    const headers: Record<string, string> = {
+      "content-type": "application/json",
+    };
+    if (token) {
+      headers["authorization"] = `Bearer ${token}`;
+    }
+
     let res: Response;
     try {
-      res = await fetch(`${daemonUrl}/api/mcp/call`, {
+      res = await fetch(`${safeUrl}/api/mcp/call`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers,
+        redirect: "error",
         body: JSON.stringify({
           tool,
           arguments: args,
@@ -46,7 +105,7 @@ export function createBridgedMcpServer(
       });
     } catch (err) {
       throw new Error(
-        `Could not reach Email-Triage daemon at ${daemonUrl}. Start the Email-Triage app first (e.g. 'email-triage serve'). Underlying error: ${err instanceof Error ? err.message : String(err)}`
+        `Could not reach Email-Triage daemon at ${safeUrl}. Start the Email-Triage app first (e.g. 'email-triage serve'). Underlying error: ${err instanceof Error ? err.message : String(err)}`
       );
     }
 
@@ -72,7 +131,7 @@ export function createBridgedMcpServer(
     "list_accounts",
     {
       description:
-        "List configured IMAP accounts, folder stats (Inbox/Sent/Trash), UIDVALIDITY state, and today's bandwidth & Decisions API usage.",
+        "List configured IMAP accounts, folder stats (Inbox/Sent/Trash), UIDVALIDITY & Sent sync state, and rolling 24h bandwidth & Decisions API usage.",
       inputSchema: {},
     },
     async () => callDaemon("list_accounts", {})
@@ -96,7 +155,7 @@ export function createBridgedMcpServer(
     "sync_headers_batch",
     {
       description:
-        "Header-only Stage 2 sync (200-1000 messages per batch) capturing RFC 5322 + Gmail X-GM-THRID threading headers and List-Unsubscribe without downloading bodies.",
+        "Header-only Stage 2 sync (200-1000 messages per batch) capturing RFC 5322 + Gmail X-GM-THRID threading headers and List-Unsubscribe without downloading bodies. Sync Sent folder completely before staging Trash batches.",
       inputSchema: {
         account_id: z.string().min(1),
         folder: z.string().default("INBOX"),
@@ -124,6 +183,7 @@ export function createBridgedMcpServer(
             "scored",
             "staged",
             "whitelisted",
+            "kept",
             "executed",
           ])
           .optional(),
@@ -150,7 +210,7 @@ export function createBridgedMcpServer(
     "evaluate_with_decisions",
     {
       description:
-        "Tier-1 bulk verification via Google Decisions API (gemini-decision-2) executed locally by the daemon. Design your own rubric/questions; the daemon fetches bounded bodies into ephemeral_bodies (ready for UI preview) and returns calibrated scores + escalate_tier2_uids without flooding agent context.",
+        "Tier-1 bulk verification via Google Decisions API (gemini-decision-2) executed locally by the daemon. Declare `act_on` on gating questions to specify which answers support the action.",
       inputSchema: {
         account_id: z.string().min(1),
         folder: z.string().default("INBOX"),
@@ -161,7 +221,7 @@ export function createBridgedMcpServer(
         rubric: z.object({
           name: z.string().min(1),
           goal: z.string().min(1),
-          high_certainty_threshold: z.number().min(0.5).max(1).optional(),
+          high_certainty_threshold: z.number().min(0.7).max(1).optional(),
           low_certainty_threshold: z.number().min(0).max(0.95).optional(),
           questions: z
             .array(
@@ -175,6 +235,7 @@ export function createBridgedMcpServer(
                     z.record(z.string(), z.string()),
                   ])
                   .optional(),
+                act_on: z.array(z.string().min(1)).optional(),
               })
             )
             .min(1),
@@ -204,7 +265,7 @@ export function createBridgedMcpServer(
     "manage_sender_rule",
     {
       description:
-        "Add, list, or remove persistent sender rules (whitelist, auto_stage_marketing, or note) for exact addresses or *@domain wildcards.",
+        "Add, list, or remove agent-created persistent sender rules (cannot remove user-created rules).",
       inputSchema: {
         action: z.enum(["add", "remove", "list"]),
         account_id: z.string().nullable().optional(),
@@ -223,7 +284,7 @@ export function createBridgedMcpServer(
     "stage_action_batch",
     {
       description:
-        "Stage a named Review Batch (trash, archive, label, or label_and_archive) with agent-written summary and per-email reasons for human approval in the local Review UI. Never deletes directly; automatically skips whitelisted senders and replied threads on trash actions.",
+        "Stage a named Review Batch (trash, archive, label, or label_and_archive; max 1000 items) with agent-written summary and per-email reasons for human approval in the local Review UI. Never deletes directly; requires full Sent sync for trash and automatically skips whitelisted, kept, protected, and replied threads.",
       inputSchema: {
         account_id: z.string().min(1),
         title: z.string().min(1),
@@ -246,7 +307,8 @@ export function createBridgedMcpServer(
               reason: z.string().min(1),
             })
           )
-          .min(1),
+          .min(1)
+          .max(MAX_BATCH_STAGE_ITEMS),
       },
     },
     async (args) => callDaemon("stage_action_batch", args)
@@ -260,7 +322,14 @@ export function createBridgedMcpServer(
       inputSchema: {
         account_id: z.string().optional(),
         status: z
-          .enum(["pending", "executed", "undone", "dismissed"])
+          .enum([
+            "pending",
+            "executing",
+            "executed",
+            "undoing",
+            "undone",
+            "dismissed",
+          ])
           .optional(),
       },
     },
@@ -286,7 +355,8 @@ export function createBridgedMcpServer(
 if (import.meta.main) {
   const daemonUrl = getDaemonUrl();
   const clientName = getClientName();
-  const server = createBridgedMcpServer(daemonUrl, clientName);
+  const tokenFile = getTokenFilePath();
+  const server = createBridgedMcpServer(daemonUrl, clientName, tokenFile);
   const transport = new StdioServerTransport();
   await server.connect(transport);
 }

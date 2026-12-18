@@ -61,7 +61,21 @@ export class LinuxKeyringSecretStore implements SecretStore {
       ["secret-tool", "clear", "service", this.service, "key", key],
       { stdout: "pipe", stderr: "pipe" }
     );
-    await proc.exited;
+    const [stderr, exitCode] = await Promise.all([
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
+    if (exitCode !== 0) {
+      throw new Error(
+        `secret-tool clear failed (${exitCode}): ${stderr.trim()}`
+      );
+    }
+    const remaining = await this.get(key);
+    if (remaining !== null) {
+      throw new Error(
+        `secret-tool clear reported success but credential "${key}" still exists in keyring.`
+      );
+    }
   }
 
   async has(key: string): Promise<boolean> {

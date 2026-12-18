@@ -1,31 +1,39 @@
-import { existsSync, readFileSync } from "node:fs";
+import { randomBytes, timingSafeEqual } from "node:crypto";
+import { existsSync, readFileSync, unlinkSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { EphemeralJanitor } from "../db/janitor.ts";
 import { TriageRepository } from "../db/repository.ts";
 import { openDatabase } from "../db/schema.ts";
 import { DecisionsRunner, type FetchLike } from "../decisions/client.ts";
-import { ImapEngine } from "../imap/engine.ts";
+import { ConflictError, ImapEngine } from "../imap/engine.ts";
 import type { ImapEngineInterface } from "../imap/types.ts";
+import { invokeMcpTool } from "../mcp/tools.ts";
 import {
   accountSecretKey,
   createSecretStore,
   GEMINI_API_KEY_SECRET,
   type SecretStore,
 } from "../platform/secrets.ts";
-import { ensureAppDirs, resolveAppPaths, type AppPaths } from "../shared/paths.ts";
+import { atomicWriteFile } from "../platform/vault-local.ts";
+import {
+  ensureAppDirs,
+  resolveAppPaths,
+  type AppPaths,
+} from "../shared/paths.ts";
 import {
   BANDWIDTH_HARD_PAUSE_BYTES,
   BANDWIDTH_WARN_BYTES,
-  type ActionType,
   type AuthType,
-  type DeleteMode,
+  type BatchStatus,
   type SenderRuleType,
 } from "../shared/types.ts";
-import { invokeMcpTool } from "../mcp/tools.ts";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PROJECT_ROOT = resolve(__dirname, "..", "..");
+
+const SESSION_IDLE_MS = 30 * 60_000;
+const SESSION_MAX_MS = 12 * 60 * 60_000;
 
 export interface DaemonOptions {
   port?: number;
@@ -35,6 +43,14 @@ export interface DaemonOptions {
   imapEngine?: ImapEngineInterface;
   decisionsFetch?: FetchLike;
   rejectUnauthorizedTls?: boolean;
+  /** Test-only flag allowing plaintext local TCP to MockImapServer on 127.0.0.1. */
+  allowInsecureLocalImapTest?: boolean;
+  /** Deterministic human unlock code (for tray stdin-control or tests). Never expose via CLI flag/env. */
+  uiUnlockCode?: string;
+  /** Serialized delay on wrong unlock code (ms). Default 800ms. */
+  unlockThrottleMs?: number;
+  /** Optional callback invoked when authenticated graceful shutdown is requested. */
+  onShutdownRequested?: () => void;
 }
 
 export interface RunningDaemon {
@@ -47,21 +63,96 @@ export interface RunningDaemon {
   decisions: DecisionsRunner;
   janitor: EphemeralJanitor;
   paths: AppPaths;
+  mcpToken: string;
+  uiUnlockCode: string;
   stop: () => Promise<void>;
 }
 
-function isLoopbackHost(hostHeader: string | null): boolean {
-  if (!hostHeader) return true;
-  const h = hostHeader.split(":")[0]?.toLowerCase() ?? "";
-  return h === "127.0.0.1" || h === "localhost" || h === "[::1]";
+interface HumanSession {
+  createdAt: number;
+  lastUsed: number;
+  sseControllers: Set<ReadableStreamDefaultController<Uint8Array>>;
 }
 
-function isAllowedOrigin(origin: string | null, port: number): boolean {
-  if (!origin) return true; // Non-browser clients (MCP bridge, curl, tests)
+function assertLoopbackBindHost(host: string): string {
+  const h = host.trim().toLowerCase();
+  if (h === "127.0.0.1" || h === "localhost" || h === "::1") {
+    return h;
+  }
+  throw new Error(
+    `Refusing to bind non-loopback host "${host}". Email Triage only listens on loopback (127.0.0.1, localhost, or ::1).`
+  );
+}
+
+/**
+ * Exact loopback Host header validation (supports IPv4, localhost, and bracketed IPv6 [::1]:port).
+ */
+export function isLoopbackHost(
+  hostHeader: string | null,
+  expectedPort?: number
+): boolean {
+  if (!hostHeader) return false;
+  const trimmed = hostHeader.trim().toLowerCase();
+
+  let hostname: string;
+  let portStr: string | null = null;
+
+  if (trimmed.startsWith("[")) {
+    const closeIdx = trimmed.indexOf("]");
+    if (closeIdx < 0) return false;
+    hostname = trimmed.slice(0, closeIdx + 1); // e.g. "[::1]"
+    const rest = trimmed.slice(closeIdx + 1);
+    if (rest.startsWith(":")) portStr = rest.slice(1);
+    else if (rest.length > 0) return false;
+  } else {
+    const colonIdx = trimmed.indexOf(":");
+    if (colonIdx >= 0) {
+      hostname = trimmed.slice(0, colonIdx);
+      portStr = trimmed.slice(colonIdx + 1);
+      if (portStr.includes(":")) return false;
+    } else {
+      hostname = trimmed;
+    }
+  }
+
+  const validHost =
+    hostname === "127.0.0.1" ||
+    hostname === "localhost" ||
+    hostname === "[::1]";
+  if (!validHost) return false;
+
+  if (expectedPort !== undefined && portStr !== null) {
+    return Number(portStr) === expectedPort;
+  }
+  return true;
+}
+
+export function isAllowedBrowserOrigin(
+  origin: string | null,
+  port: number
+): boolean {
+  if (!origin) return false;
   return (
     origin === `http://127.0.0.1:${port}` ||
-    origin === `http://localhost:${port}`
+    origin === `http://localhost:${port}` ||
+    origin === `http://[::1]:${port}`
   );
+}
+
+function safeEqualString(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, "utf8");
+  const bufB = Buffer.from(b, "utf8");
+  if (bufA.length !== bufB.length) return false;
+  return timingSafeEqual(bufA, bufB);
+}
+
+function normalizeUnlockCode(raw: string): string {
+  return raw.replace(/[\s-]+/g, "").trim().toUpperCase();
+}
+
+export function formatUnlockCode(hex8: string): string {
+  const clean = normalizeUnlockCode(hex8);
+  return clean.length === 8 ? `${clean.slice(0, 4)}-${clean.slice(4)}` : clean;
 }
 
 function jsonResponse(data: unknown, status = 200): Response {
@@ -70,6 +161,8 @@ function jsonResponse(data: unknown, status = 200): Response {
     headers: {
       "content-type": "application/json; charset=utf-8",
       "cache-control": "no-store",
+      "x-content-type-options": "nosniff",
+      "referrer-policy": "no-referrer",
     },
   });
 }
@@ -78,33 +171,69 @@ function errorResponse(message: string, status = 400): Response {
   return jsonResponse({ ok: false, error: message }, status);
 }
 
-function maskSecret(secret: string | null): string | null {
+function maskSecretLast4(secret: string | null): string | null {
   if (!secret) return null;
-  if (secret.length <= 8) return "••••••••";
-  return `${secret.slice(0, 6)}••••••••••••${secret.slice(-4)}`;
+  if (secret.length <= 4) return "••••••••";
+  return `••••••••••••${secret.slice(-4)}`;
 }
 
+function extractBearerToken(req: Request): string | null {
+  const auth = req.headers.get("authorization");
+  if (!auth) return null;
+  const m = auth.match(/^Bearer\s+(\S+)$/i);
+  return m?.[1] ?? null;
+}
+
+const PARENT_PAGE_CSP = [
+  "default-src 'self'",
+  "script-src 'self'",
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data: https: http:",
+  "object-src 'none'",
+  "base-uri 'none'",
+  "form-action 'none'",
+  "frame-ancestors 'none'",
+].join("; ");
+
 export async function startDaemon(opts?: DaemonOptions): Promise<RunningDaemon> {
+  const host = assertLoopbackBindHost(opts?.host ?? "127.0.0.1");
   const paths = resolveAppPaths(opts?.dataDir);
   ensureAppDirs(paths);
 
   const db = openDatabase(paths.dbPath);
   const repo = new TriageRepository(db);
+  // Startup crash reconciliation: convert any interrupted executing/undoing batches safely
+  repo.reconcileInterruptedBatchesOnStartup();
+
   const secrets = opts?.secrets ?? createSecretStore(paths);
   const imap =
     opts?.imapEngine ??
     new ImapEngine(repo, secrets, {
       rejectUnauthorized: opts?.rejectUnauthorizedTls ?? true,
+      allowInsecureLocalTest: opts?.allowInsecureLocalImapTest ?? false,
     });
   const decisions = new DecisionsRunner(
     repo,
     secrets,
     opts?.decisionsFetch ?? fetch
   );
-  const janitor = new EphemeralJanitor(repo);
-  janitor.start();
 
-  // Live SSE subscribers for the Web UI
+  // Separate credentials:
+  // 1. mcpToken: stage-only agent credential written 0600 to daemon.token
+  // 2. uiUnlockCode: human-only startup code kept ONLY in RAM (never written to disk)
+  const mcpToken = randomBytes(32).toString("hex");
+  atomicWriteFile(paths.tokenPath, `${mcpToken}\n`, 0o600);
+
+  const rawUnlockCode = opts?.uiUnlockCode
+    ? normalizeUnlockCode(opts.uiUnlockCode)
+    : randomBytes(4).toString("hex").toUpperCase();
+  const formattedUnlockCode = formatUnlockCode(rawUnlockCode);
+  const unlockThrottleMs = opts?.unlockThrottleMs ?? 800;
+
+  // In-memory human browser sessions (origin+port-scoped via Bearer header, never cookies!)
+  const humanSessions = new Map<string, HumanSession>();
+  let unlockAttemptChain: Promise<void> = Promise.resolve();
+
   const sseClients = new Set<ReadableStreamDefaultController<Uint8Array>>();
   const encoder = new TextEncoder();
 
@@ -121,10 +250,66 @@ export async function startDaemon(opts?: DaemonOptions): Promise<RunningDaemon> 
     }
   };
 
-  const host = opts?.host ?? "127.0.0.1";
-  const requestedPort = opts?.port ?? 4820;
+  const janitor = new EphemeralJanitor(repo, 15 * 60_000, (purged) => {
+    broadcast("cache_purged", { purged_rows: purged });
+  });
+  janitor.start();
 
+  const validateHumanSession = (token: string | null): HumanSession | null => {
+    if (!token) return null;
+    const sess = humanSessions.get(token);
+    if (!sess) return null;
+    const now = Date.now();
+    if (
+      now - sess.lastUsed > SESSION_IDLE_MS ||
+      now - sess.createdAt > SESSION_MAX_MS
+    ) {
+      for (const ctrl of sess.sseControllers) {
+        try {
+          ctrl.close();
+        } catch {
+          // ignore
+        }
+        sseClients.delete(ctrl);
+      }
+      humanSessions.delete(token);
+      return null;
+    }
+    sess.lastUsed = now;
+    return sess;
+  };
+
+  const isMcpAuthorized = (req: Request): boolean => {
+    const bearer = extractBearerToken(req);
+    return bearer !== null && safeEqualString(bearer, mcpToken);
+  };
+
+  const requestedPort = opts?.port ?? 4820;
   let actualPort = requestedPort;
+  let stopping = false;
+
+  const stopFn = async () => {
+    if (stopping) return;
+    stopping = true;
+    janitor.stop();
+    for (const ctrl of sseClients) {
+      try {
+        ctrl.close();
+      } catch {
+        // ignore
+      }
+    }
+    sseClients.clear();
+    humanSessions.clear();
+    server.stop(true);
+    await imap.closeAll();
+    db.close();
+    try {
+      if (existsSync(paths.tokenPath)) unlinkSync(paths.tokenPath);
+    } catch {
+      // ignore
+    }
+  };
 
   const server = Bun.serve({
     hostname: host,
@@ -134,26 +319,33 @@ export async function startDaemon(opts?: DaemonOptions): Promise<RunningDaemon> 
       const url = new URL(req.url);
       const path = url.pathname;
 
-      // Guard against DNS rebinding and cross-origin CSRF
-      if (!isLoopbackHost(req.headers.get("host"))) {
+      // 1. Strict loopback Host validation on every request (F26a-1, F26a-2)
+      if (!isLoopbackHost(req.headers.get("host"), actualPort)) {
         return errorResponse("Forbidden host header.", 403);
       }
+
+      // 2. Block foreign browser origins on every non-GET/HEAD request
+      const origin = req.headers.get("origin");
       if (
         req.method !== "GET" &&
         req.method !== "HEAD" &&
-        !isAllowedOrigin(req.headers.get("origin"), actualPort)
+        origin !== null &&
+        !isAllowedBrowserOrigin(origin, actualPort)
       ) {
         return errorResponse("Cross-origin mutation blocked.", 403);
       }
 
       try {
-        // ---------- Static Web UI ----------
+        // ---------- Public Static Web UI Shell (contains ZERO private data) ----------
         if (req.method === "GET" && (path === "/" || path === "/index.html")) {
           const htmlPath = join(PROJECT_ROOT, "src", "ui", "index.html");
           return new Response(readFileSync(htmlPath, "utf8"), {
             headers: {
               "content-type": "text/html; charset=utf-8",
               "cache-control": "no-store",
+              "content-security-policy": PARENT_PAGE_CSP,
+              "x-content-type-options": "nosniff",
+              "referrer-policy": "no-referrer",
             },
           });
         }
@@ -163,6 +355,7 @@ export async function startDaemon(opts?: DaemonOptions): Promise<RunningDaemon> 
             headers: {
               "content-type": "text/css; charset=utf-8",
               "cache-control": "no-store",
+              "x-content-type-options": "nosniff",
             },
           });
         }
@@ -173,10 +366,10 @@ export async function startDaemon(opts?: DaemonOptions): Promise<RunningDaemon> 
               headers: {
                 "content-type": "application/javascript; charset=utf-8",
                 "cache-control": "no-store",
+                "x-content-type-options": "nosniff",
               },
             });
           }
-          // On-the-fly transpile fallback for dev mode
           const built = await Bun.build({
             entrypoints: [join(PROJECT_ROOT, "src", "ui", "app.ts")],
             target: "browser",
@@ -188,59 +381,117 @@ export async function startDaemon(opts?: DaemonOptions): Promise<RunningDaemon> 
             headers: {
               "content-type": "application/javascript; charset=utf-8",
               "cache-control": "no-store",
+              "x-content-type-options": "nosniff",
             },
           });
         }
 
-        // ---------- Live SSE Stream ----------
-        if (req.method === "GET" && path === "/api/events") {
-          let controllerRef: ReadableStreamDefaultController<Uint8Array> | null =
-            null;
-          const stream = new ReadableStream<Uint8Array>({
-            start(controller) {
-              controllerRef = controller;
-              sseClients.add(controller);
-              controller.enqueue(
-                encoder.encode(
-                  `event: connected\ndata: ${JSON.stringify({ ok: true, port: actualPort })}\n\n`
-                )
-              );
-            },
-            cancel() {
-              if (controllerRef) sseClients.delete(controllerRef);
-            },
-          });
-          return new Response(stream, {
-            headers: {
-              "content-type": "text/event-stream",
-              "cache-control": "no-cache",
-              connection: "keep-alive",
-            },
-          });
-        }
-
-        // ---------- Health & Overview Status ----------
+        // ---------- Public Minimal Liveness / Auth Routes ----------
         if (req.method === "GET" && path === "/api/health") {
+          const bearer = extractBearerToken(req);
+          const session = validateHumanSession(bearer);
+          if (!session) {
+            // Unauthenticated callers only receive minimal liveness (F01b, F26b)
+            return jsonResponse({
+              ok: true,
+              version: "0.1.0",
+              daemon_url: `http://${host === "::1" ? "[::1]" : host}:${actualPort}`,
+              platform: process.platform,
+              is_wsl: Boolean(process.env["WSL_DISTRO_NAME"]),
+              unlocked: false,
+            });
+          }
           const apiKey = await decisions.getApiKey();
           const activity = repo.listMcpActivity(10);
           return jsonResponse({
             ok: true,
             version: "0.1.0",
-            daemon_url: `http://${host}:${actualPort}`,
+            daemon_url: `http://${host === "::1" ? "[::1]" : host}:${actualPort}`,
             secret_backend: secrets.backendName,
             active_imap_connections: imap.getActiveConnectionCount(),
             decisions_api_configured: Boolean(apiKey),
-            decisions_api_masked: maskSecret(apiKey),
+            decisions_api_masked: maskSecretLast4(apiKey),
             bandwidth_warn_bytes: BANDWIDTH_WARN_BYTES,
             bandwidth_pause_bytes: BANDWIDTH_HARD_PAUSE_BYTES,
             mcp_activity: activity,
             platform: process.platform,
             is_wsl: Boolean(process.env["WSL_DISTRO_NAME"]),
+            unlocked: true,
           });
         }
 
-        // ---------- MCP Bridge Endpoint ----------
+        if (req.method === "GET" && path === "/api/auth/status") {
+          const session = validateHumanSession(extractBearerToken(req));
+          return jsonResponse({ ok: true, unlocked: Boolean(session) });
+        }
+
+        if (req.method === "POST" && path === "/api/auth/unlock") {
+          if (!isAllowedBrowserOrigin(origin, actualPort)) {
+            return errorResponse(
+              "Unlock requires a same-origin local browser request.",
+              403
+            );
+          }
+          const body = (await req.json().catch(() => ({}))) as {
+            code?: string;
+          };
+          const supplied = normalizeUnlockCode(String(body.code ?? ""));
+
+          // Serialize unlock attempts with a fixed failure throttle (no global lockout DoS!)
+          let matched = false;
+          const attempt = unlockAttemptChain.then(async () => {
+            if (supplied.length === rawUnlockCode.length && safeEqualString(supplied, rawUnlockCode)) {
+              matched = true;
+              return;
+            }
+            if (unlockThrottleMs > 0) {
+              await new Promise((r) => setTimeout(r, unlockThrottleMs));
+            }
+          });
+          unlockAttemptChain = attempt.catch(() => undefined);
+          await attempt;
+
+          if (!matched) {
+            return errorResponse("Invalid unlock code.", 401);
+          }
+
+          const sessionToken = randomBytes(32).toString("hex");
+          const now = Date.now();
+          humanSessions.set(sessionToken, {
+            createdAt: now,
+            lastUsed: now,
+            sseControllers: new Set(),
+          });
+          return jsonResponse({ ok: true, session_token: sessionToken });
+        }
+
+        if (req.method === "POST" && path === "/api/auth/lock") {
+          const bearer = extractBearerToken(req);
+          if (bearer) {
+            const sess = humanSessions.get(bearer);
+            if (sess) {
+              for (const ctrl of sess.sseControllers) {
+                try {
+                  ctrl.close();
+                } catch {
+                  // ignore
+                }
+                sseClients.delete(ctrl);
+              }
+              humanSessions.delete(bearer);
+            }
+          }
+          return jsonResponse({ ok: true });
+        }
+
+        // ---------- Agent-Authorized Routes (MCP Token ONLY — NEVER UI Mutations!) ----------
         if (req.method === "POST" && path === "/api/mcp/call") {
+          if (!isMcpAuthorized(req)) {
+            return errorResponse(
+              "Unauthorized: valid MCP bearer token required.",
+              401
+            );
+          }
           const body = (await req.json()) as {
             tool?: string;
             arguments?: Record<string, unknown>;
@@ -261,10 +512,94 @@ export async function startDaemon(opts?: DaemonOptions): Promise<RunningDaemon> 
           return jsonResponse({ ok: true, result });
         }
 
+        if (req.method === "POST" && path === "/api/shutdown") {
+          const bearer = extractBearerToken(req);
+          const isHuman = Boolean(validateHumanSession(bearer));
+          const isMcp = isMcpAuthorized(req);
+          if (!isHuman && !isMcp) {
+            return errorResponse("Unauthorized shutdown request.", 401);
+          }
+          // Schedule clean drain & exit right after sending 200 OK
+          setTimeout(() => {
+            if (opts?.onShutdownRequested) {
+              opts.onShutdownRequested();
+            } else {
+              void stopFn();
+            }
+          }, 25);
+          return jsonResponse({ ok: true, shutting_down: true });
+        }
+
+        // ---------- Human-Authorized UI Routes (Session Token Required!) ----------
+        const reqToken =
+          path === "/api/events"
+            ? url.searchParams.get("s") ?? extractBearerToken(req)
+            : extractBearerToken(req);
+
+        // Explicitly distinguish MCP token trying to access human routes (403) vs unauthenticated (401)
+        if (reqToken && safeEqualString(reqToken, mcpToken)) {
+          return errorResponse(
+            "Forbidden: MCP agent credentials cannot access human Review UI endpoints.",
+            403
+          );
+        }
+
+        const humanSession = validateHumanSession(reqToken);
+        if (!humanSession) {
+          return errorResponse(
+            "Unauthorized: unlock the Review UI with the startup unlock code first.",
+            401
+          );
+        }
+
+        // Require exact local browser Origin on all human mutation endpoints
+        if (
+          req.method !== "GET" &&
+          req.method !== "HEAD" &&
+          !isAllowedBrowserOrigin(origin, actualPort)
+        ) {
+          return errorResponse(
+            "Browser Origin header required for human mutations.",
+            403
+          );
+        }
+
+        // ---------- Live SSE Stream (Authenticated) ----------
+        if (req.method === "GET" && path === "/api/events") {
+          let controllerRef: ReadableStreamDefaultController<Uint8Array> | null =
+            null;
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controllerRef = controller;
+              sseClients.add(controller);
+              humanSession.sseControllers.add(controller);
+              controller.enqueue(
+                encoder.encode(
+                  `event: connected\ndata: ${JSON.stringify({ ok: true, port: actualPort })}\n\n`
+                )
+              );
+            },
+            cancel() {
+              if (controllerRef) {
+                sseClients.delete(controllerRef);
+                humanSession.sseControllers.delete(controllerRef);
+              }
+            },
+          });
+          return new Response(stream, {
+            headers: {
+              "content-type": "text/event-stream",
+              "cache-control": "no-cache",
+              connection: "keep-alive",
+            },
+          });
+        }
+
         // ---------- Accounts CRUD & Connection Test ----------
         if (req.method === "GET" && path === "/api/accounts") {
           const accounts = repo.listAccounts().map((a) => ({
             ...a,
+            sent_sync_verified: repo.getSentSyncStatus(a.id).verified,
             folders: repo.listFolderStates(a.id),
             today_metrics: repo.getTodayMetrics(a.id),
             active_connections: imap.getActiveConnectionCount(a.id),
@@ -281,11 +616,21 @@ export async function startDaemon(opts?: DaemonOptions): Promise<RunningDaemon> 
             username?: string;
             auth_type?: AuthType;
             password?: string;
-            delete_mode?: DeleteMode;
+            delete_mode?: string;
             verify?: boolean;
           };
           if (!body.username || !body.password) {
-            return errorResponse("Email address and App Password are required.", 400);
+            return errorResponse(
+              "Email address and App Password are required.",
+              400
+            );
+          }
+          // F12: Remove permanent expunge completely!
+          if (body.delete_mode && body.delete_mode !== "trash") {
+            return errorResponse(
+              'Permanent deletion ("expunge") is disabled for safety. Only recoverable "trash" mode is supported.',
+              400
+            );
           }
           const imapHost = body.imap_host?.trim() || "imap.gmail.com";
           const imapPort = Number(body.imap_port ?? 993);
@@ -304,17 +649,18 @@ export async function startDaemon(opts?: DaemonOptions): Promise<RunningDaemon> 
             username: body.username.trim(),
             auth_type: body.auth_type ?? "app_password",
             secret_ref: secretRef,
-            delete_mode: body.delete_mode ?? "trash",
           });
 
           let verification = null;
           if (body.verify !== false) {
             try {
-              verification = await imap.verifyAndDiscover(account, body.password);
+              verification = await imap.verifyAndDiscover(
+                account,
+                body.password
+              );
             } catch (err) {
-              // Clean up failed account if initial verification fails
               repo.deleteAccount(account.id);
-              await secrets.delete(secretRef);
+              await secrets.delete(secretRef).catch(() => undefined);
               return errorResponse(
                 `IMAP verification failed: ${err instanceof Error ? err.message : String(err)}`,
                 400
@@ -353,6 +699,12 @@ export async function startDaemon(opts?: DaemonOptions): Promise<RunningDaemon> 
           const accountId = decodeURIComponent(acctDelMatch[1]!);
           const account = repo.getAccount(accountId);
           if (!account) return errorResponse("Account not found.", 404);
+          if (repo.hasActiveBatchForAccount(accountId)) {
+            return errorResponse(
+              "Cannot remove account while a batch is executing or undoing.",
+              409
+            );
+          }
           await imap.closeAccount(accountId);
           await secrets.delete(account.secret_ref);
           repo.deleteAccount(accountId);
@@ -388,19 +740,14 @@ export async function startDaemon(opts?: DaemonOptions): Promise<RunningDaemon> 
           return jsonResponse({
             ok: true,
             configured: true,
-            masked: maskSecret(rawKey),
+            masked: maskSecretLast4(rawKey),
           });
         }
 
         // ---------- Batches: List, Detail, Exclude, Approve/Execute, Undo, Dismiss ----------
         if (req.method === "GET" && path === "/api/batches") {
           const accountId = url.searchParams.get("account_id") || undefined;
-          const status = url.searchParams.get("status") as
-            | "pending"
-            | "executed"
-            | "undone"
-            | "dismissed"
-            | null;
+          const status = url.searchParams.get("status") as BatchStatus | null;
           const batches = repo.listActionBatches(
             accountId,
             status ?? undefined
@@ -427,13 +774,18 @@ export async function startDaemon(opts?: DaemonOptions): Promise<RunningDaemon> 
             excluded?: boolean;
           };
           if (!body.uid) return errorResponse("Missing uid.", 400);
-          const ok = repo.toggleBatchItemExcluded(
+          const res = repo.toggleBatchItemExcluded(
             batchId,
             body.folder ?? "INBOX",
             Number(body.uid),
             Boolean(body.excluded)
           );
-          if (!ok) return errorResponse("Batch item not found or already executed.", 404);
+          if (!res.ok) {
+            return errorResponse(
+              res.error ?? "Batch item not found or cannot be modified.",
+              res.conflict ? 409 : 404
+            );
+          }
           const batch = repo.getActionBatchDetail(batchId);
           broadcast("batch_updated", { batch_id: batchId });
           return jsonResponse({ ok: true, batch });
@@ -444,12 +796,9 @@ export async function startDaemon(opts?: DaemonOptions): Promise<RunningDaemon> 
         );
         if (req.method === "POST" && batchExecuteMatch) {
           const batchId = decodeURIComponent(batchExecuteMatch[1]!);
-          const batch = repo.getActionBatchDetail(batchId);
-          if (!batch) return errorResponse("Batch not found.", 404);
-          if (batch.status !== "pending") {
-            return errorResponse(`Batch is already ${batch.status}.`, 409);
-          }
-          const result = await imap.executeActionBatch(batch);
+          // Disable request idle timeout for large chunked IMAP executions (B5)
+          server.timeout(req, 0);
+          const result = await imap.executeActionBatch(batchId);
           const updated = repo.getActionBatchDetail(batchId);
           broadcast("batch_executed", { batch_id: batchId, result });
           return jsonResponse({ ok: true, result, batch: updated });
@@ -458,12 +807,8 @@ export async function startDaemon(opts?: DaemonOptions): Promise<RunningDaemon> 
         const batchUndoMatch = path.match(/^\/api\/batches\/([^/]+)\/undo$/);
         if (req.method === "POST" && batchUndoMatch) {
           const batchId = decodeURIComponent(batchUndoMatch[1]!);
-          const batch = repo.getActionBatchDetail(batchId);
-          if (!batch) return errorResponse("Batch not found.", 404);
-          if (batch.status !== "executed") {
-            return errorResponse("Only executed batches can be undone.", 409);
-          }
-          const result = await imap.undoActionBatch(batch);
+          server.timeout(req, 0);
+          const result = await imap.undoActionBatch(batchId);
           const updated = repo.getActionBatchDetail(batchId);
           broadcast("batch_undone", { batch_id: batchId, result });
           return jsonResponse({ ok: true, result, batch: updated });
@@ -475,7 +820,12 @@ export async function startDaemon(opts?: DaemonOptions): Promise<RunningDaemon> 
         if (req.method === "POST" && batchDismissMatch) {
           const batchId = decodeURIComponent(batchDismissMatch[1]!);
           const ok = repo.markBatchDismissed(batchId);
-          if (!ok) return errorResponse("Pending batch not found.", 404);
+          if (!ok) {
+            return errorResponse(
+              "Batch cannot be dismissed (not found or no longer pending).",
+              409
+            );
+          }
           broadcast("batch_updated", { batch_id: batchId });
           return jsonResponse({ ok: true });
         }
@@ -536,7 +886,7 @@ export async function startDaemon(opts?: DaemonOptions): Promise<RunningDaemon> 
         const ruleDelMatch = path.match(/^\/api\/rules\/(\d+)$/);
         if (req.method === "DELETE" && ruleDelMatch) {
           const id = Number(ruleDelMatch[1]);
-          const ok = repo.removeSenderRule(id);
+          const ok = repo.removeSenderRule(id, { actor: "user" });
           broadcast("rules_updated", { removed_id: id });
           return jsonResponse({ ok });
         }
@@ -551,11 +901,20 @@ export async function startDaemon(opts?: DaemonOptions): Promise<RunningDaemon> 
             body.account_id ?? null,
             body.mode ?? "all_bodies"
           );
+          try {
+            db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+          } catch {
+            // ignore checkpoint contention
+          }
+          broadcast("cache_purged", { purged_rows: purged });
           return jsonResponse({ ok: true, purged_rows: purged });
         }
 
         return errorResponse(`Not found: ${req.method} ${path}`, 404);
       } catch (err) {
+        if (err instanceof ConflictError) {
+          return errorResponse(err.message, 409);
+        }
         const message = err instanceof Error ? err.message : String(err);
         return errorResponse(message, 500);
       }
@@ -563,7 +922,8 @@ export async function startDaemon(opts?: DaemonOptions): Promise<RunningDaemon> 
   });
 
   actualPort = server.port ?? requestedPort;
-  const daemonUrl = `http://${host}:${actualPort}`;
+  const hostDisplay = host === "::1" ? "[::1]" : host;
+  const daemonUrl = `http://${hostDisplay}:${actualPort}`;
 
   return {
     server,
@@ -575,19 +935,8 @@ export async function startDaemon(opts?: DaemonOptions): Promise<RunningDaemon> 
     decisions,
     janitor,
     paths,
-    async stop() {
-      janitor.stop();
-      for (const ctrl of sseClients) {
-        try {
-          ctrl.close();
-        } catch {
-          // ignore
-        }
-      }
-      sseClients.clear();
-      server.stop(true);
-      await imap.closeAll();
-      db.close();
-    },
+    mcpToken,
+    uiUnlockCode: formattedUnlockCode,
+    stop: stopFn,
   };
 }

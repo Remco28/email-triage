@@ -1,6 +1,8 @@
 import type { TriageRepository } from "../db/repository.ts";
 import { GEMINI_API_KEY_SECRET, type SecretStore } from "../platform/secrets.ts";
+import { collectProtectionReasons } from "../shared/protection.ts";
 import type {
+  DecisionBucket,
   DecisionItemResult,
   DecisionQuestion,
   DecisionRubric,
@@ -12,12 +14,6 @@ const DECISIONS_ENDPOINT =
   "https://generativelanguage.googleapis.com/v1beta/decisions";
 const DEFAULT_MODEL = "models/gemini-decision-2";
 const INPUT_COST_PER_MILLION_USD = 0.1;
-
-const CRITICAL_PROTECT_PATTERNS = [
-  /\b(2fa|two[- ]factor|verification code|one[- ]time (pass)?code|otp)\b/i,
-  /\b(security alert|new sign[- ]in|unusual sign[- ]in|password reset)\b/i,
-  /\b(order confirmation|order #|receipt for|invoice #|tax document|1099|w-2)\b/i,
-];
 
 export type FetchLike = (
   input: string | URL | Request,
@@ -71,7 +67,9 @@ function buildCompactContext(
   return lines.join("\n");
 }
 
-function toApiQuestions(questions: DecisionQuestion[]): Array<Record<string, unknown>> {
+function toApiQuestions(
+  questions: DecisionQuestion[]
+): Array<Record<string, unknown>> {
   return questions.map((q) => {
     if (q.type === "noul") {
       return {
@@ -110,6 +108,10 @@ function parseDecisionResponse(
 ): {
   answers: DecisionItemResult["answers"];
   overallConfidence: number;
+  hasMissingOrInvalid: boolean;
+  allGatingMatchActOn: boolean;
+  anyGatingConfidentlyDisqualifies: boolean;
+  hasGatingQuestions: boolean;
   inputTokens: number;
 } {
   const answers: DecisionItemResult["answers"] = {};
@@ -118,27 +120,69 @@ function parseDecisionResponse(
     raw["answers"] ??
     []) as Array<Record<string, unknown>>;
 
-  const confidences: number[] = [];
+  // Build strict ID map when IDs are present; reject duplicate IDs cleanly
+  const byId = new Map<string, Record<string, unknown>>();
+  let anyHasId = false;
+  let hasDuplicateId = false;
+  for (const r of rawResults) {
+    const rid = r["id"] !== undefined && r["id"] !== null ? String(r["id"]) : "";
+    if (rid) {
+      anyHasId = true;
+      if (byId.has(rid)) hasDuplicateId = true;
+      else byId.set(rid, r);
+    }
+  }
+
+  const canUsePositional =
+    !anyHasId && rawResults.length === questions.length;
+
+  let hasMissingOrInvalid = hasDuplicateId;
+  let hasGatingQuestions = false;
+  let allGatingMatchActOn = true;
+  let anyGatingConfidentlyDisqualifies = false;
+  const gatingConfidences: number[] = [];
 
   for (let i = 0; i < questions.length; i++) {
     const q = questions[i]!;
-    const found =
-      rawResults.find((r) => String(r["id"] ?? "") === q.id) ?? rawResults[i];
+    const found = anyHasId
+      ? byId.get(q.id)
+      : canUsePositional
+        ? rawResults[i]
+        : undefined;
+
+    const actOn =
+      Array.isArray(q.act_on) && q.act_on.length > 0
+        ? new Set(q.act_on.map((s) => s.trim().toLowerCase()))
+        : null;
+    if (actOn) hasGatingQuestions = true;
+
     if (!found) {
-      answers[q.id] = { label: "unknown", confidence: 0.5 };
-      confidences.push(0.5);
+      hasMissingOrInvalid = true;
+      answers[q.id] = { label: "missing", confidence: 0 };
+      if (actOn) allGatingMatchActOn = false;
       continue;
     }
 
-    const label = String(
-      found["answer"] ?? found["choice"] ?? found["label"] ?? "unknown"
-    );
-    const conf = Number(
-      found["confidence"] ?? found["probability"] ?? found["score"] ?? 0.5
-    );
-    const clamped = Number.isFinite(conf)
-      ? Math.max(0, Math.min(1, conf))
-      : 0.5;
+    const rawLabel = found["answer"] ?? found["choice"] ?? found["label"];
+    if (rawLabel === undefined || rawLabel === null || String(rawLabel).trim() === "") {
+      hasMissingOrInvalid = true;
+      answers[q.id] = { label: "unknown", confidence: 0 };
+      if (actOn) allGatingMatchActOn = false;
+      continue;
+    }
+    const label = String(rawLabel).trim();
+
+    // Do not fall back to a question's numeric `score` as confidence; require explicit confidence/probability
+    const rawConf = found["confidence"] ?? found["probability"];
+    const confNum =
+      rawConf !== undefined && rawConf !== null ? Number(rawConf) : Number.NaN;
+    if (!Number.isFinite(confNum) || confNum < 0 || confNum > 1) {
+      hasMissingOrInvalid = true;
+      answers[q.id] = { label, confidence: 0 };
+      if (actOn) allGatingMatchActOn = false;
+      continue;
+    }
+
     const probs =
       typeof found["probabilities"] === "object" &&
       found["probabilities"] !== null
@@ -147,21 +191,36 @@ function parseDecisionResponse(
 
     answers[q.id] = {
       label,
-      confidence: clamped,
+      confidence: confNum,
       ...(probs ? { probabilities: probs } : {}),
     };
-    confidences.push(clamped);
+
+    if (actOn) {
+      gatingConfidences.push(confNum);
+      if (!actOn.has(label.toLowerCase())) {
+        allGatingMatchActOn = false;
+        anyGatingConfidentlyDisqualifies = true;
+      }
+    }
   }
 
-  const overall =
-    confidences.length > 0
-      ? Math.min(...confidences)
-      : 0.5;
+  const overallConfidence =
+    !hasMissingOrInvalid && gatingConfidences.length > 0
+      ? Math.min(...gatingConfidences)
+      : 0;
 
   const usage = raw["usageMetadata"] as Record<string, unknown> | undefined;
   const inputTokens = Number(usage?.["promptTokenCount"] ?? 0);
 
-  return { answers, overallConfidence: overall, inputTokens };
+  return {
+    answers,
+    overallConfidence,
+    hasMissingOrInvalid,
+    allGatingMatchActOn,
+    anyGatingConfidentlyDisqualifies,
+    hasGatingQuestions,
+    inputTokens,
+  };
 }
 
 export class DecisionsRunner {
@@ -190,7 +249,9 @@ export class DecisionsRunner {
         },
         body: JSON.stringify({
           model: DEFAULT_MODEL,
-          contents: [{ parts: [{ text: "Subject: Weekly 50% off sale newsletter" }] }],
+          contents: [
+            { parts: [{ text: "Subject: Weekly 50% off sale newsletter" }] },
+          ],
           questions: [
             {
               id: "is_promo",
@@ -223,8 +284,24 @@ export class DecisionsRunner {
     rubric: DecisionRubric;
     include_body?: boolean;
   }): Promise<DecisionsBatchReport> {
-    const highThreshold = input.rubric.high_certainty_threshold ?? 0.9;
-    const lowThreshold = input.rubric.low_certainty_threshold ?? 0.6;
+    // Validate unique question IDs
+    const seenQ = new Set<string>();
+    for (const q of input.rubric.questions) {
+      if (seenQ.has(q.id)) {
+        throw new Error(`Duplicate rubric question id: "${q.id}"`);
+      }
+      seenQ.add(q.id);
+    }
+
+    const highThreshold = Math.max(
+      0.7,
+      Math.min(1, input.rubric.high_certainty_threshold ?? 0.9)
+    );
+    const lowThreshold = Math.max(
+      0,
+      Math.min(highThreshold, input.rubric.low_certainty_threshold ?? 0.6)
+    );
+
     const messages = this.repo.getMessagesByUids(
       input.account_id,
       input.folder,
@@ -233,7 +310,6 @@ export class DecisionsRunner {
 
     const apiKey = await this.getApiKey();
     if (!apiKey) {
-      // Graceful fallback when user has not entered a Gemini API key in UI settings
       const results: DecisionItemResult[] = [];
       const escalate: number[] = [];
       const protect: number[] = [];
@@ -243,10 +319,42 @@ export class DecisionsRunner {
           input.account_id,
           msg.thread_key
         );
-        const protectionReasons = this.collectProtectionReasons(msg, thread, null);
+        const cachedBody = input.include_body
+          ? this.repo.getEphemeralBody(
+              input.account_id,
+              msg.folder,
+              msg.uid,
+              msg.uidvalidity
+            )
+          : null;
+        const protectionReasons = collectProtectionReasons({
+          msg,
+          thread,
+          snippet: cachedBody?.plain_snippet ?? null,
+          isWhitelisted: this.repo.isSenderWhitelisted(
+            msg.account_id,
+            msg.sender_address
+          ),
+          actionType: "evaluate",
+        });
         const isProtected = protectionReasons.length > 0;
-        if (isProtected) protect.push(msg.uid);
-        else escalate.push(msg.uid);
+        if (isProtected) {
+          protect.push(msg.uid);
+          this.repo.updateMessageScore({
+            account_id: input.account_id,
+            folder: msg.folder,
+            uid: msg.uid,
+            uidvalidity: msg.uidvalidity,
+            score: 0,
+            tier: "rule",
+            bucket: "protect",
+            reason: protectionReasons.join("; "),
+            protected_reason: protectionReasons.join("; "),
+            status: "scored",
+          });
+        } else {
+          escalate.push(msg.uid);
+        }
         results.push({
           uid: msg.uid,
           folder: msg.folder,
@@ -288,25 +396,31 @@ export class DecisionsRunner {
           msg.thread_key
         );
         const cachedBody = input.include_body
-          ? this.repo.getEphemeralBody(input.account_id, msg.folder, msg.uid)
+          ? this.repo.getEphemeralBody(
+              input.account_id,
+              msg.folder,
+              msg.uid,
+              msg.uidvalidity
+            )
           : null;
         const snippet = cachedBody?.plain_snippet ?? null;
-        const protectionReasons = this.collectProtectionReasons(
+        const protectionReasons = collectProtectionReasons({
           msg,
           thread,
-          snippet
-        );
+          snippet,
+          isWhitelisted: this.repo.isSenderWhitelisted(
+            msg.account_id,
+            msg.sender_address
+          ),
+          actionType: "evaluate",
+        });
 
         const contextText = buildCompactContext(msg, thread, snippet);
         const estTokens =
           estimateTokens(contextText) +
           estimateTokens(JSON.stringify(input.rubric.questions));
 
-        let answers: DecisionItemResult["answers"] = {};
-        let overallConfidence = 0.5;
-        let usedTokens = estTokens;
-
-        // Short-circuit API call for deterministically protected threads/whitelisted senders
+        // Short-circuit API call for deterministically protected threads/whitelisted senders/critical keywords
         if (protectionReasons.length > 0) {
           results[idx] = {
             uid: msg.uid,
@@ -322,9 +436,12 @@ export class DecisionsRunner {
             account_id: input.account_id,
             folder: msg.folder,
             uid: msg.uid,
+            uidvalidity: msg.uidvalidity,
             score: 0,
             tier: "rule",
+            bucket: "protect",
             reason: protectionReasons.join("; "),
+            protected_reason: protectionReasons.join("; "),
             status: "scored",
           });
           continue;
@@ -356,37 +473,77 @@ export class DecisionsRunner {
 
         const bodyJson = (await res.json()) as Record<string, unknown>;
         const parsed = parseDecisionResponse(bodyJson, input.rubric.questions);
-        answers = parsed.answers;
-        overallConfidence = parsed.overallConfidence;
-        if (parsed.inputTokens > 0) usedTokens = parsed.inputTokens;
+        const usedTokens =
+          parsed.inputTokens > 0 ? parsed.inputTokens : estTokens;
         totalTokens += usedTokens;
 
-        const bucket: DecisionItemResult["bucket"] =
-          overallConfidence >= highThreshold
-            ? "high_certainty"
-            : overallConfidence >= lowThreshold
-              ? "escalate_tier2"
-              : "protect";
+        // Polarity-aware bucketing (F02):
+        // - Missing/invalid answers or rubrics without explicit `act_on` ALWAYS escalate (never high_certainty).
+        // - Any gating answer NOT in `act_on` with confidence >= highThreshold -> protect (confident keep!).
+        // - All gating answers in `act_on` with min confidence >= highThreshold -> high_certainty.
+        let bucket: DecisionBucket;
+        const itemProtectReasons: string[] = [];
+
+        if (parsed.hasMissingOrInvalid || !parsed.hasGatingQuestions) {
+          bucket = "escalate_tier2";
+        } else if (
+          parsed.allGatingMatchActOn &&
+          parsed.overallConfidence >= highThreshold
+        ) {
+          bucket = "high_certainty";
+        } else if (parsed.anyGatingConfidentlyDisqualifies) {
+          // Check whether any disqualifying gating question is high confidence -> protect, else escalate
+          const hasHighKeep = input.rubric.questions.some((q) => {
+            if (!q.act_on?.length) return false;
+            const ans = parsed.answers[q.id];
+            if (!ans) return false;
+            const allowed = new Set(q.act_on.map((s) => s.trim().toLowerCase()));
+            return (
+              !allowed.has(ans.label.toLowerCase()) &&
+              ans.confidence >= highThreshold
+            );
+          });
+          if (hasHighKeep) {
+            bucket = "protect";
+            itemProtectReasons.push(
+              "Decisions API high-confidence keep (answer outside act_on)"
+            );
+          } else {
+            bucket = "escalate_tier2";
+          }
+        } else if (parsed.overallConfidence >= lowThreshold) {
+          bucket = "escalate_tier2";
+        } else {
+          bucket = "protect";
+          itemProtectReasons.push("Decisions API confidence below low threshold");
+        }
+
+        const actionScore =
+          bucket === "high_certainty" ? parsed.overallConfidence : 0;
 
         results[idx] = {
           uid: msg.uid,
           folder: msg.folder,
           thread_key: msg.thread_key,
           has_user_reply: thread.has_user_reply,
-          answers,
-          overall_confidence: overallConfidence,
+          answers: parsed.answers,
+          overall_confidence: parsed.overallConfidence,
           bucket,
-          protection_reasons: [],
+          protection_reasons: itemProtectReasons,
         };
 
         this.repo.updateMessageScore({
           account_id: input.account_id,
           folder: msg.folder,
           uid: msg.uid,
-          score: overallConfidence,
+          uidvalidity: msg.uidvalidity,
+          score: actionScore,
           tier: "tier1_decisions",
-          reason: `${input.rubric.name}: ${Object.entries(answers)
-            .map(([k, v]) => `${k}=${v.label} (${Math.round(v.confidence * 100)}%)`)
+          bucket,
+          reason: `${input.rubric.name}: ${Object.entries(parsed.answers)
+            .map(
+              ([k, v]) => `${k}=${v.label} (${Math.round(v.confidence * 100)}%)`
+            )
             .join(", ")}`,
           status: "scored",
         });
@@ -431,30 +588,5 @@ export class DecisionsRunner {
       estimated_cost_usd: estimatedCostUsd,
       results,
     };
-  }
-
-  private collectProtectionReasons(
-    msg: MessageRecord,
-    thread: ThreadHistory,
-    snippet: string | null
-  ): string[] {
-    const reasons: string[] = [];
-    if (this.repo.isSenderWhitelisted(msg.account_id, msg.sender_address)) {
-      reasons.push("Sender matches whitelist rule");
-    }
-    if (thread.has_user_reply) {
-      reasons.push("Thread contains a user reply");
-    }
-    if (thread.has_multi_human_exchange && !thread.has_user_reply) {
-      reasons.push("Multi-party human conversation detected across thread");
-    }
-    const textToScan = `${msg.subject}\n${snippet ?? ""}`;
-    for (const pat of CRITICAL_PROTECT_PATTERNS) {
-      if (pat.test(textToScan)) {
-        reasons.push(`Critical transactional/security keyword matched (${pat.source.slice(0, 32)})`);
-        break;
-      }
-    }
-    return reasons;
   }
 }

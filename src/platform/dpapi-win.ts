@@ -1,8 +1,8 @@
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { AppPaths } from "../shared/paths.ts";
 import { ensureAppDirs } from "../shared/paths.ts";
-import type { SecretStore } from "./vault-local.ts";
+import { atomicWriteFile, type SecretStore } from "./vault-local.ts";
 
 /**
  * Thin Windows DPAPI adapter (CurrentUser scope).
@@ -19,22 +19,31 @@ export class WindowsDpapiSecretStore implements SecretStore {
 
   private readMap(): Record<string, string> {
     if (!existsSync(this.storePath)) return {};
+    let parsed: unknown;
     try {
-      const parsed = JSON.parse(readFileSync(this.storePath, "utf8"));
-      return typeof parsed === "object" && parsed !== null
-        ? (parsed as Record<string, string>)
-        : {};
+      parsed = JSON.parse(readFileSync(this.storePath, "utf8"));
     } catch {
-      return {};
+      throw new Error(
+        `Windows DPAPI secret store "${this.storePath}" is corrupted JSON. Refusing to overwrite.`
+      );
     }
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      throw new Error(
+        `Windows DPAPI secret store "${this.storePath}" has an unexpected shape. Refusing to overwrite.`
+      );
+    }
+    return parsed as Record<string, string>;
   }
 
   private writeMap(map: Record<string, string>): void {
     ensureAppDirs(this.paths);
-    writeFileSync(this.storePath, JSON.stringify(map, null, 2), "utf8");
+    atomicWriteFile(this.storePath, JSON.stringify(map, null, 2), 0o600);
   }
 
-  private async runPowerShell(script: string, stdinText: string): Promise<string> {
+  private async runPowerShell(
+    script: string,
+    stdinText: string
+  ): Promise<string> {
     const proc = Bun.spawn(
       ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
       {

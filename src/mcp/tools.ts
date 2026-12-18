@@ -2,13 +2,14 @@ import { z } from "zod";
 import type { TriageRepository } from "../db/repository.ts";
 import type { DecisionsRunner } from "../decisions/client.ts";
 import type { ImapEngineInterface } from "../imap/types.ts";
-import type {
-  ActionType,
-  DecisionRubric,
-  DecisionTier,
-  SearchCriteria,
-  SenderRuleType,
-  TriageStatus,
+import {
+  MAX_BATCH_STAGE_ITEMS,
+  type ActionType,
+  type DecisionRubric,
+  type DecisionTier,
+  type SearchCriteria,
+  type SenderRuleType,
+  type TriageStatus,
 } from "../shared/types.ts";
 
 export interface McpServiceDeps {
@@ -51,7 +52,7 @@ export type McpToolName = (typeof MCP_TOOL_NAMES)[number];
 /**
  * Executes a named MCP tool directly against the daemon services.
  * IMPORTANT: Direct deletion / IMAP mutation is intentionally NOT part of the MCP surface.
- * Only the local human Review UI can execute staged batches.
+ * Only the human-unlocked local Review UI can execute or undo staged batches.
  */
 export async function invokeMcpTool(
   deps: McpServiceDeps,
@@ -74,6 +75,7 @@ export async function invokeMcpTool(
         sent_folder: a.sent_folder,
         archive_folder: a.archive_folder,
         last_connected_at: a.last_connected_at,
+        sent_sync_verified: deps.repo.getSentSyncStatus(a.id).verified,
         folders: deps.repo.listFolderStates(a.id),
         today_metrics: deps.repo.getTodayMetrics(a.id),
       }));
@@ -144,6 +146,7 @@ export async function invokeMcpTool(
             "scored",
             "staged",
             "whitelisted",
+            "kept",
             "executed",
           ])
           .optional(),
@@ -197,7 +200,7 @@ export async function invokeMcpTool(
         rubric: z.object({
           name: z.string().min(1),
           goal: z.string().min(1),
-          high_certainty_threshold: z.number().min(0.5).max(1).optional(),
+          high_certainty_threshold: z.number().min(0.7).max(1).optional(),
           low_certainty_threshold: z.number().min(0).max(0.95).optional(),
           questions: z
             .array(
@@ -211,6 +214,7 @@ export async function invokeMcpTool(
                     z.record(z.string(), z.string()),
                   ])
                   .optional(),
+                act_on: z.array(z.string().min(1)).optional(),
               })
             )
             .min(1),
@@ -312,15 +316,44 @@ export async function invokeMcpTool(
       const args = schema.parse(rawArgs);
       if (args.action === "list") {
         const rules = deps.repo.listSenderRules(args.account_id);
+        deps.repo.logMcpActivity({
+          client_name: clientName,
+          tool_name: toolName,
+          account_id: args.account_id ?? null,
+          summary: `Listed ${rules.length} sender rule(s)`,
+        });
         return { rules };
       }
       if (args.action === "remove") {
         if (!args.rule_id) {
           throw new Error("rule_id is required when action is 'remove'.");
         }
-        const removed = deps.repo.removeSenderRule(args.rule_id);
-        deps.onEvent?.("rules_updated", {});
-        return { rule_id: args.rule_id, status: removed ? "removed" : "not_found" };
+        try {
+          const removed = deps.repo.removeSenderRule(args.rule_id, {
+            actor: "agent",
+          });
+          deps.repo.logMcpActivity({
+            client_name: clientName,
+            tool_name: toolName,
+            account_id: args.account_id ?? null,
+            summary: removed
+              ? `Removed agent-created rule #${args.rule_id}`
+              : `Attempted remove of missing rule #${args.rule_id}`,
+          });
+          deps.onEvent?.("rules_updated", {});
+          return {
+            rule_id: args.rule_id,
+            status: removed ? "removed" : "not_found",
+          };
+        } catch (err) {
+          deps.repo.logMcpActivity({
+            client_name: clientName,
+            tool_name: toolName,
+            account_id: args.account_id ?? null,
+            summary: `Blocked attempt to remove user-created rule #${args.rule_id}`,
+          });
+          throw err;
+        }
       }
       if (!args.pattern) {
         throw new Error("pattern is required when action is 'add'.");
@@ -365,7 +398,8 @@ export async function invokeMcpTool(
               reason: z.string().min(1),
             })
           )
-          .min(1),
+          .min(1)
+          .max(MAX_BATCH_STAGE_ITEMS),
       });
       const args = schema.parse(rawArgs);
       const res = deps.repo.stageActionBatch({
@@ -376,6 +410,7 @@ export async function invokeMcpTool(
         summary_reason: args.summary_reason,
         folder: args.folder,
         created_by: "agent",
+        require_sent_sync: true,
         items: args.items.map((it) => ({
           ...it,
           tier: it.tier as DecisionTier | undefined,
@@ -398,6 +433,9 @@ export async function invokeMcpTool(
         staged_count: res.staged_count,
         skipped_whitelisted_count: res.skipped_whitelisted_count,
         skipped_replied_trash_count: res.skipped_replied_trash_count,
+        skipped_protected_count: res.skipped_protected_count,
+        skipped_kept_count: res.skipped_kept_count,
+        skipped_already_staged_count: res.skipped_already_staged_count,
         skipped_missing_count: res.skipped_missing_count,
         awaiting_ui_approval: true,
       };
@@ -406,7 +444,16 @@ export async function invokeMcpTool(
     case "get_staged_batches": {
       const schema = z.object({
         account_id: z.string().optional(),
-        status: z.enum(["pending", "executed", "undone", "dismissed"]).optional(),
+        status: z
+          .enum([
+            "pending",
+            "executing",
+            "executed",
+            "undoing",
+            "undone",
+            "dismissed",
+          ])
+          .optional(),
       });
       const args = schema.parse(rawArgs);
       const batches = deps.repo.listActionBatches(args.account_id, args.status);
@@ -427,6 +474,7 @@ export async function invokeMcpTool(
           excluded_count: b.excluded_count,
           primary_sender: b.primary_sender,
           uidvalidity_verified: b.uidvalidity_verified,
+          sent_sync_verified: b.sent_sync_verified,
           created_at: b.created_at,
         })),
       };
@@ -448,6 +496,7 @@ export async function invokeMcpTool(
         account_id: accountIdArg,
         summary: `Purged ${purged} ephemeral body row(s) (${args.mode})`,
       });
+      deps.onEvent?.("cache_purged", { purged_rows: purged });
       return { purged_rows: purged };
     }
 

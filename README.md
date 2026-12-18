@@ -20,9 +20,10 @@ bun run build:ui
 bun run src/cli.ts serve --open
 ```
 
-1. Open **Accounts & Keys** in the browser UI (`http://127.0.0.1:4820`) and add a Gmail / Google Workspace account using a 16-character Google App Password (`myaccount.google.com/apppasswords` with 2-Step Verification enabled).
-2. Optionally add a Google Decisions API key in **Accounts & Keys** for fast Tier-1 bulk verification.
-3. Open **Connect Agent (MCP)** in the UI and copy the setup snippet for **T3 Code**, **Claude Code**, **Codex**, or **Antigravity**.
+1. Start the daemon **yourself** from your terminal (`bun run src/cli.ts serve --open`) or the Windows system tray — never let an AI agent start the daemon for you. Note the 8-character **Human UI Unlock Code** printed at startup and enter it in the browser UI (`http://127.0.0.1:4820`) to unlock your session.
+2. Open **Accounts & Keys** in the browser UI and add a Gmail / Google Workspace account using a 16-character Google App Password (`myaccount.google.com/apppasswords` with 2-Step Verification enabled).
+3. Optionally add a Google Decisions API key in **Accounts & Keys** for fast Tier-1 bulk verification.
+4. Open **Connect Agent (MCP)** in the UI and copy the setup snippet for **T3 Code**, **Claude Code**, **Codex**, or **Antigravity**. The MCP bridge uses a separate stage-only bearer token (`daemon.token`) and cannot approve, undo, or change accounts/user rules. *(Security boundary note: this blocks accidental or prompt-injected HTTP calls from agents and isolates other OS users on a shared PC; a hostile process running under your own OS user account still has OS-level file access to local config/database files.)*
 
 ## Verification & Tests
 

@@ -136,7 +136,10 @@ describe("Milestones 3 & 4: Decisions API Triage, Thread Protection & Live MCP S
     });
     await secrets.set(acct.secret_ref, "frank-app-pass");
 
-    const imap = new ImapEngine(repo, secrets, { rejectUnauthorized: false });
+    const imap = new ImapEngine(repo, secrets, {
+      rejectUnauthorized: false,
+      allowInsecureLocalTest: true,
+    });
     const decisions = new DecisionsRunner(repo, secrets, mockDecisionsFetch);
     const deps = { repo, imap, decisions };
 
@@ -166,6 +169,7 @@ describe("Milestones 3 & 4: Decisions API Triage, Thread Protection & Live MCP S
               id: "is_pure_promo",
               type: "noul",
               instructions: "Is this 100% promotional marketing?",
+              act_on: ["yes"],
             },
           ],
         },
@@ -240,6 +244,7 @@ describe("Milestones 3 & 4: Decisions API Triage, Thread Protection & Live MCP S
       secrets,
       decisionsFetch: mockDecisionsFetch,
       rejectUnauthorizedTls: false,
+      allowInsecureLocalImapTest: true,
     });
 
     const acct = daemon.repo.createAccount({
@@ -252,6 +257,7 @@ describe("Milestones 3 & 4: Decisions API Triage, Thread Protection & Live MCP S
       secret_ref: accountSecretKey("acct-mcp"),
     });
     await secrets.set(acct.secret_ref, "frank-app-pass");
+    await daemon.imap.verifyAndDiscover(acct);
 
     const transport = new StdioClientTransport({
       command: "bun",
@@ -260,6 +266,8 @@ describe("Milestones 3 & 4: Decisions API Triage, Thread Protection & Live MCP S
         "src/mcp/stdio-bridge.ts",
         "--connect",
         daemon.url,
+        "--token-file",
+        daemon.paths.tokenPath,
         "--client",
         "TestAgent",
       ],
@@ -291,6 +299,14 @@ describe("Milestones 3 & 4: Decisions API Triage, Thread Protection & Live MCP S
       await client.callTool({
         name: "sync_headers_batch",
         arguments: { account_id: acct.id, folder: "INBOX", batch_size: 50 },
+      });
+      await client.callTool({
+        name: "sync_headers_batch",
+        arguments: {
+          account_id: acct.id,
+          folder: "[Gmail]/Sent Mail",
+          batch_size: 50,
+        },
       });
 
       const stageCall = await client.callTool({

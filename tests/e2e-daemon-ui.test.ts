@@ -36,6 +36,8 @@ describe("Milestone 5: End-to-End Daemon + UI API + Undo + Clean Install Footpri
       dataDir: join(tmpDir, "data"),
       secrets: new MemorySecretStore(),
       rejectUnauthorizedTls: false,
+      allowInsecureLocalImapTest: true,
+      unlockThrottleMs: 10,
     });
   });
 
@@ -57,10 +59,34 @@ describe("Milestone 5: End-to-End Daemon + UI API + Undo + Clean Install Footpri
     const jsRes = await fetch(`${daemon.url}/app.js`);
     expect(jsRes.status).toBe(200);
 
+    // 1b. Unlock human browser session with startup unlock code
+    const unlockRes = await fetch(`${daemon.url}/api/auth/unlock`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        origin: daemon.url,
+      },
+      body: JSON.stringify({ code: daemon.uiUnlockCode }),
+    });
+    expect(unlockRes.status).toBe(200);
+    const { session_token: humanToken } = (await unlockRes.json()) as {
+      ok: boolean;
+      session_token: string;
+    };
+    const humanHeaders = {
+      "content-type": "application/json",
+      authorization: `Bearer ${humanToken}`,
+      origin: daemon.url,
+    };
+    const mcpHeaders = {
+      "content-type": "application/json",
+      authorization: `Bearer ${daemon.mcpToken}`,
+    };
+
     // 2. Onboard account via UI REST API
     const createAcct = await fetch(`${daemon.url}/api/accounts`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: humanHeaders,
       body: JSON.stringify({
         label: "Dad Gmail",
         username: "dad@gmail.com",
@@ -83,7 +109,7 @@ describe("Milestone 5: End-to-End Daemon + UI API + Undo + Clean Install Footpri
     // 3. Save Google Decisions API key via UI REST API (no .env file!)
     const saveKeyRes = await fetch(`${daemon.url}/api/settings/decisions-key`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: humanHeaders,
       body: JSON.stringify({ api_key: "AIzaSyTestUiManagedKey1234", verify: false }),
     });
     const keyData = (await saveKeyRes.json()) as {
@@ -93,12 +119,12 @@ describe("Milestone 5: End-to-End Daemon + UI API + Undo + Clean Install Footpri
     };
     expect(keyData.ok).toBe(true);
     expect(keyData.configured).toBe(true);
-    expect(keyData.masked).toContain("••••");
+    expect(keyData.masked).toBe("••••••••••••1234");
 
-    // 4. Agent syncs headers + fetches ephemeral snippets + stages batch via MCP endpoint
+    // 4. Agent syncs Inbox + Sent headers + fetches ephemeral snippets + stages batch via MCP endpoint
     await fetch(`${daemon.url}/api/mcp/call`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: mcpHeaders,
       body: JSON.stringify({
         tool: "sync_headers_batch",
         arguments: { account_id: accountId, folder: "INBOX" },
@@ -108,7 +134,17 @@ describe("Milestone 5: End-to-End Daemon + UI API + Undo + Clean Install Footpri
 
     await fetch(`${daemon.url}/api/mcp/call`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: mcpHeaders,
+      body: JSON.stringify({
+        tool: "sync_headers_batch",
+        arguments: { account_id: accountId, folder: "[Gmail]/Sent Mail" },
+        client_name: "T3 Code",
+      }),
+    });
+
+    await fetch(`${daemon.url}/api/mcp/call`, {
+      method: "POST",
+      headers: mcpHeaders,
       body: JSON.stringify({
         tool: "fetch_ephemeral_snippets",
         arguments: { account_id: accountId, folder: "INBOX", uids: [1, 2, 3, 4] },
@@ -118,7 +154,7 @@ describe("Milestone 5: End-to-End Daemon + UI API + Undo + Clean Install Footpri
 
     const stageRes = await fetch(`${daemon.url}/api/mcp/call`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: mcpHeaders,
       body: JSON.stringify({
         tool: "stage_action_batch",
         arguments: {
@@ -147,7 +183,7 @@ describe("Milestone 5: End-to-End Daemon + UI API + Undo + Clean Install Footpri
       `${daemon.url}/api/batches/${batchId}/items/exclude`,
       {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: humanHeaders,
         body: JSON.stringify({ folder: "INBOX", uid: 3, excluded: true }),
       }
     );
@@ -156,7 +192,7 @@ describe("Milestone 5: End-to-End Daemon + UI API + Undo + Clean Install Footpri
     // 6. User clicks Approve & Move to Trash in UI
     const execRes = await fetch(`${daemon.url}/api/batches/${batchId}/execute`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: humanHeaders,
       body: "{}",
     });
     const execJson = (await execRes.json()) as {
@@ -179,7 +215,7 @@ describe("Milestone 5: End-to-End Daemon + UI API + Undo + Clean Install Footpri
     // 7. User clicks Undo in UI -> all 3 restored back to INBOX!
     const undoRes = await fetch(`${daemon.url}/api/batches/${batchId}/undo`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: humanHeaders,
       body: "{}",
     });
     const undoJson = (await undoRes.json()) as {
@@ -195,7 +231,7 @@ describe("Milestone 5: End-to-End Daemon + UI API + Undo + Clean Install Footpri
     const csrfRes = await fetch(`${daemon.url}/api/cache/purge`, {
       method: "POST",
       headers: {
-        "content-type": "application/json",
+        ...humanHeaders,
         origin: "https://evil.example.com",
       },
       body: "{}",

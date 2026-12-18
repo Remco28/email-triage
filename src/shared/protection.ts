@@ -1,0 +1,127 @@
+import type {
+  AccountRecord,
+  ActionType,
+  MessageRecord,
+  ThreadHistory,
+} from "./types.ts";
+
+export const CRITICAL_PROTECT_PATTERNS = [
+  /\b(2fa|two[- ]factor|verification code|one[- ]time (pass)?code|otp)\b/i,
+  /\b(security alert|new sign[- ]in|unusual sign[- ]in|password reset)\b/i,
+  /\b(order confirmation|order #|receipt for|invoice #|tax document|1099|w-2)\b/i,
+];
+
+const RESERVED_SYSTEM_NAMES = new Set([
+  "inbox",
+  "trash",
+  "deleted",
+  "deleted items",
+  "deleted messages",
+  "bin",
+  "sent",
+  "sent mail",
+  "sent items",
+  "sent messages",
+  "all mail",
+  "archive",
+  "spam",
+  "junk",
+  "junk e-mail",
+  "drafts",
+  "important",
+  "starred",
+]);
+
+/**
+ * Advisory + static guard against using system or special-use folders as a custom label target.
+ * Must be paired with live IMAP LIST `specialUse` verification at execution time.
+ */
+export function isReservedSystemLabel(
+  label: string,
+  account?: Pick<
+    AccountRecord,
+    "trash_folder" | "sent_folder" | "archive_folder"
+  > | null
+): boolean {
+  const trimmed = label.trim();
+  if (!trimmed) return true;
+  const lower = trimmed.toLowerCase();
+  if (lower.startsWith("\\")) return true;
+  if (lower.startsWith("[gmail]") || lower.startsWith("[google mail]")) {
+    return true;
+  }
+  if (RESERVED_SYSTEM_NAMES.has(lower)) return true;
+
+  if (account) {
+    const known = [
+      account.trash_folder,
+      account.sent_folder,
+      account.archive_folder,
+    ]
+      .filter((x): x is string => Boolean(x))
+      .map((x) => x.trim().toLowerCase());
+    if (known.includes(lower)) return true;
+  }
+  return false;
+}
+
+export function matchCriticalProtectPattern(
+  subject: string,
+  snippet?: string | null
+): string | null {
+  const textToScan = `${subject}\n${snippet ?? ""}`;
+  for (const pat of CRITICAL_PROTECT_PATTERNS) {
+    if (pat.test(textToScan)) {
+      return `Critical transactional/security keyword matched (${pat.source.slice(0, 32)})`;
+    }
+  }
+  return null;
+}
+
+/**
+ * Shared deterministic protection policy used across Decisions evaluation,
+ * batch staging, Restore validation, and execution preflight.
+ */
+export function collectProtectionReasons(input: {
+  msg: Pick<MessageRecord, "subject" | "protected_reason" | "flags">;
+  thread?: Pick<ThreadHistory, "has_user_reply" | "has_multi_human_exchange"> | null;
+  snippet?: string | null;
+  isWhitelisted: boolean;
+  actionType?: ActionType | "evaluate";
+}): string[] {
+  const reasons: string[] = [];
+
+  if (input.isWhitelisted) {
+    reasons.push("Sender matches whitelist rule");
+  }
+
+  // Reply, multi-human, and critical transactional guards apply to evaluation and destructive Trash
+  // (allowing proactive "Label Receipts & Archive" workflows).
+  const checkTrashGuards =
+    !input.actionType ||
+    input.actionType === "evaluate" ||
+    input.actionType === "trash";
+
+  if (checkTrashGuards) {
+    const hasAnsweredFlag = input.msg.flags.some(
+      (f) => f.toLowerCase() === "\\answered"
+    );
+    if (input.thread?.has_user_reply || hasAnsweredFlag) {
+      reasons.push("Thread contains a user reply");
+    }
+    if (
+      input.thread?.has_multi_human_exchange &&
+      !input.thread.has_user_reply
+    ) {
+      reasons.push("Multi-party human conversation detected across thread");
+    }
+    if (input.msg.protected_reason) {
+      reasons.push(input.msg.protected_reason);
+    } else {
+      const crit = matchCriticalProtectPattern(input.msg.subject, input.snippet);
+      if (crit) reasons.push(crit);
+    }
+  }
+
+  return reasons;
+}

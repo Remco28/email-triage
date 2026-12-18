@@ -5,6 +5,7 @@ export function openDatabase(dbPath: string): Database {
   db.exec("PRAGMA journal_mode = WAL;");
   db.exec("PRAGMA foreign_keys = ON;");
   db.exec("PRAGMA busy_timeout = 5000;");
+  db.exec("PRAGMA secure_delete = ON;");
   runMigrations(db);
   return db;
 }
@@ -190,5 +191,36 @@ export function runMigrations(db: Database): void {
 
       INSERT INTO schema_migrations (version, applied_at) VALUES (1, datetime('now'));
     `);
+  }
+
+  if (currentVersion < 2) {
+    const tx = db.transaction(() => {
+      db.exec(`
+        ALTER TABLE accounts ADD COLUMN self_addresses_json TEXT NOT NULL DEFAULT '[]';
+        UPDATE accounts SET delete_mode = 'trash' WHERE delete_mode != 'trash';
+
+        ALTER TABLE folder_state ADD COLUMN full_sync_completed_uidvalidity INTEGER;
+        ALTER TABLE folder_state ADD COLUMN full_sync_completed_at TEXT;
+
+        ALTER TABLE messages ADD COLUMN decision_bucket TEXT;
+        ALTER TABLE messages ADD COLUMN protected_reason TEXT;
+        UPDATE messages SET decision_score = NULL, decision_tier = NULL, decision_bucket = NULL;
+
+        DELETE FROM ephemeral_bodies;
+        ALTER TABLE ephemeral_bodies ADD COLUMN uidvalidity INTEGER NOT NULL DEFAULT 0;
+
+        ALTER TABLE action_batch_items ADD COLUMN result_uidvalidity INTEGER;
+        ALTER TABLE action_batch_items ADD COLUMN dest_folder TEXT;
+        ALTER TABLE action_batch_items ADD COLUMN gm_msgid TEXT;
+        ALTER TABLE action_batch_items ADD COLUMN had_target_label_before INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE action_batch_items ADD COLUMN last_error TEXT;
+
+        CREATE INDEX IF NOT EXISTS idx_messages_gm_msgid ON messages(account_id, gm_msgid);
+        CREATE INDEX IF NOT EXISTS idx_batch_items_state ON action_batch_items(account_id, execution_state);
+
+        INSERT INTO schema_migrations (version, applied_at) VALUES (2, datetime('now'));
+      `);
+    });
+    tx();
   }
 }

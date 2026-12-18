@@ -1,0 +1,1480 @@
+import { describe, expect, test } from "bun:test";
+import {
+  existsSync,
+  mkdtempSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { TriageRepository } from "../src/db/repository.ts";
+import { openDatabase } from "../src/db/schema.ts";
+import { DecisionsRunner } from "../src/decisions/client.ts";
+import { ImapEngine } from "../src/imap/engine.ts";
+import { sanitizeHtmlForPreview } from "../src/imap/sanitizer.ts";
+import { invokeMcpTool } from "../src/mcp/tools.ts";
+import {
+  EncryptedVaultStore,
+  MemorySecretStore,
+  ResilientSecretStore,
+  accountSecretKey,
+  GEMINI_API_KEY_SECRET,
+  type SecretStore,
+} from "../src/platform/secrets.ts";
+import { startDaemon } from "../src/server/daemon.ts";
+import { resolveAppPaths } from "../src/shared/paths.ts";
+import { MAX_BODY_FETCH_BYTES } from "../src/shared/types.ts";
+import { MockImapServer } from "./mock-imap-server.ts";
+
+function makeTempDir(prefix: string): string {
+  return mkdtempSync(join(tmpdir(), prefix));
+}
+
+async function unlockUi(
+  baseUrl: string,
+  unlockCode: string
+): Promise<string> {
+  const res = await fetch(`${baseUrl}/api/auth/unlock`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Origin: baseUrl,
+    },
+    body: JSON.stringify({ code: unlockCode }),
+  });
+  expect(res.status).toBe(200);
+  const data = (await res.json()) as { session_token: string };
+  expect(data.session_token).toBeTruthy();
+  return data.session_token;
+}
+
+describe("Safety Regressions: Auth, Origin, Host & Secrets Exposure", () => {
+  test("enforces auth separation, Host/Origin checks, lock invalidation, trimmed /api/health, and last-4 key masking", async () => {
+    const tmpDir = makeTempDir("email-triage-auth-");
+    const daemon = await startDaemon({
+      port: 0,
+      dataDir: join(tmpDir, "data"),
+      secrets: new MemorySecretStore(),
+      unlockThrottleMs: 10,
+    });
+
+    try {
+      // Unauthenticated /api/health returns minimal status only
+      const healthRes = await fetch(`${daemon.url}/api/health`);
+      expect(healthRes.status).toBe(200);
+      const health = (await healthRes.json()) as Record<string, unknown>;
+      expect(health["ok"]).toBe(true);
+      expect(health["unlocked"]).toBe(false);
+      expect(health["secret_backend"]).toBeUndefined();
+      expect(health["mcp_activity"]).toBeUndefined();
+      expect(health["decisions_api_masked"]).toBeUndefined();
+
+      // Anonymous access to UI & MCP routes is blocked
+      expect((await fetch(`${daemon.url}/api/accounts`)).status).toBe(401);
+      expect((await fetch(`${daemon.url}/api/batches`)).status).toBe(401);
+      expect(
+        (
+          await fetch(`${daemon.url}/api/mcp/call`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ tool: "list_accounts", args: {} }),
+          })
+        ).status
+      ).toBe(401);
+
+      // MCP token works on /api/mcp/call but is rejected (403) on human UI routes
+      const mcpOk = await fetch(`${daemon.url}/api/mcp/call`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${daemon.mcpToken}`,
+        },
+        body: JSON.stringify({ tool: "list_accounts", args: {} }),
+      });
+      expect(mcpOk.status).toBe(200);
+
+      const mcpOnHuman = await fetch(`${daemon.url}/api/accounts`, {
+        headers: { Authorization: `Bearer ${daemon.mcpToken}` },
+      });
+      expect(mcpOnHuman.status).toBe(403);
+
+      // Wrong unlock code fails with 401
+      const wrongUnlock = await fetch(`${daemon.url}/api/auth/unlock`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: daemon.url,
+        },
+        body: JSON.stringify({ code: "00000000" }),
+      });
+      expect(wrongUnlock.status).toBe(401);
+
+      // Human unlock issues Bearer session token (never Set-Cookie)
+      const unlockRes = await fetch(`${daemon.url}/api/auth/unlock`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: daemon.url,
+        },
+        body: JSON.stringify({ code: daemon.uiUnlockCode }),
+      });
+      expect(unlockRes.status).toBe(200);
+      expect(unlockRes.headers.get("set-cookie")).toBeNull();
+      const { session_token: uiToken } = (await unlockRes.json()) as {
+        session_token: string;
+      };
+
+      // Parent HTML sets a strict CSP header
+      const indexRes = await fetch(`${daemon.url}/`);
+      expect(indexRes.headers.get("content-security-policy")).toContain(
+        "default-src 'self'"
+      );
+
+      // Missing or cross-site Origin on human mutations returns 403
+      const noOriginRes = await fetch(
+        `${daemon.url}/api/settings/decisions-key`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${uiToken}`,
+          },
+          body: JSON.stringify({
+            api_key: "AIzaSy-secret-key-9876543210",
+            verify: false,
+          }),
+        }
+      );
+      expect(noOriginRes.status).toBe(403);
+
+      const evilOriginRes = await fetch(
+        `${daemon.url}/api/settings/decisions-key`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${uiToken}`,
+            Origin: "https://evil.example",
+          },
+          body: JSON.stringify({
+            api_key: "AIzaSy-secret-key-9876543210",
+            verify: false,
+          }),
+        }
+      );
+      expect(evilOriginRes.status).toBe(403);
+
+      // Same-origin mutation succeeds and masks API key to last-4 only
+      const saveKeyRes = await fetch(
+        `${daemon.url}/api/settings/decisions-key`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${uiToken}`,
+            Origin: daemon.url,
+          },
+          body: JSON.stringify({
+            api_key: "AIzaSy-secret-key-9876543210",
+            verify: false,
+          }),
+        }
+      );
+      expect(saveKeyRes.status).toBe(200);
+
+      const authHealthRes = await fetch(`${daemon.url}/api/health`, {
+        headers: { Authorization: `Bearer ${uiToken}` },
+      });
+      const authHealth = (await authHealthRes.json()) as {
+        decisions_api_configured: boolean;
+        decisions_api_masked: string | null;
+      };
+      expect(authHealth.decisions_api_configured).toBe(true);
+      expect(authHealth.decisions_api_masked).toBe("••••••••••••3210");
+      expect(authHealth.decisions_api_masked).not.toContain("AIza");
+
+      // Locking invalidates the session token immediately
+      const lockRes = await fetch(`${daemon.url}/api/auth/lock`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${uiToken}`,
+          Origin: daemon.url,
+        },
+      });
+      expect(lockRes.status).toBe(200);
+      expect(
+        (
+          await fetch(`${daemon.url}/api/accounts`, {
+            headers: { Authorization: `Bearer ${uiToken}` },
+          })
+        ).status
+      ).toBe(401);
+    } finally {
+      await daemon.stop();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("rejects non-loopback bind hosts and accepts [::1]", async () => {
+    const tmpDir = makeTempDir("email-triage-host-");
+    try {
+      await expect(
+        startDaemon({
+          port: 0,
+          host: "0.0.0.0",
+          dataDir: join(tmpDir, "bad"),
+          secrets: new MemorySecretStore(),
+        })
+      ).rejects.toThrow(/loopback/i);
+
+      let ipv6Daemon: Awaited<ReturnType<typeof startDaemon>> | null = null;
+      try {
+        ipv6Daemon = await startDaemon({
+          port: 0,
+          host: "::1",
+          dataDir: join(tmpDir, "ipv6"),
+          secrets: new MemorySecretStore(),
+          unlockThrottleMs: 10,
+        });
+        expect(ipv6Daemon.url).toContain("[::1]:");
+        const token = await unlockUi(ipv6Daemon.url, ipv6Daemon.uiUnlockCode);
+        const res = await fetch(`${ipv6Daemon.url}/api/accounts`, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        expect(res.status).toBe(200);
+      } finally {
+        if (ipv6Daemon) await ipv6Daemon.stop();
+      }
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Safety Regressions: MCP Guardrails, Decisions & Protection", () => {
+  test("blocks MCP removal of user-created whitelist rules, rejects reserved system labels, and rejects delete_mode=expunge", async () => {
+    const tmpDir = makeTempDir("email-triage-mcp-rules-");
+    const mockImap = new MockImapServer("owner@gmail.com", "pass");
+    mockImap.addEmail("INBOX", {
+      flags: [],
+      from: "bank@chase.com",
+      to: ["owner@gmail.com"],
+      subject: "Promo offer",
+      date: "Thu, 11 Dec 2026 08:00:00 +0000",
+      messageId: "<m1@chase.com>",
+      textBody: "Offer",
+    });
+    await mockImap.start();
+
+    const daemon = await startDaemon({
+      port: 0,
+      dataDir: join(tmpDir, "data"),
+      secrets: new MemorySecretStore(),
+      rejectUnauthorizedTls: false,
+      allowInsecureLocalImapTest: true,
+      unlockThrottleMs: 10,
+    });
+
+    try {
+      const uiToken = await unlockUi(daemon.url, daemon.uiUnlockCode);
+      const humanHeaders = {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${uiToken}`,
+        Origin: daemon.url,
+      };
+
+      // Expunge delete_mode is rejected (400) on account creation
+      const expungeRes = await fetch(`${daemon.url}/api/accounts`, {
+        method: "POST",
+        headers: humanHeaders,
+        body: JSON.stringify({
+          label: "Bad Expunge",
+          username: "owner@gmail.com",
+          password: "pass",
+          imap_host: "127.0.0.1",
+          imap_port: mockImap.port,
+          use_tls: false,
+          delete_mode: "expunge",
+          verify: false,
+        }),
+      });
+      expect(expungeRes.status).toBe(400);
+
+      // Valid account creation
+      const acctRes = await fetch(`${daemon.url}/api/accounts`, {
+        method: "POST",
+        headers: humanHeaders,
+        body: JSON.stringify({
+          label: "Owner",
+          username: "owner@gmail.com",
+          password: "pass",
+          imap_host: "127.0.0.1",
+          imap_port: mockImap.port,
+          use_tls: false,
+          verify: true,
+        }),
+      });
+      expect(acctRes.status).toBe(201);
+      const { account: acct } = (await acctRes.json()) as {
+        account: { id: string };
+      };
+
+      // User adds whitelist rule via UI (created_by = 'user')
+      const ruleRes = await fetch(`${daemon.url}/api/rules`, {
+        method: "POST",
+        headers: humanHeaders,
+        body: JSON.stringify({
+          pattern: "*@chase.com",
+          rule_type: "whitelist",
+          note: "My bank",
+        }),
+      });
+      expect(ruleRes.status).toBe(201);
+      const { rule: userRule } = (await ruleRes.json()) as {
+        rule: { id: number; created_by: string };
+      };
+      expect(userRule.created_by).toBe("user");
+
+      const deps = {
+        repo: daemon.repo,
+        imap: daemon.imap,
+        decisions: daemon.decisions,
+      };
+
+      // MCP attempts to remove user-created rule -> blocked and logged
+      await expect(
+        invokeMcpTool(deps, "manage_sender_rule", {
+          action: "remove",
+          rule_id: userRule.id,
+        })
+      ).rejects.toThrow(/user-created/i);
+      expect(daemon.repo.listSenderRules().some((r) => r.id === userRule.id)).toBe(
+        true
+      );
+      const logs = daemon.repo.listMcpActivity(20);
+      expect(
+        logs.some(
+          (l) =>
+            l.tool_name === "manage_sender_rule" &&
+            /blocked/i.test(l.summary)
+        )
+      ).toBe(true);
+
+      // Sync INBOX (note: Sent is NOT synced yet)
+      await daemon.imap.syncHeadersBatch(acct.id, "INBOX", { batch_size: 50 });
+
+      // Trash staging is blocked until full Sent sync completes
+      await expect(
+        invokeMcpTool(deps, "stage_action_batch", {
+          account_id: acct.id,
+          title: "Try trash without Sent sync",
+          action_type: "trash",
+          summary_reason: "No sent sync yet",
+          items: [{ uid: 1, confidence: 0.99, reason: "Promo" }],
+        })
+      ).rejects.toThrow(/Sent/i);
+
+      // Reserved system target_label is rejected
+      await expect(
+        invokeMcpTool(deps, "stage_action_batch", {
+          account_id: acct.id,
+          title: "Sneaky trash via label",
+          action_type: "label_and_archive",
+          target_label: "[Gmail]/Trash",
+          summary_reason: "Try system label",
+          items: [{ uid: 1, confidence: 0.99, reason: "Label" }],
+        })
+      ).rejects.toThrow(/system|reserved|Forbidden/i);
+
+      // Staging must NOT spoof messages.decision_score/decision_bucket
+      await daemon.imap.syncHeadersBatch(acct.id, "[Gmail]/Sent Mail", {
+        batch_size: 50,
+      });
+      mockImap.addEmail("INBOX", {
+        flags: [],
+        from: "promo@ads.example",
+        to: ["owner@gmail.com"],
+        subject: "Ad",
+        date: "Thu, 11 Dec 2026 09:00:00 +0000",
+        messageId: "<ad1@ads.example>",
+        textBody: "Buy stuff",
+      });
+      await daemon.imap.syncHeadersBatch(acct.id, "INBOX", { batch_size: 50 });
+
+      const stageOk = (await invokeMcpTool(deps, "stage_action_batch", {
+        account_id: acct.id,
+        title: "Stage unscored promo",
+        action_type: "trash",
+        summary_reason: "Promo",
+        items: [{ uid: 2, confidence: 0.99, tier: "tier1_decisions", reason: "Promo" }],
+      })) as { staged_count: number };
+      expect(stageOk.staged_count).toBe(1);
+      const msg2 = daemon.repo.getMessage(acct.id, "INBOX", 2);
+      expect(msg2?.decision_score).toBeNull();
+      expect(msg2?.decision_bucket).toBeNull();
+    } finally {
+      await daemon.stop();
+      await mockImap.stop();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("Decisions polarity (act_on), missing answer escalation, union-find 4-msg chain, \\Answered protection, and Exclude -> kept", async () => {
+    const tmpDir = makeTempDir("email-triage-dec-");
+    const db = openDatabase(join(tmpDir, "test.db"));
+    const repo = new TriageRepository(db);
+    const secrets = new MemorySecretStore();
+    await secrets.set(GEMINI_API_KEY_SECRET, "fake-key");
+
+    const acct = repo.createAccount({
+      label: "Test",
+      provider_kind: "generic",
+      username: "me@example.com",
+      imap_host: "127.0.0.1",
+      imap_port: 143,
+      use_tls: false,
+      auth_type: "app_password",
+      secret_ref: accountSecretKey("acct-dec"),
+      sent_folder: "Sent",
+      trash_folder: "Trash",
+      archive_folder: "Archive",
+    });
+
+    repo.upsertFolderState({
+      account_id: acct.id,
+      folder: "INBOX",
+      uidvalidity: 10,
+      total_messages: 7,
+      unseen_messages: 7,
+      mark_full_sync_complete: true,
+    });
+    repo.upsertFolderState({
+      account_id: acct.id,
+      folder: "Sent",
+      uidvalidity: 20,
+      total_messages: 1,
+      unseen_messages: 0,
+      mark_full_sync_complete: true,
+    });
+
+    const makeMsg = (partial: {
+      folder: string;
+      uid: number;
+      uidvalidity: number;
+      sender_address: string;
+      to_addresses: string[];
+      subject: string;
+      sent_at: string;
+      message_id: string;
+      in_reply_to?: string | null;
+      references?: string[];
+      flags?: string[];
+      is_from_self?: boolean;
+    }) => ({
+      account_id: acct.id,
+      folder: partial.folder,
+      uid: partial.uid,
+      uidvalidity: partial.uidvalidity,
+      gm_thrid: null,
+      gm_msgid: null,
+      gm_labels: [],
+      thread_key: `rfc:${partial.message_id}`,
+      message_id: partial.message_id,
+      in_reply_to: partial.in_reply_to ?? null,
+      references: partial.references ?? [],
+      is_from_self: partial.is_from_self ?? false,
+      sender_address: partial.sender_address,
+      sender_domain: partial.sender_address.split("@")[1] ?? "example.com",
+      to_addresses: partial.to_addresses,
+      cc_addresses: [],
+      subject: partial.subject,
+      sent_at: partial.sent_at,
+      size_bytes: 512,
+      flags: partial.flags ?? [],
+      has_list_unsubscribe: false,
+      triage_status: "unprocessed" as const,
+      decision_score: null,
+      decision_tier: null,
+      decision_reason: null,
+      staged_at: null,
+    });
+
+    // 4-message newest-first RFC chain where Sent message is the middle link
+    repo.upsertMessages([
+      makeMsg({
+        folder: "INBOX",
+        uid: 4,
+        uidvalidity: 10,
+        sender_address: "alice@example.com",
+        to_addresses: ["me@example.com"],
+        subject: "Re: Re: Re: Project",
+        sent_at: "2026-12-11T04:00:00Z",
+        message_id: "<m4@example.com>",
+        in_reply_to: "<m3@example.com>",
+        references: ["<m3@example.com>"],
+      }),
+      makeMsg({
+        folder: "INBOX",
+        uid: 3,
+        uidvalidity: 10,
+        sender_address: "bob@example.com",
+        to_addresses: ["me@example.com"],
+        subject: "Re: Re: Project",
+        sent_at: "2026-12-11T03:00:00Z",
+        message_id: "<m3@example.com>",
+        in_reply_to: "<m2@example.com>",
+        references: ["<m2@example.com>"],
+      }),
+      makeMsg({
+        folder: "INBOX",
+        uid: 1,
+        uidvalidity: 10,
+        sender_address: "alice@example.com",
+        to_addresses: ["me@example.com"],
+        subject: "Project",
+        sent_at: "2026-12-11T01:00:00Z",
+        message_id: "<m1@example.com>",
+      }),
+      makeMsg({
+        folder: "INBOX",
+        uid: 5,
+        uidvalidity: 10,
+        sender_address: "someone@example.com",
+        to_addresses: ["me@example.com"],
+        subject: "Already answered",
+        sent_at: "2026-12-11T05:00:00Z",
+        message_id: "<m5@example.com>",
+        flags: ["\\Answered"],
+      }),
+      makeMsg({
+        folder: "INBOX",
+        uid: 6,
+        uidvalidity: 10,
+        sender_address: "promo@shop.example",
+        to_addresses: ["me@example.com"],
+        subject: "Definitely keep me",
+        sent_at: "2026-12-11T06:00:00Z",
+        message_id: "<m6@shop.example>",
+      }),
+      makeMsg({
+        folder: "INBOX",
+        uid: 7,
+        uidvalidity: 10,
+        sender_address: "mystery@shop.example",
+        to_addresses: ["me@example.com"],
+        subject: "Missing model answer",
+        sent_at: "2026-12-11T07:00:00Z",
+        message_id: "<m7@shop.example>",
+      }),
+      makeMsg({
+        folder: "INBOX",
+        uid: 8,
+        uidvalidity: 10,
+        sender_address: "junk@shop.example",
+        to_addresses: ["me@example.com"],
+        subject: "Clear junk",
+        sent_at: "2026-12-11T08:00:00Z",
+        message_id: "<m8@shop.example>",
+      }),
+      makeMsg({
+        folder: "Sent",
+        uid: 2,
+        uidvalidity: 20,
+        sender_address: "me@example.com",
+        to_addresses: ["alice@example.com"],
+        subject: "Re: Project",
+        sent_at: "2026-12-11T02:00:00Z",
+        message_id: "<m2@example.com>",
+        in_reply_to: "<m1@example.com>",
+        references: ["<m1@example.com>"],
+        flags: ["\\Seen"],
+        is_from_self: true,
+      }),
+    ]);
+
+    // Union-find links m4 -> m3 -> m2(Sent) -> m1 into ONE thread with has_user_reply = true
+    const m4 = repo.getMessage(acct.id, "INBOX", 4)!;
+    const m1 = repo.getMessage(acct.id, "INBOX", 1)!;
+    expect(m4.thread_key).toBe(m1.thread_key);
+    expect(repo.inspectThreadHistory(acct.id, m4.thread_key!).has_user_reply).toBe(
+      true
+    );
+
+    // Mock Decisions API returning:
+    // - uid 6: confident "no" (0.94) -> must go to protected_uids (act_on is ["yes"])
+    // - uid 7: OMITTED question answer -> must escalate to escalate_tier2_uids (no 0.5 fallback)
+    // - uid 8: confident "yes" (0.96) -> high_certainty_uids
+    const runner = new DecisionsRunner(repo, secrets, async (_url, init) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as {
+        contents?: Array<{ parts?: Array<{ text?: string }> }>;
+      };
+      const text = body.contents?.[0]?.parts?.[0]?.text ?? "";
+      if (text.includes("Definitely keep me")) {
+        return new Response(
+          JSON.stringify({
+            decisions: [{ id: "q1", answer: "no", confidence: 0.94 }],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      if (text.includes("Missing model answer")) {
+        return new Response(
+          JSON.stringify({ decisions: [] }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          decisions: [{ id: "q1", answer: "yes", confidence: 0.96 }],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    });
+
+    const evalRes = await runner.evaluateBatch({
+      account_id: acct.id,
+      folder: "INBOX",
+      uids: [4, 5, 6, 7, 8],
+      rubric: {
+        name: "Marketing check",
+        goal: "Identify pure disposable marketing",
+        questions: [
+          {
+            id: "q1",
+            type: "noul",
+            instructions: "Is this disposable marketing?",
+            act_on: ["yes"],
+          },
+        ],
+        high_certainty_threshold: 0.85,
+      },
+    });
+
+    // uid 4 (union-find reply), uid 5 (\Answered), uid 6 (confident "no") -> protected
+    expect(evalRes.protected_uids).toEqual(expect.arrayContaining([4, 5, 6]));
+    // uid 7 (missing answer) -> escalated, NOT acted upon
+    expect(evalRes.escalate_tier2_uids).toContain(7);
+    // uid 8 -> high_certainty_uids
+    expect(evalRes.high_certainty_uids).toEqual([8]);
+
+    // Stage uid 8, then Exclude it -> message marked `kept` and cannot be re-staged
+    const staged = repo.stageActionBatch({
+      account_id: acct.id,
+      title: "Trash junk",
+      action_type: "trash",
+      summary_reason: "Clear junk",
+      items: [{ uid: 8, confidence: 0.96, reason: "Junk" }],
+      require_sent_sync: true,
+    });
+    expect(staged.staged_count).toBe(1);
+    const toggleRes = repo.toggleBatchItemExcluded(
+      staged.batch.id,
+      "INBOX",
+      8,
+      true
+    );
+    expect(toggleRes.ok).toBe(true);
+    expect(repo.getMessage(acct.id, "INBOX", 8)?.triage_status).toBe("kept");
+
+    const restage = repo.stageActionBatch({
+      account_id: acct.id,
+      title: "Try re-staging kept msg",
+      action_type: "trash",
+      summary_reason: "Retry",
+      items: [{ uid: 8, confidence: 0.96, reason: "Junk" }],
+      require_sent_sync: true,
+    });
+    expect(restage.staged_count).toBe(0);
+    expect(restage.skipped_kept_count).toBe(1);
+
+    db.close();
+    rmSync(tmpDir, { recursive: true, force: true });
+  });
+});
+
+describe("Safety Regressions: IMAP Capabilities, Faults, Concurrency, Gmail Undo & Recovery", () => {
+  test("MOVE returning NO marks failed & keeps body; missing MOVE+UIDPLUS refuses; !MOVE+UIDPLUS with failed COPY deletes zero originals", async () => {
+    const tmpDir = makeTempDir("email-triage-imap-safe-");
+    const db = openDatabase(join(tmpDir, "test.db"));
+    const repo = new TriageRepository(db);
+    const secrets = new MemorySecretStore();
+    const engine = new ImapEngine(repo, secrets, {
+      rejectUnauthorized: false,
+      allowInsecureLocalTest: true,
+    });
+
+    // Case 1: Server advertises MOVE but rejects UID MOVE with NO
+    const srv1 = new MockImapServer("u@example.com", "pw", {
+      capabilities: ["IMAP4rev1", "UIDPLUS", "MOVE", "SPECIAL-USE"],
+      createDefaultGmailFolders: false,
+    });
+    srv1.ensureMailbox("Trash", "\\Trash");
+    srv1.ensureMailbox("Sent", "\\Sent");
+    srv1.addEmail("INBOX", {
+      flags: [],
+      from: "ads@x.com",
+      to: ["u@example.com"],
+      subject: "Ad 1",
+      date: "Thu, 11 Dec 2026 08:00:00 +0000",
+      messageId: "<ad1@x.com>",
+      textBody: "Body 1",
+    });
+    srv1.rejectCommands.add("MOVE");
+    await srv1.start();
+
+    const acct1 = repo.createAccount({
+      id: "acct-1",
+      label: "NoMoveFail",
+      provider_kind: "generic",
+      username: "u@example.com",
+      imap_host: "127.0.0.1",
+      imap_port: srv1.port,
+      use_tls: false,
+      auth_type: "app_password",
+      secret_ref: accountSecretKey("acct-1"),
+      trash_folder: "Trash",
+      sent_folder: "Sent",
+    });
+    await secrets.set(acct1.secret_ref, "pw");
+    await engine.syncHeadersBatch(acct1.id, "INBOX");
+    await engine.syncHeadersBatch(acct1.id, "Sent");
+    await engine.fetchEphemeralSnippets(acct1.id, "INBOX", [1]);
+
+    const b1 = repo.stageActionBatch({
+      account_id: acct1.id,
+      title: "Move fails",
+      action_type: "trash",
+      summary_reason: "Move fails",
+      items: [{ uid: 1, confidence: 0.99, reason: "Ad" }],
+      require_sent_sync: true,
+    });
+    const exec1 = await engine.executeActionBatch(b1.batch.id);
+    expect(exec1.executed_count).toBe(0);
+    expect(exec1.failed_count).toBe(1);
+    expect(srv1.mailboxes.get("INBOX")!.messages.length).toBe(1);
+    // Cached body was preserved on failed execution
+    expect(repo.getEphemeralBody(acct1.id, "INBOX", 1)).not.toBeNull();
+
+    // Case 2: Server has NEITHER MOVE NOR UIDPLUS -> refuses move safely
+    const srv2 = new MockImapServer("u@example.com", "pw", {
+      capabilities: ["IMAP4rev1", "SPECIAL-USE"],
+      createDefaultGmailFolders: false,
+    });
+    srv2.ensureMailbox("Trash", "\\Trash");
+    srv2.ensureMailbox("Sent", "\\Sent");
+    srv2.addEmail("INBOX", {
+      flags: [],
+      from: "ads@x.com",
+      to: ["u@example.com"],
+      subject: "Ad 2",
+      date: "Thu, 11 Dec 2026 08:00:00 +0000",
+      messageId: "<ad2@x.com>",
+      textBody: "Body 2",
+    });
+    await srv2.start();
+
+    const acct2 = repo.createAccount({
+      id: "acct-2",
+      label: "NoMoveNoUidplus",
+      provider_kind: "generic",
+      username: "u@example.com",
+      imap_host: "127.0.0.1",
+      imap_port: srv2.port,
+      use_tls: false,
+      auth_type: "app_password",
+      secret_ref: accountSecretKey("acct-2"),
+      trash_folder: "Trash",
+      sent_folder: "Sent",
+    });
+    await secrets.set(acct2.secret_ref, "pw");
+    await engine.syncHeadersBatch(acct2.id, "INBOX");
+    await engine.syncHeadersBatch(acct2.id, "Sent");
+    const b2 = repo.stageActionBatch({
+      account_id: acct2.id,
+      title: "No MOVE or UIDPLUS",
+      action_type: "trash",
+      summary_reason: "No MOVE or UIDPLUS",
+      items: [{ uid: 1, confidence: 0.99, reason: "Ad" }],
+      require_sent_sync: true,
+    });
+    const exec2 = await engine.executeActionBatch(b2.batch.id);
+    expect(exec2.executed_count).toBe(0);
+    expect(exec2.failed_count).toBe(1);
+    expect(srv2.mailboxes.get("INBOX")!.messages.length).toBe(1);
+
+    // Case 3: Server has UIDPLUS (no MOVE), COPY returns NO -> zero originals deleted
+    const srv3 = new MockImapServer("u@example.com", "pw", {
+      capabilities: ["IMAP4rev1", "UIDPLUS", "SPECIAL-USE"],
+      createDefaultGmailFolders: false,
+    });
+    srv3.ensureMailbox("Trash", "\\Trash");
+    srv3.ensureMailbox("Sent", "\\Sent");
+    srv3.addEmail("INBOX", {
+      flags: [],
+      from: "ads@x.com",
+      to: ["u@example.com"],
+      subject: "Ad 3",
+      date: "Thu, 11 Dec 2026 08:00:00 +0000",
+      messageId: "<ad3@x.com>",
+      textBody: "Body 3",
+    });
+    srv3.rejectCommands.add("COPY");
+    await srv3.start();
+
+    const acct3 = repo.createAccount({
+      id: "acct-3",
+      label: "CopyFails",
+      provider_kind: "generic",
+      username: "u@example.com",
+      imap_host: "127.0.0.1",
+      imap_port: srv3.port,
+      use_tls: false,
+      auth_type: "app_password",
+      secret_ref: accountSecretKey("acct-3"),
+      trash_folder: "Trash",
+      sent_folder: "Sent",
+    });
+    await secrets.set(acct3.secret_ref, "pw");
+    await engine.syncHeadersBatch(acct3.id, "INBOX");
+    await engine.syncHeadersBatch(acct3.id, "Sent");
+    const b3 = repo.stageActionBatch({
+      account_id: acct3.id,
+      title: "Copy fails",
+      action_type: "trash",
+      summary_reason: "Copy fails",
+      items: [{ uid: 1, confidence: 0.99, reason: "Ad" }],
+      require_sent_sync: true,
+    });
+    const exec3 = await engine.executeActionBatch(b3.batch.id);
+    expect(exec3.executed_count).toBe(0);
+    expect(exec3.failed_count).toBe(1);
+    expect(srv3.mailboxes.get("INBOX")!.messages.length).toBe(1);
+    expect(srv3.mailboxes.get("INBOX")!.messages[0]!.flags).not.toContain(
+      "\\Deleted"
+    );
+
+    await engine.closeAll();
+    await srv1.stop();
+    await srv2.stop();
+    await srv3.stop();
+    db.close();
+    rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  test("STARTTLS enforcement when allowInsecureLocalTest is false; missing \\Trash disables trash; failed SEARCH preserves cache while unfiltered sync prunes", async () => {
+    const tmpDir = makeTempDir("email-triage-tls-");
+    const db = openDatabase(join(tmpDir, "test.db"));
+    const repo = new TriageRepository(db);
+    const secrets = new MemorySecretStore();
+
+    const srv = new MockImapServer("u@example.com", "pw", {
+      capabilities: ["IMAP4rev1", "UIDPLUS", "MOVE", "SPECIAL-USE"],
+      createDefaultGmailFolders: false,
+    });
+    // No \Trash folder created!
+    srv.ensureMailbox("Sent", "\\Sent");
+    srv.addEmail("INBOX", {
+      flags: [],
+      from: "a@x.com",
+      to: ["u@example.com"],
+      subject: "One",
+      date: "Thu, 11 Dec 2026 08:00:00 +0000",
+      messageId: "<one@x.com>",
+      textBody: "Body",
+    });
+    await srv.start();
+
+    const acct = repo.createAccount({
+      id: "acct-notrash",
+      label: "NoTrash",
+      provider_kind: "generic",
+      username: "u@example.com",
+      imap_host: "127.0.0.1",
+      imap_port: srv.port,
+      use_tls: false,
+      auth_type: "app_password",
+      secret_ref: accountSecretKey("acct-notrash"),
+      trash_folder: null,
+      sent_folder: "Sent",
+    });
+    await secrets.set(acct.secret_ref, "pw");
+
+    // Strict engine (default allowInsecureLocalTest=false) refuses plaintext without STARTTLS
+    const strictEngine = new ImapEngine(repo, secrets, {
+      rejectUnauthorized: false,
+    });
+    await expect(strictEngine.verifyAndDiscover(acct, "pw")).rejects.toThrow();
+
+    // Local-test engine detects missing \Trash -> trash_folder is null
+    const testEngine = new ImapEngine(repo, secrets, {
+      rejectUnauthorized: false,
+      allowInsecureLocalTest: true,
+    });
+    const verifyOk = await testEngine.verifyAndDiscover(acct, "pw");
+    expect(verifyOk.ok).toBe(true);
+    expect(verifyOk.trash_folder).toBeNull();
+
+    await testEngine.syncHeadersBatch(acct.id, "INBOX");
+    await testEngine.syncHeadersBatch(acct.id, "Sent");
+
+    // Trash staging rejected when account has no trash_folder
+    expect(() =>
+      repo.stageActionBatch({
+        account_id: acct.id,
+        title: "No trash configured",
+        action_type: "trash",
+        summary_reason: "No trash",
+        items: [{ uid: 1, confidence: 0.99, reason: "Ad" }],
+        require_sent_sync: true,
+      })
+    ).toThrow(/Trash/i);
+
+    // Failed SEARCH throws & preserves existing cached messages
+    srv.rejectCommands.add("SEARCH");
+    await expect(testEngine.syncHeadersBatch(acct.id, "INBOX")).rejects.toThrow();
+    expect(repo.getMessage(acct.id, "INBOX", 1)).not.toBeNull();
+
+    // Verified unfiltered sync prunes deleted UIDs
+    srv.rejectCommands.delete("SEARCH");
+    srv.mailboxes.get("INBOX")!.messages = [];
+    await testEngine.syncHeadersBatch(acct.id, "INBOX");
+    expect(repo.getMessage(acct.id, "INBOX", 1)).toBeNull();
+
+    await strictEngine.closeAll();
+    await testEngine.closeAll();
+    await srv.stop();
+    db.close();
+    rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  test("Gmail label & label_and_archive undo preserves pre-existing labels; execute-time recheck skips newly whitelisted items; unsafe UIDVALIDITY+dup-Message-ID undo refuses; partial undo stays retryable; startup recovery marks in_flight uncertain", async () => {
+    const tmpDir = makeTempDir("email-triage-gmail-undo-");
+    const db = openDatabase(join(tmpDir, "test.db"));
+    const repo = new TriageRepository(db);
+    const secrets = new MemorySecretStore();
+    const engine = new ImapEngine(repo, secrets, {
+      rejectUnauthorized: false,
+      allowInsecureLocalTest: true,
+    });
+
+    const srv = new MockImapServer("dad@gmail.com", "app-pw");
+    srv.ensureMailbox("Receipts");
+    // Msg 1: already has label "Receipts"
+    srv.addEmail("INBOX", {
+      gmThrid: "t1",
+      gmMsgid: "900001",
+      gmLabels: ["\\Inbox", "Receipts"],
+      flags: [],
+      from: "store@example.com",
+      to: ["dad@gmail.com"],
+      subject: "Receipt already labeled",
+      date: "Thu, 11 Dec 2026 08:00:00 +0000",
+      messageId: "<r1@example.com>",
+      textBody: "Receipt 1",
+    });
+    // Msg 2: does NOT have label "Receipts" yet
+    srv.addEmail("INBOX", {
+      gmThrid: "t2",
+      gmMsgid: "900002",
+      gmLabels: ["\\Inbox"],
+      flags: [],
+      from: "store@example.com",
+      to: ["dad@gmail.com"],
+      subject: "Receipt unlabeled",
+      date: "Thu, 11 Dec 2026 08:05:00 +0000",
+      messageId: "<r2@example.com>",
+      textBody: "Receipt 2",
+    });
+    // Msg 3 & 4: for Trash execute-time recheck + unsafe undo test
+    srv.addEmail("INBOX", {
+      gmThrid: "t3",
+      gmMsgid: "900003",
+      gmLabels: ["\\Inbox"],
+      flags: [],
+      from: "friend@example.com",
+      to: ["dad@gmail.com"],
+      subject: "Will get whitelisted before execute",
+      date: "Thu, 11 Dec 2026 08:10:00 +0000",
+      messageId: "<f3@example.com>",
+      textBody: "Hi",
+    });
+    srv.addEmail("INBOX", {
+      gmThrid: "t4",
+      gmMsgid: "900004",
+      gmLabels: ["\\Inbox"],
+      flags: [],
+      from: "promo@dup.example",
+      to: ["dad@gmail.com"],
+      subject: "Dup msg id test",
+      date: "Thu, 11 Dec 2026 08:15:00 +0000",
+      messageId: "<dup-id@dup.example>",
+      textBody: "Promo",
+    });
+    await srv.start();
+
+    const acct = repo.createAccount({
+      id: "acct-dad-gmail",
+      label: "Dad Gmail",
+      provider_kind: "gmail",
+      username: "dad@gmail.com",
+      imap_host: "127.0.0.1",
+      imap_port: srv.port,
+      use_tls: false,
+      auth_type: "app_password",
+      secret_ref: accountSecretKey("acct-dad-gmail"),
+      trash_folder: "[Gmail]/Trash",
+      sent_folder: "[Gmail]/Sent Mail",
+      archive_folder: "[Gmail]/All Mail",
+    });
+    await secrets.set(acct.secret_ref, "app-pw");
+    await engine.syncHeadersBatch(acct.id, "INBOX");
+    await engine.syncHeadersBatch(acct.id, "[Gmail]/Sent Mail");
+
+    // Gmail label_and_archive + Undo preserving pre-existing "Receipts" on msg 1
+    // while removing newly added "Receipts" on msg 2
+    const labelBatch = repo.stageActionBatch({
+      account_id: acct.id,
+      title: "Label and archive receipts",
+      action_type: "label_and_archive",
+      target_label: "Receipts",
+      summary_reason: "Label receipts",
+      items: [
+        { uid: 1, confidence: 0.99, reason: "Receipt 1" },
+        { uid: 2, confidence: 0.99, reason: "Receipt 2" },
+      ],
+    });
+    const execLabel = await engine.executeActionBatch(labelBatch.batch.id);
+    expect(execLabel.executed_count).toBe(2);
+    expect(srv.mailboxes.get("INBOX")!.messages.map((m) => m.uid)).toEqual([
+      3, 4,
+    ]);
+
+    const undoLabel = await engine.undoActionBatch(labelBatch.batch.id);
+    expect(undoLabel.restored_count).toBe(2);
+    expect(repo.getActionBatchDetail(labelBatch.batch.id)?.status).toBe(
+      "undone"
+    );
+
+    const allMail1 = srv.mailboxes
+      .get("[Gmail]/All Mail")!
+      .messages.find((m) => m.gmMsgid === "900001");
+    const allMail2 = srv.mailboxes
+      .get("[Gmail]/All Mail")!
+      .messages.find((m) => m.gmMsgid === "900002");
+    expect(allMail1?.gmLabels).toContain("Receipts");
+    expect(allMail1?.gmLabels).toContain("\\Inbox");
+    expect(allMail2?.gmLabels).not.toContain("Receipts");
+    expect(allMail2?.gmLabels).toContain("\\Inbox");
+
+    // Execute-time protection recheck (msg 3 whitelisted AFTER staging) + unsafe Undo (msg 4)
+    const trashBatch = repo.stageActionBatch({
+      account_id: acct.id,
+      title: "Trash 3 and 4",
+      action_type: "trash",
+      summary_reason: "Trash test",
+      items: [
+        { uid: 3, confidence: 0.99, reason: "Test 3" },
+        { uid: 4, confidence: 0.99, reason: "Test 4" },
+      ],
+      require_sent_sync: true,
+    });
+    repo.addSenderRule({
+      pattern: "friend@example.com",
+      rule_type: "whitelist",
+      created_by: "user",
+    });
+
+    const execTrash = await engine.executeActionBatch(trashBatch.batch.id);
+    expect(execTrash.skipped_count).toBe(1);
+    expect(execTrash.executed_count).toBe(1);
+    expect(
+      srv.mailboxes
+        .get("INBOX")!
+        .messages.some((m) => m.messageId === "<f3@example.com>")
+    ).toBe(true);
+
+    // Simulate destination Trash UIDVALIDITY change AND duplicate Message-ID in Trash
+    // (on standard IMAP without X-GM-MSGID, fallback Message-ID search must refuse ambiguous >1 matches)
+    db.query(
+      "UPDATE action_batch_items SET gm_msgid = NULL WHERE batch_id = ?"
+    ).run(trashBatch.batch.id);
+    const trashBox = srv.mailboxes.get("[Gmail]/Trash")!;
+    trashBox.uidValidity += 99;
+    srv.addEmail("[Gmail]/Trash", {
+      flags: [],
+      from: "other@dup.example",
+      to: ["dad@gmail.com"],
+      subject: "Collision message",
+      date: "Thu, 11 Dec 2026 09:00:00 +0000",
+      messageId: "<dup-id@dup.example>",
+      textBody: "Different message with same Message-ID",
+    });
+
+    const unsafeUndo = await engine.undoActionBatch(trashBatch.batch.id);
+    expect(unsafeUndo.restored_count).toBe(0);
+    expect(unsafeUndo.failed_count).toBe(1);
+    // Partial/failed undo keeps batch status "executed" so user can retry!
+    expect(repo.getActionBatchDetail(trashBatch.batch.id)?.status).toBe(
+      "executed"
+    );
+
+    // Startup recovery: in_flight items become `uncertain` (never reset to `pending`)
+    srv.addEmail("INBOX", {
+      gmThrid: "t5",
+      gmMsgid: "900005",
+      gmLabels: ["\\Inbox"],
+      flags: [],
+      from: "news@crash.example",
+      to: ["dad@gmail.com"],
+      subject: "Crash test msg",
+      date: "Thu, 11 Dec 2026 08:20:00 +0000",
+      messageId: "<crash-5@crash.example>",
+      textBody: "Crash test",
+    });
+    await engine.syncHeadersBatch(acct.id, "INBOX");
+    const crashBatch = repo.stageActionBatch({
+      account_id: acct.id,
+      title: "Simulated crash mid-flight",
+      action_type: "archive",
+      summary_reason: "Crash test",
+      items: [{ uid: 5, confidence: 0.99, reason: "Archive" }],
+    });
+    expect(crashBatch.staged_count).toBe(1);
+    expect(repo.claimBatchForExecution(crashBatch.batch.id)).toBe(true);
+    repo.markItemsInFlight(crashBatch.batch.id, [{ folder: "INBOX", uid: 5 }]);
+
+    const recovered = repo.reconcileInterruptedBatchesOnStartup();
+    expect(recovered).toBeGreaterThanOrEqual(1);
+    const updatedCrash = repo.getActionBatchDetail(crashBatch.batch.id)!;
+    expect(updatedCrash.status).toBe("executed");
+    expect(updatedCrash.items[0]!.execution_state).toBe("uncertain");
+
+    await engine.closeAll();
+    await srv.stop();
+    db.close();
+    rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  test("409 conflict on double-execute, exclude/dismiss while executing, and account deletion while executing", async () => {
+    const tmpDir = makeTempDir("email-triage-409-");
+    const mockImap = new MockImapServer("u@gmail.com", "pw");
+    mockImap.addEmail("INBOX", {
+      flags: [],
+      from: "ads@shop.com",
+      to: ["u@gmail.com"],
+      subject: "Sale",
+      date: "Thu, 11 Dec 2026 08:00:00 +0000",
+      messageId: "<sale@shop.com>",
+      textBody: "Sale",
+    });
+    await mockImap.start();
+
+    const daemon = await startDaemon({
+      port: 0,
+      dataDir: join(tmpDir, "data"),
+      secrets: new MemorySecretStore(),
+      rejectUnauthorizedTls: false,
+      allowInsecureLocalImapTest: true,
+      unlockThrottleMs: 10,
+    });
+
+    try {
+      const uiToken = await unlockUi(daemon.url, daemon.uiUnlockCode);
+      const headers = {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${uiToken}`,
+        Origin: daemon.url,
+      };
+      const acctRes = await fetch(`${daemon.url}/api/accounts`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          label: "U",
+          username: "u@gmail.com",
+          password: "pw",
+          imap_host: "127.0.0.1",
+          imap_port: mockImap.port,
+          use_tls: false,
+          verify: true,
+        }),
+      });
+      const { account: acct } = (await acctRes.json()) as {
+        account: { id: string };
+      };
+      await daemon.imap.syncHeadersBatch(acct.id, "INBOX");
+      await daemon.imap.syncHeadersBatch(acct.id, "[Gmail]/Sent Mail");
+
+      const staged = daemon.repo.stageActionBatch({
+        account_id: acct.id,
+        title: "In flight batch",
+        action_type: "trash",
+        summary_reason: "In flight",
+        items: [{ uid: 1, confidence: 0.99, reason: "Sale" }],
+        require_sent_sync: true,
+      });
+
+      // Claim batch so it is actively `executing`
+      expect(daemon.repo.claimBatchForExecution(staged.batch.id)).toBe(true);
+
+      // Second execute -> 409
+      expect(
+        (
+          await fetch(`${daemon.url}/api/batches/${staged.batch.id}/execute`, {
+            method: "POST",
+            headers,
+          })
+        ).status
+      ).toBe(409);
+
+      // Exclude while executing -> 409
+      expect(
+        (
+          await fetch(
+            `${daemon.url}/api/batches/${staged.batch.id}/items/exclude`,
+            {
+              method: "POST",
+              headers,
+              body: JSON.stringify({ folder: "INBOX", uid: 1, excluded: true }),
+            }
+          )
+        ).status
+      ).toBe(409);
+
+      // Dismiss while executing -> 409
+      expect(
+        (
+          await fetch(`${daemon.url}/api/batches/${staged.batch.id}/dismiss`, {
+            method: "POST",
+            headers,
+          })
+        ).status
+      ).toBe(409);
+
+      // Delete account while batch executing -> 409
+      expect(
+        (
+          await fetch(`${daemon.url}/api/accounts/${acct.id}`, {
+            method: "DELETE",
+            headers,
+          })
+        ).status
+      ).toBe(409);
+    } finally {
+      await daemon.stop();
+      await mockImap.stop();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Safety Regressions: Preview CSP, Sanitizer, Bounded Fetch, Vault & Installers", () => {
+  test("sanitizer strips all 9 external-request bypass vectors and iframe srcdoc puts strict CSP first", () => {
+    const hostileHtml = `
+      <style>body{background:url(https://evil.example/s.png)}</style >
+      <video poster="https://evil.example/poster.jpg"><source src="https://evil.example/v.mp4"></video>
+      <audio src="https://evil.example/a.mp3"></audio>
+      <picture><source srcset="https://evil.example/pic.webp"><img src="//evil.example/proto.png"></picture>
+      <input type="image" src="https://evil.example/inp.png">
+      <table background="https://evil.example/bg.png"><tr><td>Hi</td></tr></table>
+      <div style="background:url(//evil.example/css.png);background-image:image-set(url(https://evil.example/set.png) 1x)"></div>
+      <image src="https://evil.example/alias.png">
+      <img data-blocked-src="https://evil.example/spoof.png" alt="spoof">
+    `;
+
+    const res = sanitizeHtmlForPreview(hostileHtml);
+    expect(res.html).not.toMatch(
+      /(?<![\w-])(?:src|srcset|poster|background)\s*=\s*["']?(?:https?:)?\/\/evil\.example/i
+    );
+    expect(res.html).not.toMatch(/url\s*\([^)]*evil\.example/i);
+    expect(res.html).not.toMatch(/image-set\s*\(/i);
+    expect(res.html).not.toContain("spoof.png");
+    expect(res.html).not.toMatch(
+      /<(video|audio|source|picture|input|style|image)\b/i
+    );
+
+    const appSource = readFileSync(
+      join(import.meta.dir, "..", "src", "ui", "app.ts"),
+      "utf8"
+    );
+    const cspIdx = appSource.indexOf(
+      "default-src 'none'; style-src 'unsafe-inline'"
+    );
+    expect(cspIdx).toBeGreaterThan(-1);
+    expect(appSource).toContain('referrer" content="no-referrer"');
+  });
+
+  test("bounded body fetch caps bytes downloaded on a 200 KB email", async () => {
+    const tmpDir = makeTempDir("email-triage-bound-");
+    const db = openDatabase(join(tmpDir, "test.db"));
+    const repo = new TriageRepository(db);
+    const secrets = new MemorySecretStore();
+    const engine = new ImapEngine(repo, secrets, {
+      rejectUnauthorized: false,
+      allowInsecureLocalTest: true,
+    });
+
+    const srv = new MockImapServer("u@gmail.com", "pw");
+    const bigText = "A".repeat(200_000);
+    srv.addEmail("INBOX", {
+      flags: [],
+      from: "news@huge.example",
+      to: ["u@gmail.com"],
+      subject: "Huge newsletter",
+      date: "Thu, 11 Dec 2026 08:00:00 +0000",
+      messageId: "<huge@huge.example>",
+      textBody: bigText,
+    });
+    await srv.start();
+
+    const acct = repo.createAccount({
+      id: "acct-big",
+      label: "Big",
+      provider_kind: "gmail",
+      username: "u@gmail.com",
+      imap_host: "127.0.0.1",
+      imap_port: srv.port,
+      use_tls: false,
+      auth_type: "app_password",
+      secret_ref: accountSecretKey("acct-big"),
+    });
+    await secrets.set(acct.secret_ref, "pw");
+    await engine.syncHeadersBatch(acct.id, "INBOX");
+    const fetchRes = await engine.fetchEphemeralSnippets(acct.id, "INBOX", [1]);
+    expect(fetchRes.snippets).toHaveLength(1);
+    expect(fetchRes.bytes_downloaded).toBeLessThanOrEqual(
+      MAX_BODY_FETCH_BYTES + 2048
+    );
+
+    await engine.closeAll();
+    await srv.stop();
+    db.close();
+    rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  test("EncryptedVaultStore refuses corrupt key, corrupt JSON, and missing key when vault exists; ResilientSecretStore.delete hits both backends", async () => {
+    const tmpDir = makeTempDir("email-triage-vault-");
+    try {
+      const paths = resolveAppPaths(join(tmpDir, "v1"));
+      const vault = new EncryptedVaultStore(paths);
+      await vault.set("k1", "secret1");
+      expect(await vault.get("k1")).toBe("secret1");
+
+      // Corrupt vault.key -> throws instead of overwriting
+      const origKey = readFileSync(paths.vaultKeyPath, "utf8");
+      writeFileSync(paths.vaultKeyPath, "not-valid-hex", "utf8");
+      await expect(vault.set("k2", "secret2")).rejects.toThrow(/corrupted/i);
+      expect(readFileSync(paths.vaultKeyPath, "utf8")).toBe("not-valid-hex");
+
+      // Missing vault.key when vault.enc.json exists -> throws instead of generating new key
+      rmSync(paths.vaultKeyPath);
+      await expect(vault.set("k2", "secret2")).rejects.toThrow(/missing/i);
+      expect(existsSync(paths.vaultKeyPath)).toBe(false);
+
+      // Restore key, corrupt vault.enc.json -> throws instead of silently wiping
+      writeFileSync(paths.vaultKeyPath, origKey, "utf8");
+      writeFileSync(paths.vaultPath, "{broken json", "utf8");
+      await expect(vault.set("k2", "secret2")).rejects.toThrow(/invalid JSON/i);
+      expect(readFileSync(paths.vaultPath, "utf8")).toBe("{broken json");
+
+      // ResilientSecretStore.delete attempts BOTH backends even after fallback activated
+      let primaryDeleteCalls = 0;
+      let fallbackDeleteCalls = 0;
+      const primary: SecretStore = {
+        backendName: "primary-mock",
+        async set() {
+          throw new Error("primary unavailable");
+        },
+        async get() {
+          throw new Error("primary unavailable");
+        },
+        async delete() {
+          primaryDeleteCalls++;
+          throw new Error("primary clear failed");
+        },
+        async has() {
+          return false;
+        },
+      };
+      const fallback: SecretStore = {
+        backendName: "fallback-mock",
+        async set() {},
+        async get() {
+          return null;
+        },
+        async delete() {
+          fallbackDeleteCalls++;
+        },
+        async has() {
+          return false;
+        },
+      };
+      const resilient = new ResilientSecretStore(primary, fallback);
+      await resilient.set("a", "b"); // triggers fallback mode
+      await expect(resilient.delete("a")).rejects.toThrow(
+        /Incomplete credential deletion/i
+      );
+      expect(primaryDeleteCalls).toBe(1);
+      expect(fallbackDeleteCalls).toBe(1);
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("install-linux.sh refuses to overwrite an unmanaged wrapper and preserves prior ledger paths on reinstall", async () => {
+    const tmpDir = makeTempDir("email-triage-inst-");
+    const binDir = join(tmpDir, "bin");
+    const configDir = join(tmpDir, "config");
+    mkdirSync(binDir, { recursive: true });
+    mkdirSync(configDir, { recursive: true });
+
+    try {
+      const wrapperPath = join(binDir, "email-triage");
+      writeFileSync(wrapperPath, "#!/usr/bin/env bash\necho custom\n", "utf8");
+
+      const env = {
+        ...process.env,
+        HOME: tmpDir,
+        EMAIL_TRIAGE_BIN_DIR: binDir,
+        XDG_CONFIG_HOME: configDir,
+      };
+
+      const badInstall = Bun.spawnSync(
+        ["bash", join(import.meta.dir, "..", "scripts", "install-linux.sh")],
+        { env }
+      );
+      expect(badInstall.exitCode).not.toBe(0);
+      expect(readFileSync(wrapperPath, "utf8")).toContain("echo custom");
+
+      rmSync(wrapperPath);
+      const okInstall = Bun.spawnSync(
+        ["bash", join(import.meta.dir, "..", "scripts", "install-linux.sh")],
+        { env }
+      );
+      expect(okInstall.exitCode).toBe(0);
+
+      const ledgerPath = join(configDir, "email-triage", "install-ledger.json");
+      const ledger1 = JSON.parse(readFileSync(ledgerPath, "utf8")) as {
+        files: string[];
+      };
+      const extraArtifact = join(binDir, "email-triage-old-helper");
+      writeFileSync(extraArtifact, "# old", "utf8");
+      ledger1.files.push(extraArtifact);
+      writeFileSync(ledgerPath, JSON.stringify(ledger1, null, 2), "utf8");
+
+      const reinstall = Bun.spawnSync(
+        ["bash", join(import.meta.dir, "..", "scripts", "install-linux.sh")],
+        { env }
+      );
+      expect(reinstall.exitCode).toBe(0);
+      const ledger2 = JSON.parse(readFileSync(ledgerPath, "utf8")) as {
+        files: string[];
+      };
+      expect(ledger2.files).toContain(extraArtifact);
+      expect(ledger2.files).toContain(wrapperPath);
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});

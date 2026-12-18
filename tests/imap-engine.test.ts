@@ -84,6 +84,7 @@ describe("Milestone 2: Guardrailed IMAP Engine & HTML Sanitizer", () => {
 
     const engine = new ImapEngine(repo, secrets, {
       rejectUnauthorized: false,
+      allowInsecureLocalTest: true,
     });
 
     try {
@@ -111,6 +112,11 @@ describe("Milestone 2: Guardrailed IMAP Engine & HTML Sanitizer", () => {
       });
       expect(b2.fetched_count).toBe(500);
       expect(b2.next_cursor_uid).toBeNull();
+
+      // Sync Sent folder so reply protection is verified
+      await engine.syncHeadersBatch(acct.id, "[Gmail]/Sent Mail", {
+        batch_size: 500,
+      });
 
       // Bandwidth check: < 5 MB for 1,000 headers!
       const totalHeaderBytes = b1.bytes_downloaded + b2.bytes_downloaded;
@@ -202,6 +208,7 @@ describe("Milestone 2: Guardrailed IMAP Engine & HTML Sanitizer", () => {
       // Bandwidth hard-pause guard: configure a tiny pause limit and confirm body fetch pauses
       const tightEngine = new ImapEngine(repo, secrets, {
         rejectUnauthorized: false,
+        allowInsecureLocalTest: true,
         bandwidthPauseBytes: 100, // already exceeded by earlier sync!
       });
       const paused = await tightEngine.fetchEphemeralSnippets(
