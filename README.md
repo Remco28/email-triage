@@ -4,16 +4,11 @@ Ask your AI assistant to sort your inbox. **You decide what moves.** Email Triag
 
 > “Find promotions older than six months. Keep receipts and anything I replied to. Show me the first 25 before we go any further.”
 
-<p align="center">
-  <a href="https://raw.githubusercontent.com/Remco28/email-triage/main/docs/media/email-triage.mp4">
-    <picture>
-      <source media="(prefers-reduced-motion: no-preference)" srcset="docs/media/email-triage-preview.webp">
-      <img src="docs/media/email-triage-poster.jpg" width="640" alt="Download Email Triage Tonight, a late-night infomercial and product demo hosted by Chip Sterling">
-    </picture>
-  </a>
-  <br>
-  <strong><a href="https://raw.githubusercontent.com/Remco28/email-triage/main/docs/media/email-triage.mp4">Download the demo — 2:41 · MP4 · 9.6 MB</a></strong> · <a href="docs/media/email-triage.en.srt">English captions</a>
-</p>
+### Email Triage Tonight! · 2:41
+
+https://github.com/user-attachments/assets/60e921bc-ca9b-473e-b093-903236e921af
+
+[Download the MP4](https://raw.githubusercontent.com/Remco28/email-triage/main/docs/media/email-triage.mp4) · [English captions](docs/media/email-triage.en.srt)
 
 The mailbox is fictional. The review screen, confidence scores, and Undo demonstration are real. We still have no idea why Pants Warehouse emails Pat so often.
 
