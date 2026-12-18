@@ -284,6 +284,10 @@ describe("Milestones 3 & 4: Decisions API Triage, Thread Protection & Live MCP S
 
     try {
       await client.connect(transport);
+      const serverInstructions = client.getInstructions() ?? "";
+      expect(serverInstructions).toContain("imap_count_messages");
+      expect(serverInstructions).toContain("stage_action_batch");
+      expect(serverInstructions).toContain("Review UI");
       const toolsRes = await client.listTools();
       const names = toolsRes.tools.map((t) => t.name);
       expect(names).toContain("imap_count_messages");

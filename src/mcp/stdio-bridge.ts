@@ -68,16 +68,40 @@ function readMcpToken(tokenFilePath?: string): string | null {
   }
 }
 
+/**
+ * Concise, goal-oriented orientation delivered to any MCP client on connect
+ * so fresh agents outside this repo understand the safe staging workflow
+ * without forcing rigid search rules.
+ */
+export const MCP_SERVER_INSTRUCTIONS = [
+  "Email Triage helps the user inspect, classify, and organize IMAP/Gmail mailboxes safely.",
+  "Division of responsibility: you analyze headers, threads, and sender patterns and stage reversible Review Batches; the human reviews and approves all mailbox mutations in the local Review UI (never claim an email was moved/trashed/labeled until the user approves it there).",
+  "",
+  "Recommended workflow (adapt freely to the scope and criteria the user specifies):",
+  "1. Discover context: call `list_accounts` (and `list_folders` if working with custom labels) to see configured accounts, Sent sync status, and existing folders.",
+  "2. Gate before syncing: run `imap_count_messages` with the user's folder/search criteria before downloading headers. If `exceeds_preflight_gate` is true, confirm scope with the user first.",
+  "3. Sync headers: use `sync_headers_batch` (header-only, no bodies). Before staging any `trash` batch, ensure the account's Sent folder has completed a full unfiltered header sync so replied conversations stay protected.",
+  "4. Explore locally (zero IMAP traffic): use `cluster_senders`, `list_cached_messages`, and `inspect_thread_history` to inspect senders and full conversation chains.",
+  "5. Classify efficiently: for large or mixed sets, prefer `evaluate_with_decisions` (fast bulk verification locally via the daemon; always set `intended_action` and `act_on`, noting `noul` answers are \"yes\"/\"no\") instead of pulling hundreds of bodies into your context window. Use `fetch_ephemeral_snippets` sparingly for genuinely ambiguous messages, or with `warm_ui_only: true` to pre-load previews for the Review UI.",
+  "6. Stage clearly: use `stage_action_batch` (`trash`, `archive`, `label`, `remove_label`, `relabel`, `label_and_archive`; max 1,000 items per batch) or `stage_label_rename` for whole-label renames/re-parenting (e.g. `Nico` -> `Kids/Nico`). On Gmail, `archive` and `label_and_archive` apply only to `INBOX` messages; use `label`, `remove_label`, `relabel`, or `stage_label_rename` for custom labels.",
+  "7. Hand off cleanly: after staging, summarize what was staged (and any skipped protected/replied/whitelisted items) and prompt the user to review and approve the batch in the local Review UI.",
+].join("\n");
+
 export function createBridgedMcpServer(
   daemonUrl: string,
   clientName = "mcp-agent",
   tokenFilePath?: string
 ): McpServer {
   const safeUrl = assertLoopbackDaemonUrl(daemonUrl);
-  const server = new McpServer({
-    name: "email-triage",
-    version: "0.1.0",
-  });
+  const server = new McpServer(
+    {
+      name: "email-triage",
+      version: "0.1.0",
+    },
+    {
+      instructions: MCP_SERVER_INSTRUCTIONS,
+    }
+  );
 
   async function callDaemon(tool: string, args: Record<string, unknown>) {
     // Re-read token on each call so daemon restarts rotate cleanly without restarting the agent!
