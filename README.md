@@ -1,52 +1,137 @@
 # Email Triage
 
-Local-first, agent-operated, human-approved email cleanup utility for Gmail, Google Workspace, and standard IMAP accounts.
+Ask your AI assistant to sort your inbox. **You decide what moves.** Email Triage runs on your computer and gives you a review queue for Gmail, Google Workspace, and other IMAP accounts.
 
-## Core Principles
+> “Find promotions older than six months. Keep receipts and anything I replied to. Show me the first 25 before we go any further.”
 
-- **Agent-Operated, Human-Approved:** AI agents (T3 Code, Claude Code, Codex, Antigravity) discover, cluster, evaluate, and stage named action batches over MCP. **Direct IMAP deletion is omitted from the MCP surface** — only your click in the local Review UI executes `trash`, `archive`, `label`, `remove_label`, `relabel`, `rename_label`, `label_and_archive`, or `undo`. Nested Gmail sub-labels (e.g. `Kids/Nico`) are supported with automatic parent creation and path validation. Permanent deletion (`expunge`) is disabled; Trash always moves to the verified Trash folder.
-- **Token-Efficient 3-Tier Funnel:**
-  1. **Tier 0 (Header-Only):** Server-side IMAP `SEARCH` (sender, date range, folder, Gmail raw query) + header-only sync (`X-GM-THRID` + RFC 5322 threading headers) across Inbox and Sent. Full Sent sync is enforced before staging or executing Trash so replied threads are never trashed.
-  2. **Tier 1 (Daemon-Run Google Decisions API):** Agent authors custom rubrics for your goal; the local daemon fetches bounded bodies into `ephemeral_bodies` (with TTL), deduplicates identical-context messages in-batch, retries `429`/`503` rate limits automatically, and scores them via `gemini-decision-2` (`$0.10 / 1M` input tokens, `$0` output) without spending agent context.
-  3. **Tier 2 (Agent Escalation):** Only borderline / low-certainty emails are read by the CLI agent. `fetch_ephemeral_snippets` supports `warm_ui_only: true` (~99% token savings) to pre-load UI previews without dumping body text into agent context, and `stage_action_batch` supports compact `uids` and SQLite `query` selectors for 1,000-email chunks.
-  4. **Tier 3 (Human Review UI):** Paper & Carbon Ink viewport-locked, resizable 3-pane workspace with Compact Searchable Table (`J`/`K` scroll-follow, `X` exclude/restore, bulk restore-all, exact-address whitelisting with auto-reconciliation), permanent full-height reading preview (trackers blocked by default in a strict-CSP sandboxed iframe), and reversible one-click Undo.
-- **100% UI-Managed Encrypted Credentials:** Enter IMAP App Passwords and your optional Google Decisions API key directly in **Accounts & Keys**. Secrets are encrypted via Windows DPAPI on Windows, `libsecret` on desktop Linux, or AES-256-GCM local vault on WSL2/headless Linux.
+<p align="center">
+  <a href="https://raw.githubusercontent.com/Remco28/email-triage/main/docs/media/email-triage.mp4">
+    <picture>
+      <source media="(prefers-reduced-motion: no-preference)" srcset="docs/media/email-triage-preview.webp">
+      <img src="docs/media/email-triage-poster.jpg" width="640" alt="Download Email Triage Tonight, a late-night infomercial and product demo hosted by Chip Sterling">
+    </picture>
+  </a>
+  <br>
+  <strong><a href="https://raw.githubusercontent.com/Remco28/email-triage/main/docs/media/email-triage.mp4">Download the demo — 2:41 · MP4 · 9.6 MB</a></strong> · <a href="docs/media/email-triage.en.srt">English captions</a>
+</p>
 
-## MCP Tools (Stage-Only Surface)
+The mailbox is fictional. The review screen, confidence scores, and Undo demonstration are real. We still have no idea why Pants Warehouse emails Pat so often.
 
-- **Discovery & Cache:** `list_accounts`, `list_folders`, `imap_count_messages`, `sync_headers_batch`, `cluster_senders`, `list_cached_messages`, `inspect_thread_history`
-- **Verification & Previews:** `evaluate_with_decisions`, `fetch_ephemeral_snippets` (supports `warm_ui_only: true`)
-- **Rules & Staging:** `manage_sender_rule`, `stage_action_batch` (supports `items`, compact `uids`, or SQLite `query`; actions: `trash`, `archive`, `label`, `remove_label`, `relabel`, `label_and_archive`), `stage_label_rename` (whole-label rename/re-parent via IMAP `RENAME`, e.g. `Nico` → `Kids/Nico`, with one-click Undo), `get_staged_batches` (`status: "all"` or specific status), `purge_ephemeral_cache`
+[Get started](#get-started) · [How scoring works](#how-scoring-works) · [Privacy and permissions](#privacy-and-permissions) · [Install and remove shortcuts](#install-and-remove-shortcuts)
 
-## Quickstart
+## What you can do
 
-```bash
-bun install
+- **Find the biggest senders.** Count messages and group them by sender using headers before downloading any message bodies.
+- **Review a batch of 1 to 1,000 messages.** Search by subject, sender, or year. Preview a message, exclude individual items, or dismiss the whole batch.
+- **Organize mail.** Archive old newsletters, label travel confirmations, or move promotions to Trash. On Gmail you can also rename and nest labels. Archive and Label + Archive apply to Inbox messages.
+- **Check the result.** Open **History & Undo** to see what succeeded, inspect failures, or undo a batch. Undo depends on the messages still being available on the server.
+
+[![Review Queue with a batch of 24 offers, per-message confidence scores, and a preview explaining the selected email’s 93% score](docs/media/review-queue.png)](docs/media/review-queue.png)
+
+In the demo, Pat keeps one offer, moves the other 23 to Trash, then restores all 23. In the queue, use **J** and **K** to move between messages and **X** to exclude or restore the selected one.
+
+## Get started
+
+You’ll need [Bun](https://bun.com/docs/installation), Git, an account that accepts IMAP sign-in over TLS, and an assistant that supports the Model Context Protocol (MCP). The app includes connection instructions for T3 Code, Claude Code, Codex, and Antigravity. A Google Decisions API key is optional.
+
+**Start the app yourself in a terminal you control.** It prints the code that unlocks mailbox actions. Keep that code, your app password, and any API keys out of chat.
+
+```sh
+git clone https://github.com/Remco28/email-triage.git
+cd email-triage
+bun install --frozen-lockfile
 bun run build:ui
 bun run src/cli.ts serve --open
 ```
 
-1. Start the daemon **yourself** from your terminal (`bun run src/cli.ts serve --open`) or the Windows system tray — never let an AI agent start the daemon for you. Note the 8-character **Human UI Unlock Code** printed at startup and enter it in the browser UI (`http://127.0.0.1:4820`) to unlock your session.
-2. Open **Accounts & Keys** in the browser UI and add a Gmail / Google Workspace account using a 16-character Google App Password (`myaccount.google.com/apppasswords` with 2-Step Verification enabled).
-3. Optionally add a Google Decisions API key in **Accounts & Keys** for fast Tier-1 bulk verification.
-4. Open **Connect Agent (MCP)** in the UI and copy the setup snippet for **T3 Code**, **Claude Code**, **Codex**, or **Antigravity**. The MCP bridge uses a separate stage-only bearer token (`daemon.token`) and cannot approve, undo, or change accounts/user rules. *(Security boundary note: this blocks accidental or prompt-injected HTTP calls from agents and isolates other OS users on a shared PC; a hostile process running under your own OS user account still has OS-level file access to local config/database files.)*
+1. **Unlock the review screen.** Enter the **Human UI Unlock Code** printed in your terminal. If the browser doesn’t open, visit <http://127.0.0.1:4820>.
+2. **Add your mailbox** in **Accounts & Keys**. For Gmail, use your email address and a [Google app password](https://myaccount.google.com/apppasswords). This requires 2-Step Verification. Some managed accounts [restrict app passwords](https://support.google.com/accounts/answer/185833?hl=en). For another provider, enter its IMAP host, TLS port, and IMAP credentials.
+3. **Choose how to classify mail.** You can start with your assistant alone. To use Google Decisions, enter a Gemini API key in **Accounts & Keys** after reviewing [what gets sent](#privacy-and-permissions).
+4. **Connect your assistant.** Open **Connect Agent (MCP)**, select your client, and follow the generated instructions. Leave the app running while you work.
 
-## Verification & Tests
+### Try a small batch first
 
-```bash
+Paste this into your connected assistant, then pick a newsletter you recognize from the list.
+
+> Count messages in my Inbox from the past year. Use headers only and show me the five most frequent senders. Wait for me to pick one. Then stage up to 10 of its oldest newsletters for Archive.
+
+Open **Review Queue** to inspect the proposed batch. Only approve it if you want those changes. You can dismiss it without moving any mail.
+
+Press **Ctrl+C** in the original terminal to stop the app. Next time, run `bun run src/cli.ts serve --open` from the repository. After pulling updates, repeat the dependency install and UI build.
+
+## How scoring works
+
+With the optional **Google Decisions API**, your assistant can turn a request into specific questions and set a confidence threshold. The demo uses three checks for old promotions.
+
+| Question | Required answer | Example confidence |
+| --- | --- | ---: |
+| Is this a promotion? | Yes | 93% |
+| Is this a receipt? | No | 99% |
+| Did I reply? | No | 100% |
+
+The lowest confidence is **93%**. All three answers match, so the message clears the demo’s 90% threshold. A renewal notice that also advertised a discount scored 80% on the promotion question. The app flagged it for closer review and the assistant left it out of the batch.
+
+You can ask for different questions, a higher threshold, or a smaller batch. A score describes the model’s confidence in its answers. It can be wrong, and it never approves a mailbox action.
+
+**Cost.** Email Triage has no subscription fee. Your assistant and API provider may charge separately. The commercial’s 30¢ example assumes 10,000 messages averaging 300 input tokens each, including instructions and message context. At [Google’s listed rate for Gemini Decision 2](https://aistudio.google.com/docs/pricing#gemini-decision-2) of $0.10 per million input tokens, that’s $0.30 for scoring alone. The app shows an estimate of Decisions usage for your account.
+
+## Privacy and permissions
+
+| Component | What it can access |
+| --- | --- |
+| Local app | Connects to your mail server. Stores headers, rules, batch history, and temporary previews in a local SQLite database. Remote images are blocked by default. |
+| Connected assistant | Can read synced metadata, request message snippets and thread history, manage its own sender rules, and stage batches. Your assistant’s provider may receive this content. |
+| Google Decisions (optional) | Receives the scoring instructions, message metadata, thread context, and, by default, a short body snippet for messages it evaluates. Ask for header-only scoring to omit snippets. |
+
+**Approval and reading are separate.** Connecting an assistant gives it read access before you approve any batch. The MCP tools cannot execute or undo mailbox changes. Those controls require an unlocked review session. This separation assumes you trust the software running under your operating system account.
+
+**Trash has additional checks.** The app requires a known Trash folder and a complete, unfiltered sync of Sent headers. It checks for replies, protected senders, and sensitive content before moving messages. These checks can miss things. Email Triage moves mail to Trash and offers no permanent-delete command. Your mail provider can still empty Trash.
+
+**Local storage.** The app listens on loopback. Credentials use Windows DPAPI, the Linux desktop keyring when available, or an encrypted local vault with a separate key file. The SQLite database is separate from that credential store. Treat it as private mail data. Previews expire by default after 24 hours. **Accounts & Keys → Purge ephemeral body cache** clears them early and leaves headers and history in place.
+
+## Install and remove shortcuts
+
+The quickstart works without an installer. These optional scripts create launchers pointing to your checkout, so keep the repository in place. Run them from the repository root after installing dependencies and building the UI.
+
+| Platform | Install | Uninstall |
+| --- | --- | --- |
+| Linux / WSL2 | `bash scripts/install-linux.sh` | `bash scripts/uninstall-linux.sh` |
+| Windows PowerShell | `.\scripts\install-windows.ps1` | `.\scripts\uninstall-windows.ps1` |
+
+On Windows, open **Email Triage** from the Start menu and choose **Show Unlock Code** in the tray menu. Use `-NoStartMenu` during installation to skip the shortcut.
+
+<details>
+<summary>Files created and data removal</summary>
+
+| Platform | Default locations |
+| --- | --- |
+| Linux / WSL2 | Launchers in `~/.local/bin`, configuration and install ledger in `~/.config/email-triage`, database in `~/.local/share/email-triage` |
+| Windows | Launchers in `%LOCALAPPDATA%\EmailTriage\bin`, data and install ledger in `%LOCALAPPDATA%\EmailTriage`, optional Start menu shortcut |
+
+The uninstallers use `install-ledger.json` to locate installed launchers and preserve user data by default. To also remove the default local data and configuration, pass `--purge-data` on Linux or `-PurgeData` on Windows. This removes local history needed for Undo. It does not reverse mailbox changes. If you used `--data-dir`, manage that custom directory separately.
+
+</details>
+
+## Development
+
+```sh
 bun run typecheck
+bun run build:ui
 bun test
 ```
 
-## What the Installer Changes (Clean-Install Footprint)
+The tests use mock mail servers and synthetic messages. See the [MCP tool schemas](src/mcp/schemas.ts), [agent workflow](src/mcp/stdio-bridge.ts), [scoring logic](src/decisions/client.ts), and [message protection checks](src/shared/protection.ts).
 
-Every installer records every file it writes into `install-ledger.json` and removes only what it created. User data (`staging.db`, encrypted secrets) is preserved by default unless `--purge-data` / `-PurgeData` is passed.
+<details>
+<summary>MCP tools and batch limits</summary>
 
-| Platform | Change Made by Installer | Kind | Undone By |
-| :--- | :--- | :--- | :--- |
-| **Linux / WSL2** (`scripts/install-linux.sh`) | Creates `~/.local/bin/email-triage` and `~/.local/bin/email-triage-mcp` shims | Installed files | `scripts/uninstall-linux.sh` (reads ledger, removes shims) |
-| **Linux / WSL2** | Writes `~/.config/email-triage/install-ledger.json` | Ledger | `scripts/uninstall-linux.sh` |
-| **Windows** (`scripts/install-windows.ps1`) | Creates `%LOCALAPPDATA%\EmailTriage\bin\email-triage.cmd` and `email-triage-mcp.cmd` | Installed files | `scripts/uninstall-windows.ps1` |
-| **Windows** | Creates user Start Menu shortcut `Email Triage.lnk` launching `scripts/tray-windows.ps1` (skipped with `-NoStartMenu`) | User shortcut | `scripts/uninstall-windows.ps1` |
-| **Windows** | Writes `%LOCALAPPDATA%\EmailTriage\install-ledger.json` | Ledger | `scripts/uninstall-windows.ps1` |
-| **Runtime (All OS)** | Creates `staging.db` (ephemeral SQLite cache) and encrypted credential store in OS data/config directory | User data | Preserved on uninstall; removed only with `--purge-data` / `-PurgeData` |
+| Task | Tools |
+| --- | --- |
+| Discover and sync | `list_accounts`, `list_folders`, `imap_count_messages`, `sync_headers_batch` |
+| Explore the cache | `cluster_senders`, `list_cached_messages`, `inspect_thread_history` |
+| Classify and preview | `evaluate_with_decisions`, `fetch_ephemeral_snippets`, `purge_ephemeral_cache` |
+| Prepare changes | `manage_sender_rule`, `stage_action_batch`, `stage_label_rename`, `get_staged_batches` |
+
+Evaluate up to 500 messages per call. Set `intended_action` and specify which answers qualify using `act_on`. Combine qualifying results into review batches of up to 1,000 messages. Use `warm_ui_only: true` with `fetch_ephemeral_snippets` to prepare previews without returning their text to the assistant.
+
+</details>
