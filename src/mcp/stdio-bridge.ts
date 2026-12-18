@@ -329,7 +329,7 @@ export function createBridgedMcpServer(
     "stage_action_batch",
     {
       description:
-        "Stage a named Review Batch (trash, archive, label, remove_label, or label_and_archive; max 1000 items) with agent-written summary and per-email reasons for human approval in the local Review UI. Never mutates directly; requires full Sent sync for trash, automatically skips whitelisted/kept/protected/replied threads, and returns batch_id: null if 0 items remain.",
+        "Stage a named Review Batch (trash, archive, label, remove_label, or label_and_archive; max 1000 items) for human approval in the local Review UI. Supply either explicit `items`, compact `uids`, or a SQLite `query` filter (e.g. `{ sender, exclude_uids, limit: 1000 }`) to stage large chunks in ~50 tokens. Never mutates directly; enforces Sent sync and skips whitelisted/kept/protected/replied threads.",
       inputSchema: {
         account_id: z.string().min(1),
         title: z.string().min(1),
@@ -339,6 +339,11 @@ export function createBridgedMcpServer(
         target_label: z.string().nullable().optional(),
         summary_reason: z.string().min(1),
         folder: z.string().default("INBOX"),
+        default_reason: z.string().min(1).optional(),
+        default_confidence: z.number().min(0).max(1).default(0.95),
+        default_tier: z
+          .enum(["tier1_decisions", "tier2_agent", "rule"])
+          .optional(),
         items: z
           .array(
             z.object({
@@ -353,7 +358,23 @@ export function createBridgedMcpServer(
             })
           )
           .min(1)
-          .max(MAX_BATCH_STAGE_ITEMS),
+          .max(MAX_BATCH_STAGE_ITEMS)
+          .optional(),
+        uids: z
+          .array(z.number().int().positive())
+          .min(1)
+          .max(MAX_BATCH_STAGE_ITEMS)
+          .optional(),
+        query: z
+          .object({
+            sender: z.string().min(1).optional(),
+            sender_domain: z.string().min(1).optional(),
+            subject_contains: z.string().min(1).optional(),
+            decision_bucket: z.enum(["high_certainty"]).optional(),
+            exclude_uids: z.array(z.number().int().positive()).max(500).optional(),
+            limit: z.number().int().min(1).max(MAX_BATCH_STAGE_ITEMS).default(MAX_BATCH_STAGE_ITEMS),
+          })
+          .optional(),
       },
     },
     async (args) => callDaemon("stage_action_batch", args)

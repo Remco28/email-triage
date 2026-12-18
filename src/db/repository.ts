@@ -761,6 +761,68 @@ export class TriageRepository {
   }
 
   /**
+   * Select up to `limit` (max 1000) eligible un-staged cached messages matching a compact filter
+   * so agents can stage large batches (e.g. 1000 newsletter emails) without repeating 1000 JSON objects.
+   */
+  findStageableMessages(
+    accountId: string,
+    opts: {
+      folder: string;
+      sender?: string;
+      sender_domain?: string;
+      subject_contains?: string;
+      decision_bucket?: "high_certainty";
+      exclude_uids?: number[];
+      limit?: number;
+    }
+  ): { messages: MessageRecord[]; total_eligible: number } {
+    const where: string[] = [
+      "account_id = ?",
+      "folder = ?",
+      "triage_status NOT IN ('staged', 'kept', 'whitelisted')",
+    ];
+    const params: Array<string | number> = [accountId, opts.folder];
+    if (opts.sender) {
+      where.push("LOWER(sender_address) LIKE ?");
+      params.push(`%${opts.sender.toLowerCase()}%`);
+    }
+    if (opts.sender_domain) {
+      where.push("LOWER(sender_domain) LIKE ?");
+      params.push(`%${opts.sender_domain.toLowerCase()}%`);
+    }
+    if (opts.subject_contains) {
+      where.push("LOWER(subject) LIKE ?");
+      params.push(`%${opts.subject_contains.toLowerCase()}%`);
+    }
+    if (opts.decision_bucket) {
+      where.push("decision_bucket = ?");
+      params.push(opts.decision_bucket);
+    }
+    if (opts.exclude_uids && opts.exclude_uids.length > 0) {
+      const cleanExcl = Array.from(
+        new Set(opts.exclude_uids.filter((u) => Number.isInteger(u) && u > 0))
+      );
+      if (cleanExcl.length > 0) {
+        where.push(`uid NOT IN (${cleanExcl.map(() => "?").join(", ")})`);
+        params.push(...cleanExcl);
+      }
+    }
+    const totalRow = this.db
+      .query(`SELECT COUNT(*) AS cnt FROM messages WHERE ${where.join(" AND ")}`)
+      .get(...params) as { cnt: number };
+    const limit = Math.min(Math.max(opts.limit ?? MAX_BATCH_STAGE_ITEMS, 1), MAX_BATCH_STAGE_ITEMS);
+    const rows = this.db
+      .query(
+        `SELECT * FROM messages WHERE ${where.join(" AND ")} ORDER BY sent_at DESC LIMIT ?`
+      )
+      .all(...params, limit) as Array<Record<string, unknown>>;
+    return {
+      messages: rows.map((r) => this.mapMessage(r)),
+      total_eligible: totalRow.cnt,
+    };
+  }
+
+  /**
    * Daemon-owned Decisions provenance writer. Never called by MCP staging!
    */
   updateMessageScore(input: {

@@ -2216,6 +2216,30 @@ describe("Safety Regressions: Preview CSP, Sanitizer, Bounded Fetch, Vault & Ins
         status: "all",
       })) as { total_batches: number };
       expect(allBatches.total_batches).toBe(2);
+
+      // 7. Compact stage_action_batch with `query` + `exclude_uids` stages without listing per-item objects
+      const qStage = (await invokeMcpTool(deps, "stage_action_batch", {
+        account_id: acct.id,
+        title: "Compact query archive",
+        action_type: "archive",
+        summary_reason: "Archive via compact query",
+        folder: "INBOX",
+        query: {
+          sender: "news@example.com",
+          exclude_uids: [1],
+          limit: 10,
+        },
+      })) as {
+        batch_id: string;
+        staged_count: number;
+        remaining_matching_count: number;
+      };
+      expect(qStage.batch_id).toBeTruthy();
+      expect(qStage.staged_count).toBe(1);
+      expect(qStage.remaining_matching_count).toBe(0);
+      expect(
+        repo.getActionBatchDetail(qStage.batch_id)?.items.map((i) => i.uid)
+      ).toEqual([2]);
     } finally {
       await engine.closeAll();
       await srv.stop();

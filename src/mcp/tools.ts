@@ -484,6 +484,11 @@ export async function invokeMcpTool(
         target_label: z.string().nullable().optional(),
         summary_reason: z.string().min(1),
         folder: z.string().default("INBOX"),
+        default_reason: z.string().min(1).optional(),
+        default_confidence: z.number().min(0).max(1).default(0.95),
+        default_tier: z
+          .enum(["tier1_decisions", "tier2_agent", "rule"])
+          .optional(),
         items: z
           .array(
             z.object({
@@ -498,9 +503,87 @@ export async function invokeMcpTool(
             })
           )
           .min(1)
-          .max(MAX_BATCH_STAGE_ITEMS),
+          .max(MAX_BATCH_STAGE_ITEMS)
+          .optional(),
+        uids: z
+          .array(z.number().int().positive())
+          .min(1)
+          .max(MAX_BATCH_STAGE_ITEMS)
+          .optional(),
+        query: z
+          .object({
+            sender: z.string().min(1).optional(),
+            sender_domain: z.string().min(1).optional(),
+            subject_contains: z.string().min(1).optional(),
+            decision_bucket: z.enum(["high_certainty"]).optional(),
+            exclude_uids: z.array(z.number().int().positive()).max(500).optional(),
+            limit: z.number().int().min(1).max(MAX_BATCH_STAGE_ITEMS).default(MAX_BATCH_STAGE_ITEMS),
+          })
+          .optional(),
       });
       const args = schema.parse(rawArgs);
+      const fallbackReason = args.default_reason ?? args.summary_reason;
+
+      let resolvedItems: Array<{
+        uid: number;
+        folder?: string;
+        confidence: number;
+        tier?: DecisionTier;
+        category?: string;
+        reason: string;
+      }>;
+      let remainingEligible: number | undefined;
+
+      if (args.items && args.items.length > 0) {
+        resolvedItems = args.items.map((it) => ({
+          ...it,
+          tier: it.tier as DecisionTier | undefined,
+        }));
+      } else if (args.uids && args.uids.length > 0) {
+        resolvedItems = args.uids.map((uid) => ({
+          uid,
+          folder: args.folder,
+          confidence: args.default_confidence,
+          tier: args.default_tier as DecisionTier | undefined,
+          reason: fallbackReason,
+        }));
+      } else if (args.query) {
+        if (
+          !args.query.sender &&
+          !args.query.sender_domain &&
+          !args.query.subject_contains &&
+          !args.query.decision_bucket
+        ) {
+          throw new Error(
+            "stage_action_batch query requires at least one filter (sender, sender_domain, subject_contains, or decision_bucket)."
+          );
+        }
+        const found = deps.repo.findStageableMessages(args.account_id, {
+          folder: args.folder,
+          sender: args.query.sender,
+          sender_domain: args.query.sender_domain,
+          subject_contains: args.query.subject_contains,
+          decision_bucket: args.query.decision_bucket,
+          exclude_uids: args.query.exclude_uids,
+          limit: args.query.limit,
+        });
+        remainingEligible = Math.max(0, found.total_eligible - found.messages.length);
+        resolvedItems = found.messages.map((m) => ({
+          uid: m.uid,
+          folder: m.folder,
+          confidence:
+            m.decision_score !== null && m.decision_score > 0
+              ? m.decision_score
+              : args.default_confidence,
+          tier: (args.default_tier ?? m.decision_tier ?? "tier2_agent") as DecisionTier,
+          reason: fallbackReason,
+        }));
+      } else {
+        throw new Error(
+          "stage_action_batch requires one of: items, uids, or query."
+        );
+      }
+
       const res = deps.repo.stageActionBatch({
         account_id: args.account_id,
         title: args.title,
@@ -510,10 +593,7 @@ export async function invokeMcpTool(
         folder: args.folder,
         created_by: "agent",
         require_sent_sync: true,
-        items: args.items.map((it) => ({
-          ...it,
-          tier: it.tier as DecisionTier | undefined,
-        })),
+        items: resolvedItems,
       });
       if (!res.batch) {
         deps.repo.logMcpActivity({
@@ -533,6 +613,9 @@ export async function invokeMcpTool(
           skipped_kept_count: res.skipped_kept_count,
           skipped_already_staged_count: res.skipped_already_staged_count,
           skipped_missing_count: res.skipped_missing_count,
+          ...(remainingEligible !== undefined
+            ? { remaining_matching_count: remainingEligible }
+            : {}),
           awaiting_ui_approval: false,
         };
       }
@@ -557,6 +640,9 @@ export async function invokeMcpTool(
         skipped_kept_count: res.skipped_kept_count,
         skipped_already_staged_count: res.skipped_already_staged_count,
         skipped_missing_count: res.skipped_missing_count,
+        ...(remainingEligible !== undefined
+          ? { remaining_matching_count: remainingEligible }
+          : {}),
         awaiting_ui_approval: true,
       };
     }
