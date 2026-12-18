@@ -1862,4 +1862,139 @@ describe("Safety Regressions: Preview CSP, Sanitizer, Bounded Fetch, Vault & Ins
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  test("UX & MCP polish: list_cached_messages, unwhitelist auto-restores pending items (preserving manual Keep), bulk restore-all, and dismiss resets staged status", async () => {
+    const tmpDir = makeTempDir("email-triage-ux-");
+    const db = openDatabase(join(tmpDir, "test.db"));
+    const repo = new TriageRepository(db);
+
+    const acct = repo.createAccount({
+      id: "acct-ux",
+      label: "UX",
+      provider_kind: "gmail",
+      username: "me@gmail.com",
+      imap_host: "127.0.0.1",
+      imap_port: 993,
+      use_tls: true,
+      auth_type: "app_password",
+      secret_ref: accountSecretKey("acct-ux"),
+      trash_folder: "[Gmail]/Trash",
+      sent_folder: "[Gmail]/Sent Mail",
+    });
+
+    repo.upsertFolderState({
+      account_id: acct.id,
+      folder: "INBOX",
+      uidvalidity: 1,
+      mark_full_sync_complete: true,
+    });
+    repo.upsertFolderState({
+      account_id: acct.id,
+      folder: "[Gmail]/Sent Mail",
+      uidvalidity: 2,
+      mark_full_sync_complete: true,
+    });
+
+    const mk = (uid: number, sender: string, subj: string) => ({
+      account_id: acct.id,
+      folder: "INBOX",
+      uid,
+      uidvalidity: 1,
+      gm_thrid: `t-${uid}`,
+      gm_msgid: `m-${uid}`,
+      gm_labels: ["\\Inbox"],
+      thread_key: `gm:t-${uid}`,
+      message_id: `<${uid}@agentmail.to>`,
+      in_reply_to: null,
+      references: [],
+      is_from_self: false,
+      sender_address: sender,
+      sender_domain: sender.split("@")[1]!,
+      to_addresses: ["me@gmail.com"],
+      cc_addresses: [],
+      subject: subj,
+      sent_at: `2026-12-1${uid}T08:00:00Z`,
+      size_bytes: 500,
+      flags: [],
+      has_list_unsubscribe: true,
+      triage_status: "unprocessed" as const,
+      decision_score: null,
+      decision_tier: null,
+      decision_reason: null,
+      staged_at: null,
+    });
+
+    repo.upsertMessages([
+      mk(1, "adi@newsletter.agentmail.to", "AgentNews #1"),
+      mk(2, "adi@newsletter.agentmail.to", "AgentNews #2"),
+      mk(3, "adi@agentmail.to", "AgentNews #3"),
+    ]);
+
+    // list_cached_messages filters cleanly by sender_domain
+    const listed = repo.listMessages(acct.id, {
+      folder: "INBOX",
+      sender_domain: "agentmail",
+    });
+    expect(listed.map((m) => m.uid).sort()).toEqual([1, 2, 3]);
+    expect(
+      repo.countCachedMessages(acct.id, {
+        folder: "INBOX",
+        sender: "newsletter.agentmail.to",
+      })
+    ).toBe(2);
+
+    const staged = repo.stageActionBatch({
+      account_id: acct.id,
+      title: "AgentMail Newsletters",
+      action_type: "trash",
+      summary_reason: "Promos",
+      items: [
+        { uid: 1, confidence: 0.99, reason: "Promo" },
+        { uid: 2, confidence: 0.99, reason: "Promo" },
+        { uid: 3, confidence: 0.99, reason: "Promo" },
+      ],
+      require_sent_sync: true,
+    });
+
+    // Manually Keep UID 1 before whitelisting
+    expect(
+      repo.toggleBatchItemExcluded(staged.batch.id, "INBOX", 1, true).ok
+    ).toBe(true);
+    expect(repo.getMessage(acct.id, "INBOX", 1)?.triage_status).toBe("kept");
+
+    // Whitelist adi@newsletter.agentmail.to -> auto-excludes UID 2, preserves UID 1 as 'kept', leaves UID 3 active
+    const rule = repo.addSenderRule({
+      account_id: acct.id,
+      pattern: "adi@newsletter.agentmail.to",
+      rule_type: "whitelist",
+      created_by: "user",
+    });
+    let detail = repo.getActionBatchDetail(staged.batch.id)!;
+    expect(detail.excluded_count).toBe(2);
+    expect(detail.active_count).toBe(1);
+    expect(repo.getMessage(acct.id, "INBOX", 1)?.triage_status).toBe("kept");
+    expect(repo.getMessage(acct.id, "INBOX", 2)?.triage_status).toBe("whitelisted");
+
+    // Unwhitelist -> automatically un-excludes UID 2, while preserving manual Keep on UID 1!
+    expect(repo.removeSenderRule(rule.id, { actor: "user" })).toBe(true);
+    detail = repo.getActionBatchDetail(staged.batch.id)!;
+    expect(detail.excluded_count).toBe(1);
+    expect(detail.active_count).toBe(2);
+    expect(detail.items.find((i) => i.uid === 2)?.excluded).toBe(false);
+    expect(detail.items.find((i) => i.uid === 1)?.excluded).toBe(true);
+
+    // Bulk restore-all restores UID 1 back to active
+    const bulk = repo.restoreAllExcludedInBatch(staged.batch.id);
+    expect(bulk.ok).toBe(true);
+    expect(bulk.restored_count).toBe(1);
+    expect(bulk.blocked_count).toBe(0);
+    expect(repo.getActionBatchDetail(staged.batch.id)!.active_count).toBe(3);
+
+    // Dismissing resets staged triage_status so messages aren't stuck as 'staged'
+    expect(repo.markBatchDismissed(staged.batch.id)).toBe(true);
+    expect(repo.getMessage(acct.id, "INBOX", 2)?.triage_status).toBe("unprocessed");
+
+    db.close();
+    rmSync(tmpDir, { recursive: true, force: true });
+  });
 });

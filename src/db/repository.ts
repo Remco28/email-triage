@@ -683,6 +683,8 @@ export class TriageRepository {
     opts?: {
       folder?: string;
       sender?: string;
+      sender_domain?: string;
+      subject_contains?: string;
       status?: TriageStatus;
       limit?: number;
       offset?: number;
@@ -698,6 +700,14 @@ export class TriageRepository {
       where.push("LOWER(sender_address) LIKE ?");
       params.push(`%${opts.sender.toLowerCase()}%`);
     }
+    if (opts?.sender_domain) {
+      where.push("LOWER(sender_domain) LIKE ?");
+      params.push(`%${opts.sender_domain.toLowerCase()}%`);
+    }
+    if (opts?.subject_contains) {
+      where.push("LOWER(subject) LIKE ?");
+      params.push(`%${opts.subject_contains.toLowerCase()}%`);
+    }
     if (opts?.status) {
       where.push("triage_status = ?");
       params.push(opts.status);
@@ -710,6 +720,44 @@ export class TriageRepository {
       )
       .all(...params, limit, offset) as Array<Record<string, unknown>>;
     return rows.map((r) => this.mapMessage(r));
+  }
+
+  countCachedMessages(
+    accountId: string,
+    opts?: {
+      folder?: string;
+      sender?: string;
+      sender_domain?: string;
+      subject_contains?: string;
+      status?: TriageStatus;
+    }
+  ): number {
+    const where: string[] = ["account_id = ?"];
+    const params: Array<string | number> = [accountId];
+    if (opts?.folder) {
+      where.push("folder = ?");
+      params.push(opts.folder);
+    }
+    if (opts?.sender) {
+      where.push("LOWER(sender_address) LIKE ?");
+      params.push(`%${opts.sender.toLowerCase()}%`);
+    }
+    if (opts?.sender_domain) {
+      where.push("LOWER(sender_domain) LIKE ?");
+      params.push(`%${opts.sender_domain.toLowerCase()}%`);
+    }
+    if (opts?.subject_contains) {
+      where.push("LOWER(subject) LIKE ?");
+      params.push(`%${opts.subject_contains.toLowerCase()}%`);
+    }
+    if (opts?.status) {
+      where.push("triage_status = ?");
+      params.push(opts.status);
+    }
+    const row = this.db
+      .query(`SELECT COUNT(*) AS cnt FROM messages WHERE ${where.join(" AND ")}`)
+      .get(...params) as { cnt: number };
+    return row.cnt;
   }
 
   /**
@@ -1247,22 +1295,110 @@ export class TriageRepository {
     id: number,
     opts?: { actor?: "user" | "agent" }
   ): boolean {
+    const existing = this.getSenderRule(id);
+    if (!existing) return false;
+
     if (opts?.actor === "agent") {
-      const existing = this.getSenderRule(id);
-      if (existing && existing.created_by === "user") {
+      if (existing.created_by === "user") {
         throw new Error(
           "Forbidden: MCP agents cannot remove user-created sender rules. Remove this rule in the Review UI."
         );
       }
-      return (
+      const deleted =
         this.db
           .query("DELETE FROM sender_rules WHERE id = ? AND created_by = 'agent'")
-          .run(id).changes > 0
-      );
+          .run(id).changes > 0;
+      if (deleted && existing.rule_type === "whitelist") {
+        this.reconcileAfterWhitelistRemoval(existing.account_id, existing.pattern);
+      }
+      return deleted;
     }
-    return (
-      this.db.query("DELETE FROM sender_rules WHERE id = ?").run(id).changes > 0
+
+    const deleted =
+      this.db.query("DELETE FROM sender_rules WHERE id = ?").run(id).changes > 0;
+    if (deleted && existing.rule_type === "whitelist") {
+      this.reconcileAfterWhitelistRemoval(existing.account_id, existing.pattern);
+    }
+    return deleted;
+  }
+
+  /**
+   * When a whitelist rule is removed, restore messages that were auto-marked 'whitelisted'
+   * (never touching manually 'kept' items!) and un-exclude their pending batch items
+   * unless another whitelist or protection rule still applies.
+   */
+  private reconcileAfterWhitelistRemoval(
+    accountId: string | null,
+    removedPattern: string
+  ): void {
+    const rows = accountId
+      ? (this.db
+          .query(
+            "SELECT * FROM messages WHERE account_id = ? AND triage_status = 'whitelisted'"
+          )
+          .all(accountId) as Array<Record<string, unknown>>)
+      : (this.db
+          .query("SELECT * FROM messages WHERE triage_status = 'whitelisted'")
+          .all() as Array<Record<string, unknown>>);
+
+    if (rows.length === 0) return;
+
+    const ts = nowIso();
+    const updMsg = this.db.query(
+      "UPDATE messages SET triage_status = ?, updated_at = ? WHERE account_id = ? AND folder = ? AND uid = ?"
     );
+    const pendingItemsForMsg = this.db.query(
+      `SELECT bi.batch_id, b.action_type
+       FROM action_batch_items bi
+       JOIN action_batches b ON b.id = bi.batch_id
+       WHERE bi.account_id = ? AND bi.folder = ? AND bi.uid = ?
+         AND bi.execution_state = 'pending' AND bi.excluded = 1
+         AND b.status = 'pending'`
+    );
+    const unexcludeItem = this.db.query(
+      `UPDATE action_batch_items SET excluded = 0
+       WHERE batch_id = ? AND account_id = ? AND folder = ? AND uid = ?
+         AND execution_state = 'pending'`
+    );
+
+    const tx = this.db.transaction(() => {
+      for (const raw of rows) {
+        const msg = this.mapMessage(raw);
+        if (!matchesSenderPattern(msg.sender_address, removedPattern)) continue;
+        if (this.isSenderWhitelisted(msg.account_id, msg.sender_address)) {
+          continue;
+        }
+
+        const thread = this.inspectThreadHistory(msg.account_id, msg.thread_key);
+        const pendingMatches = pendingItemsForMsg.all(
+          msg.account_id,
+          msg.folder,
+          msg.uid
+        ) as Array<{ batch_id: string; action_type: ActionType }>;
+
+        let restoredToBatch = false;
+        for (const pm of pendingMatches) {
+          const reasons = collectProtectionReasons({
+            msg,
+            thread,
+            isWhitelisted: false,
+            actionType: pm.action_type,
+          });
+          if (reasons.length === 0) {
+            unexcludeItem.run(pm.batch_id, msg.account_id, msg.folder, msg.uid);
+            restoredToBatch = true;
+          }
+        }
+
+        const nextStatus: TriageStatus = restoredToBatch
+          ? "staged"
+          : msg.decision_score !== null
+            ? "scored"
+            : "unprocessed";
+        updMsg.run(nextStatus, ts, msg.account_id, msg.folder, msg.uid);
+      }
+    });
+    tx();
   }
 
   isSenderWhitelisted(accountId: string, senderAddress: string): boolean {
@@ -1297,7 +1433,7 @@ export class TriageRepository {
         }>);
 
     const updMsg = this.db.query(
-      "UPDATE messages SET triage_status = 'whitelisted', updated_at = ? WHERE account_id = ? AND folder = ? AND uid = ?"
+      "UPDATE messages SET triage_status = 'whitelisted', updated_at = ? WHERE account_id = ? AND folder = ? AND uid = ? AND triage_status != 'kept'"
     );
     // Only mutate items belonging to editable 'pending' batches
     const updItem = this.db.query(
@@ -2174,13 +2310,118 @@ export class TriageRepository {
     return { ok: true };
   }
 
+  restoreAllExcludedInBatch(batchId: string): {
+    ok: boolean;
+    restored_count: number;
+    blocked_count: number;
+    error?: string;
+    conflict?: boolean;
+  } {
+    const batch = this.getActionBatchDetail(batchId);
+    if (!batch) {
+      return {
+        ok: false,
+        restored_count: 0,
+        blocked_count: 0,
+        error: "Batch not found.",
+      };
+    }
+    if (batch.status !== "pending") {
+      return {
+        ok: false,
+        restored_count: 0,
+        blocked_count: 0,
+        conflict: true,
+        error: `Cannot modify items while batch status is '${batch.status}'.`,
+      };
+    }
+
+    const excludedItems = batch.items.filter(
+      (it) => it.execution_state === "pending" && it.excluded
+    );
+    if (excludedItems.length === 0) {
+      return { ok: true, restored_count: 0, blocked_count: 0 };
+    }
+
+    const updItem = this.db.query(
+      `UPDATE action_batch_items SET excluded = 0
+       WHERE batch_id = ? AND folder = ? AND uid = ? AND execution_state = 'pending'
+         AND batch_id IN (SELECT id FROM action_batches WHERE status = 'pending')`
+    );
+    const updMsg = this.db.query(
+      `UPDATE messages SET triage_status = 'staged', updated_at = ?
+       WHERE account_id = ? AND folder = ? AND uid = ? AND uidvalidity = ?`
+    );
+
+    let restored = 0;
+    let blocked = 0;
+    const ts = nowIso();
+    const tx = this.db.transaction(() => {
+      for (const item of excludedItems) {
+        const msg = this.getMessage(batch.account_id, item.folder, item.uid);
+        if (msg) {
+          const isWl = this.isSenderWhitelisted(
+            batch.account_id,
+            msg.sender_address
+          );
+          const thread = this.inspectThreadHistory(
+            batch.account_id,
+            msg.thread_key
+          );
+          const reasons = collectProtectionReasons({
+            msg,
+            thread,
+            isWhitelisted: isWl,
+            actionType: batch.action_type,
+          });
+          if (reasons.length > 0) {
+            blocked++;
+            continue;
+          }
+        }
+        const res = updItem.run(batchId, item.folder, item.uid);
+        if (res.changes > 0) {
+          restored++;
+          updMsg.run(ts, batch.account_id, item.folder, item.uid, item.uidvalidity);
+        }
+      }
+    });
+    tx();
+
+    return { ok: true, restored_count: restored, blocked_count: blocked };
+  }
+
   markBatchDismissed(batchId: string): boolean {
-    const res = this.db
-      .query(
-        "UPDATE action_batches SET status = 'dismissed' WHERE id = ? AND status = 'pending'"
-      )
-      .run(batchId);
-    return res.changes === 1;
+    const batch = this.getActionBatchDetail(batchId);
+    if (!batch || batch.status !== "pending") return false;
+    const ts = nowIso();
+    const tx = this.db.transaction(() => {
+      const res = this.db
+        .query(
+          "UPDATE action_batches SET status = 'dismissed' WHERE id = ? AND status = 'pending'"
+        )
+        .run(batchId);
+      if (res.changes !== 1) return false;
+      // Reset messages that were 'staged' for this batch back to 'scored' or 'unprocessed'
+      // (preserving 'kept' and 'whitelisted' choices!)
+      this.db
+        .query(
+          `UPDATE messages
+           SET triage_status = CASE WHEN decision_score IS NOT NULL THEN 'scored' ELSE 'unprocessed' END,
+               staged_at = NULL,
+               updated_at = ?
+           WHERE account_id = ?
+             AND triage_status = 'staged'
+             AND EXISTS (
+               SELECT 1 FROM action_batch_items bi
+               WHERE bi.batch_id = ? AND bi.account_id = messages.account_id
+                 AND bi.folder = messages.folder AND bi.uid = messages.uid
+             )`
+        )
+        .run(ts, batch.account_id, batchId);
+      return true;
+    });
+    return tx();
   }
 
   /**

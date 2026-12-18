@@ -488,7 +488,8 @@ function getHistoryBatches(): BatchDetail[] {
     (b) =>
       (b.status === "executed" ||
         b.status === "undoing" ||
-        b.status === "undone") &&
+        b.status === "undone" ||
+        b.status === "dismissed") &&
       (!acct || b.account_id === acct.id)
   );
 }
@@ -667,8 +668,8 @@ function renderPreviewPane(
         <button class="btn btn-sm" data-exclude-item="${item.uid}" data-folder="${esc(item.folder)}" data-excluded="${item.excluded ? "0" : "1"}" type="button">
           ${item.excluded ? "Restore to batch" : "Exclude (Keep)"}
         </button>
-        <button class="btn btn-sm" data-whitelist-sender="${esc(item.sender_address)}" type="button">
-          Whitelist sender
+        <button class="btn btn-sm" data-whitelist-sender="${esc(item.sender_address)}" type="button" title="Whitelist exact sender ${esc(item.sender_address)}">
+          Whitelist ${esc(item.sender_address)}
         </button>
       </div>
     </div>
@@ -860,7 +861,12 @@ function renderQueueView(acct: AccountInfo | null): string {
 
       <div class="exec-bar">
         <div style="display:flex;gap:10px;flex-wrap:wrap;">
-          <button class="btn btn-sm" data-whitelist-sender="${esc(batch.primary_sender.split(" (")[0])}" type="button">Whitelist primary sender</button>
+          <button class="btn btn-sm" data-whitelist-sender="${esc(batch.primary_sender.split(" (")[0])}" type="button" title="Whitelist exact sender ${esc(batch.primary_sender.split(" (")[0])}">Whitelist ${esc(batch.primary_sender.split(" (")[0])}</button>
+          ${
+            batch.excluded_count > 0
+              ? `<button class="btn btn-sm" data-restore-all-batch="${esc(batch.id)}" ${isBusy ? "disabled" : ""} type="button">Restore all excluded (${batch.excluded_count})</button>`
+              : ""
+          }
           <button class="btn btn-sm" data-dismiss-batch="${esc(batch.id)}" ${isBusy ? "disabled" : ""} type="button">Dismiss batch</button>
         </div>
         <button class="btn ${batch.action_type === "trash" ? "btn-trash" : "btn-solid"}" data-execute-batch="${esc(batch.id)}" ${isBusy || batch.active_count === 0 ? "disabled" : ""} type="button">
@@ -1123,21 +1129,24 @@ function renderHistoryView(): string {
             <tbody>
               ${history
                 .map((b) => {
-                  const summary = [
-                    `${b.executed_count} executed`,
-                    b.skipped_count > 0 ? `${b.skipped_count} skipped` : "",
-                    b.failed_count > 0 ? `${b.failed_count} failed` : "",
-                    b.uncertain_count > 0
-                      ? `${b.uncertain_count} uncertain`
-                      : "",
-                  ]
-                    .filter(Boolean)
-                    .join(", ");
+                  const summary =
+                    b.status === "dismissed"
+                      ? `${b.total_count} staged (dismissed — no mail changed)`
+                      : [
+                          `${b.executed_count} executed`,
+                          b.skipped_count > 0 ? `${b.skipped_count} skipped` : "",
+                          b.failed_count > 0 ? `${b.failed_count} failed` : "",
+                          b.uncertain_count > 0
+                            ? `${b.uncertain_count} uncertain`
+                            : "",
+                        ]
+                          .filter(Boolean)
+                          .join(", ");
                   const canUndo =
                     b.status === "executed" &&
                     b.executed_count + b.uncertain_count > 0;
                   return `<tr>
-                    <td style="white-space:nowrap;">${esc(b.executed_at ? formatRelative(b.executed_at) : "—")}</td>
+                    <td style="white-space:nowrap;">${esc(b.executed_at ? formatRelative(b.executed_at) : formatRelative(b.created_at))}</td>
                     <td style="font-weight:600;">${esc(b.title)}</td>
                     <td class="${actionClass(b.action_type)}">${esc(actionLabel(b))}</td>
                     <td>${esc(summary || `${b.total_count} total`)}</td>
@@ -1146,7 +1155,7 @@ function renderHistoryView(): string {
                       ${
                         canUndo
                           ? `<button class="row-btn" data-undo-batch="${esc(b.id)}" ${state.busyBatchId === b.id ? "disabled" : ""} type="button">${state.busyBatchId === b.id ? "Undoing..." : "Undo batch"}</button>`
-                          : `<span class="status-muted">${b.status === "undone" ? "Undone" : "No reversible items"}</span>`
+                          : `<span class="status-muted">${b.status === "undone" ? "Undone" : b.status === "dismissed" ? "Dismissed" : "No reversible items"}</span>`
                       }
                     </td>
                   </tr>`;
@@ -1471,8 +1480,35 @@ document.addEventListener("click", async (ev) => {
     return;
   }
 
+  const restoreAllBtn = target.closest<HTMLElement>("[data-restore-all-batch]");
+  if (restoreAllBtn) {
+    const batchId = restoreAllBtn.dataset["restoreAllBatch"]!;
+    const res = await api<{ restored_count: number; blocked_count: number }>(
+      `/api/batches/${encodeURIComponent(batchId)}/items/restore-all`,
+      { method: "POST", body: "{}" }
+    );
+    if (!res.ok) {
+      showToast(`Restore all failed: ${res.error}`);
+    } else {
+      const blockedMsg =
+        res.blocked_count > 0
+          ? ` (${res.blocked_count} kept protected by whitelist/reply/security rules)`
+          : "";
+      showToast(`Restored ${res.restored_count} message(s) to batch${blockedMsg}.`);
+    }
+    await refreshAll();
+    return;
+  }
+
   const dismissBtn = target.closest<HTMLElement>("[data-dismiss-batch]");
   if (dismissBtn) {
+    if (
+      !window.confirm(
+        "Dismiss this pending batch without changing your mailbox? (You can still see it in History.)"
+      )
+    ) {
+      return;
+    }
     const batchId = dismissBtn.dataset["dismissBatch"]!;
     const res = await api(`/api/batches/${encodeURIComponent(batchId)}/dismiss`, {
       method: "POST",

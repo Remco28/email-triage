@@ -38,6 +38,7 @@ export const MCP_TOOL_NAMES = [
   "imap_count_messages",
   "sync_headers_batch",
   "cluster_senders",
+  "list_cached_messages",
   "inspect_thread_history",
   "evaluate_with_decisions",
   "fetch_ephemeral_snippets",
@@ -167,6 +168,72 @@ export async function invokeMcpTool(
       });
       deps.onEvent?.("mcp_activity", { toolName, clientName });
       return { clusters };
+    }
+
+    case "list_cached_messages": {
+      const schema = z.object({
+        account_id: z.string().min(1),
+        folder: z.string().default("INBOX"),
+        sender: z.string().optional(),
+        sender_domain: z.string().optional(),
+        subject_contains: z.string().optional(),
+        status_filter: z
+          .enum([
+            "unprocessed",
+            "clustered",
+            "scored",
+            "staged",
+            "whitelisted",
+            "kept",
+            "executed",
+          ])
+          .optional(),
+        limit: z.number().int().min(1).max(500).default(200),
+        offset: z.number().int().min(0).default(0),
+      });
+      const args = schema.parse(rawArgs);
+      const filterOpts = {
+        folder: args.folder,
+        sender: args.sender,
+        sender_domain: args.sender_domain,
+        subject_contains: args.subject_contains,
+        status: args.status_filter as TriageStatus | undefined,
+      };
+      const totalCount = deps.repo.countCachedMessages(
+        args.account_id,
+        filterOpts
+      );
+      const msgs = deps.repo.listMessages(args.account_id, {
+        ...filterOpts,
+        limit: args.limit,
+        offset: args.offset,
+      });
+      deps.repo.logMcpActivity({
+        client_name: clientName,
+        tool_name: toolName,
+        account_id: args.account_id,
+        summary: `Listed ${msgs.length}/${totalCount} cached headers in ${args.folder}`,
+      });
+      deps.onEvent?.("mcp_activity", { toolName, clientName });
+      return {
+        total_count: totalCount,
+        returned_count: msgs.length,
+        offset: args.offset,
+        messages: msgs.map((m) => ({
+          uid: m.uid,
+          folder: m.folder,
+          sender_address: m.sender_address,
+          sender_domain: m.sender_domain,
+          subject: m.subject,
+          sent_at: m.sent_at,
+          thread_key: m.thread_key,
+          triage_status: m.triage_status,
+          decision_bucket: m.decision_bucket,
+          decision_score: m.decision_score,
+          decision_action_type: m.decision_action_type ?? null,
+          has_list_unsubscribe: m.has_list_unsubscribe,
+        })),
+      };
     }
 
     case "inspect_thread_history": {

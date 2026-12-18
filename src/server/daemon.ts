@@ -949,6 +949,28 @@ export async function startDaemon(opts?: DaemonOptions): Promise<RunningDaemon> 
           return jsonResponse({ ok: true, batch });
         }
 
+        const batchRestoreAllMatch = path.match(
+          /^\/api\/batches\/([^/]+)\/items\/restore-all$/
+        );
+        if (req.method === "POST" && batchRestoreAllMatch) {
+          const batchId = decodeURIComponent(batchRestoreAllMatch[1]!);
+          const res = repo.restoreAllExcludedInBatch(batchId);
+          if (!res.ok) {
+            return errorResponse(
+              res.error ?? "Cannot restore items in this batch.",
+              res.conflict ? 409 : 404
+            );
+          }
+          const batch = repo.getActionBatchDetail(batchId);
+          broadcast("batch_updated", { batch_id: batchId });
+          return jsonResponse({
+            ok: true,
+            restored_count: res.restored_count,
+            blocked_count: res.blocked_count,
+            batch,
+          });
+        }
+
         const batchExecuteMatch = path.match(
           /^\/api\/batches\/([^/]+)\/execute$/
         );
@@ -1046,6 +1068,7 @@ export async function startDaemon(opts?: DaemonOptions): Promise<RunningDaemon> 
             created_by: "user",
           });
           broadcast("rules_updated", { rule });
+          broadcast("batch_updated", { reason: "rule_added" });
           return jsonResponse({ ok: true, rule }, 201);
         }
 
@@ -1054,6 +1077,7 @@ export async function startDaemon(opts?: DaemonOptions): Promise<RunningDaemon> 
           const id = Number(ruleDelMatch[1]);
           const ok = repo.removeSenderRule(id, { actor: "user" });
           broadcast("rules_updated", { removed_id: id });
+          broadcast("batch_updated", { reason: "rule_removed" });
           return jsonResponse({ ok });
         }
 

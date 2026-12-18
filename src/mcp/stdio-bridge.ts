@@ -194,6 +194,35 @@ export function createBridgedMcpServer(
   );
 
   server.registerTool(
+    "list_cached_messages",
+    {
+      description:
+        "Query synced header metadata from the local SQLite cache (zero IMAP traffic) to retrieve UIDs by sender, domain, subject substring, or triage status before calling evaluate_with_decisions or stage_action_batch.",
+      inputSchema: {
+        account_id: z.string().min(1),
+        folder: z.string().default("INBOX"),
+        sender: z.string().optional(),
+        sender_domain: z.string().optional(),
+        subject_contains: z.string().optional(),
+        status_filter: z
+          .enum([
+            "unprocessed",
+            "clustered",
+            "scored",
+            "staged",
+            "whitelisted",
+            "kept",
+            "executed",
+          ])
+          .optional(),
+        limit: z.number().int().min(1).max(500).default(200),
+        offset: z.number().int().min(0).default(0),
+      },
+    },
+    async (args) => callDaemon("list_cached_messages", args)
+  );
+
+  server.registerTool(
     "inspect_thread_history",
     {
       description:
