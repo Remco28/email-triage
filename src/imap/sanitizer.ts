@@ -84,19 +84,25 @@ export function sanitizeHtmlForPreview(rawHtml: string): {
   let blockedImageCount = 0;
 
   // 1. Strip dangerous, active, stylesheet, and alternate network-bearing elements
-  let safe = rawHtml
-    .replace(/<!--[\s\S]*?-->/g, "")
-    .replace(/<script\b[^>]*>[\s\S]*?<\/script\s*>/gi, "")
-    .replace(/<style\b[^>]*>[\s\S]*?<\/style\s*>/gi, "")
-    .replace(/<head\b[^>]*>[\s\S]*?<\/head\s*>/gi, "")
-    .replace(/<iframe\b[^>]*>[\s\S]*?<\/iframe\s*>/gi, "")
-    .replace(/<object\b[^>]*>[\s\S]*?<\/object\s*>/gi, "")
-    .replace(/<embed\b[^>]*\/?>/gi, "")
-    .replace(/<form\b[^>]*>[\s\S]*?<\/form\s*>/gi, "")
-    .replace(/<svg\b[^>]*>[\s\S]*?<\/svg\s*>/gi, "")
-    .replace(/<(video|audio)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, "")
-    .replace(/<(video|audio|source|track|input|link|meta|base|title)\b[^>]*\/?>/gi, "")
-    .replace(/<\/?(html|body|picture)\b[^>]*>/gi, "");
+  // Loop up to 5 passes to prevent nested-tag reconstruction (e.g., `<met<meta>a>` -> `<meta>`).
+  let safe = rawHtml;
+  for (let pass = 0; pass < 5; pass++) {
+    const prev = safe;
+    safe = safe
+      .replace(/<!--[\s\S]*?-->/g, "")
+      .replace(/<script\b[^>]*>[\s\S]*?<\/script\s*>/gi, "")
+      .replace(/<style\b[^>]*>[\s\S]*?<\/style\s*>/gi, "")
+      .replace(/<head\b[^>]*>[\s\S]*?<\/head\s*>/gi, "")
+      .replace(/<iframe\b[^>]*>[\s\S]*?<\/iframe\s*>/gi, "")
+      .replace(/<object\b[^>]*>[\s\S]*?<\/object\s*>/gi, "")
+      .replace(/<embed\b[^>]*\/?>/gi, "")
+      .replace(/<form\b[^>]*>[\s\S]*?<\/form\s*>/gi, "")
+      .replace(/<svg\b[^>]*>[\s\S]*?<\/svg\s*>/gi, "")
+      .replace(/<(video|audio)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, "")
+      .replace(/<(video|audio|source|track|input|link|meta|base|title)\b[^>]*\/?>/gi, "")
+      .replace(/<\/?(html|body|picture)\b[^>]*>/gi, "");
+    if (safe === prev) break;
+  }
 
   // Normalize HTML parser alias `<image` to `<img`
   safe = safe.replace(/<image\b/gi, "<img");

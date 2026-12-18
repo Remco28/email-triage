@@ -22,19 +22,53 @@ export function accountSecretKey(accountId: string): string {
  * - WSL2 / headless Linux / fallback: AES-256-GCM local vault (0600 master key)
  */
 export function createSecretStore(paths: AppPaths): SecretStore {
-  if (process.env["EMAIL_TRIAGE_USE_VAULT"] === "1") {
-    return new EncryptedVaultStore(paths);
-  }
-  if (process.platform === "win32") {
+  if (process.platform === "win32" && process.env["EMAIL_TRIAGE_USE_VAULT"] !== "1") {
     return new WindowsDpapiSecretStore(paths);
   }
-  if (LinuxKeyringSecretStore.isAvailable()) {
-    return new ResilientSecretStore(
-      new LinuxKeyringSecretStore(),
-      new EncryptedVaultStore(paths)
-    );
+  const vault = new EncryptedVaultStore(paths);
+  if (process.env["EMAIL_TRIAGE_USE_VAULT"] === "1") {
+    // Even when vault mode is forced, best-effort clear any prior Linux keyring entry on delete (R2-04)
+    if (LinuxKeyringSecretStore.isAvailable()) {
+      return new VaultWithKeyringCleanupStore(vault, new LinuxKeyringSecretStore());
+    }
+    return vault;
   }
-  return new EncryptedVaultStore(paths);
+  if (LinuxKeyringSecretStore.isAvailable()) {
+    return new ResilientSecretStore(new LinuxKeyringSecretStore(), vault);
+  }
+  return vault;
+}
+
+class VaultWithKeyringCleanupStore implements SecretStore {
+  constructor(
+    private readonly vault: SecretStore,
+    private readonly keyring: SecretStore
+  ) {}
+
+  get backendName(): string {
+    return this.vault.backendName;
+  }
+
+  set(key: string, secret: string): Promise<void> {
+    return this.vault.set(key, secret);
+  }
+
+  get(key: string): Promise<string | null> {
+    return this.vault.get(key);
+  }
+
+  async delete(key: string): Promise<void> {
+    await this.vault.delete(key);
+    try {
+      await this.keyring.delete(key);
+    } catch {
+      // Best-effort cleanup of any legacy keyring entry when vault mode is forced
+    }
+  }
+
+  has(key: string): Promise<boolean> {
+    return this.vault.has(key);
+  }
 }
 
 export class ResilientSecretStore implements SecretStore {
@@ -76,27 +110,35 @@ export class ResilientSecretStore implements SecretStore {
   }
 
   /**
-   * F23c: Always attempts deletion from BOTH primary and fallback backends,
-   * even after fallback mode activated, and surfaces any incomplete cleanup error.
+   * Always attempts deletion from BOTH primary and fallback backends.
+   * When fallback mode is already active (broken/missing desktop keyring daemon) and fallback
+   * deletion succeeds, warns rather than permanently deadlocking account removal (R2-04).
    */
   async delete(key: string): Promise<void> {
-    const errors: string[] = [];
+    let primaryErr: string | null = null;
+    let fallbackErr: string | null = null;
     try {
       await this.primary.delete(key);
     } catch (err) {
-      errors.push(
-        `primary (${this.primary.backendName}): ${err instanceof Error ? err.message : String(err)}`
-      );
+      primaryErr = `primary (${this.primary.backendName}): ${err instanceof Error ? err.message : String(err)}`;
     }
     try {
       await this.fallback.delete(key);
     } catch (err) {
-      errors.push(
-        `fallback (${this.fallback.backendName}): ${err instanceof Error ? err.message : String(err)}`
-      );
+      fallbackErr = `fallback (${this.fallback.backendName}): ${err instanceof Error ? err.message : String(err)}`;
     }
-    if (errors.length > 0) {
-      throw new Error(`Incomplete credential deletion for "${key}": ${errors.join("; ")}`);
+    if (fallbackErr) {
+      const details = [primaryErr, fallbackErr].filter(Boolean).join("; ");
+      throw new Error(`Incomplete credential deletion for "${key}": ${details}`);
+    }
+    if (primaryErr) {
+      if (this.useFallback) {
+        console.warn(
+          `[email-triage] Primary secret backend unavailable during delete("${key}"); fallback vault entry was removed (${primaryErr}).`
+        );
+        return;
+      }
+      throw new Error(`Incomplete credential deletion for "${key}": ${primaryErr}`);
     }
   }
 

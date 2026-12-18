@@ -427,6 +427,30 @@ export class TriageRepository {
     return staleUids.length;
   }
 
+  /**
+   * R2-01: Verifies that every UID returned by an unfiltered IMAP SEARCH actually exists in
+   * SQLite for `(accountId, folder, uidvalidity)` before marking full sync complete.
+   */
+  hasAllFolderUidsSynced(
+    accountId: string,
+    folder: string,
+    uidvalidity: number,
+    allLiveUids: number[]
+  ): boolean {
+    if (allLiveUids.length === 0) return true;
+    const rows = this.db
+      .query(
+        "SELECT uid FROM messages WHERE account_id = ? AND folder = ? AND uidvalidity = ?"
+      )
+      .all(accountId, folder, uidvalidity) as Array<{ uid: number }>;
+    if (rows.length < allLiveUids.length) return false;
+    const synced = new Set(rows.map((r) => r.uid));
+    for (const u of allLiveUids) {
+      if (!synced.has(u)) return false;
+    }
+    return true;
+  }
+
   // ---------- Messages & Thread Reconstruction ----------
 
   upsertMessages(
@@ -698,6 +722,7 @@ export class TriageRepository {
     score: number;
     tier: DecisionTier;
     bucket: DecisionBucket;
+    action_type?: ActionType | null;
     reason: string;
     protected_reason?: string | null;
     status?: TriageStatus;
@@ -706,6 +731,7 @@ export class TriageRepository {
       input.score,
       input.tier,
       input.bucket,
+      input.action_type ?? null,
       input.reason,
       input.protected_reason ?? null,
       input.status ?? "scored",
@@ -725,6 +751,7 @@ export class TriageRepository {
           decision_score = ?,
           decision_tier = ?,
           decision_bucket = ?,
+          decision_action_type = ?,
           decision_reason = ?,
           protected_reason = COALESCE(?, protected_reason),
           triage_status = CASE WHEN triage_status = 'kept' THEN 'kept' ELSE COALESCE(?, triage_status) END,
@@ -766,6 +793,8 @@ export class TriageRepository {
         (r["decision_tier"] as DecisionTier | null) ?? null,
       decision_bucket:
         (r["decision_bucket"] as DecisionBucket | null) ?? null,
+      decision_action_type:
+        (r["decision_action_type"] as ActionType | null) ?? null,
       decision_reason: (r["decision_reason"] as string | null) ?? null,
       protected_reason: (r["protected_reason"] as string | null) ?? null,
       staged_at: (r["staged_at"] as string | null) ?? null,
@@ -1369,16 +1398,17 @@ export class TriageRepository {
     let skippedAlreadyStaged = 0;
     let skippedMissing = 0;
 
-    // Collect currently active staged/in-flight items across pending or executing batches
+    // Collect currently active staged/in-flight/uncertain items across open or interrupted batches (R2-06)
     const activeRows = this.db
       .query(
         `SELECT bi.folder, bi.uid, bi.uidvalidity, bi.gm_msgid
          FROM action_batch_items bi
          JOIN action_batches b ON b.id = bi.batch_id
          WHERE bi.account_id = ?
-           AND b.status IN ('pending', 'executing')
-           AND bi.excluded = 0
-           AND bi.execution_state IN ('pending', 'in_flight')`
+           AND (
+             (b.status IN ('pending', 'executing') AND bi.excluded = 0 AND bi.execution_state IN ('pending', 'in_flight'))
+             OR (b.status IN ('executed', 'undoing') AND bi.execution_state IN ('in_flight', 'uncertain'))
+           )`
       )
       .all(input.account_id) as Array<{
       folder: string;
@@ -1493,19 +1523,31 @@ export class TriageRepository {
         continue;
       }
 
-      // Provenance invariant (F16): Tier 1 status & score ONLY come from daemon-recorded
-      // Decisions evaluations with bucket='high_certainty'; otherwise force 'tier2_agent'!
+      // Provenance invariant (F16, R2-19): Tier 1 status & score ONLY come from daemon-recorded
+      // Decisions evaluations with bucket='high_certainty', score >= 0.7, and matching intended_action (if set).
+      // Also attach daemon rubric provenance so the human reviewer sees which rubric produced the score.
       let effectiveTier: DecisionTier = "tier2_agent";
       let effectiveConfidence = Math.max(0, Math.min(1, item.confidence));
+      let effectiveReason = item.reason;
+      const actionMatches =
+        !msg.decision_action_type ||
+        msg.decision_action_type === input.action_type;
       if (
         msg.decision_tier === "tier1_decisions" &&
         msg.decision_bucket === "high_certainty" &&
-        msg.decision_score !== null
+        msg.decision_score !== null &&
+        msg.decision_score >= 0.7 &&
+        actionMatches
       ) {
         effectiveTier = "tier1_decisions";
         effectiveConfidence = Math.max(0, Math.min(1, msg.decision_score));
+        if (msg.decision_reason && !effectiveReason.includes(msg.decision_reason)) {
+          effectiveReason = `${effectiveReason} [${msg.decision_reason}]`;
+        }
       } else if (item.tier === "rule" && msg.decision_tier === "rule") {
         effectiveTier = "rule";
+      } else if (msg.decision_bucket === "protect") {
+        effectiveReason = `[Decisions flagged KEEP] ${effectiveReason}`;
       }
 
       activeByUid.add(uidKey);
@@ -1516,7 +1558,7 @@ export class TriageRepository {
         confidence: effectiveConfidence,
         tier: effectiveTier,
         category: item.category ?? "",
-        reason: item.reason,
+        reason: effectiveReason,
       });
     }
 
@@ -1895,11 +1937,23 @@ export class TriageRepository {
 
   finalizeBatchExecution(batchId: string): void {
     const ts = nowIso();
-    this.db
-      .query(
-        "UPDATE action_batches SET status = 'executed', executed_at = COALESCE(executed_at, ?) WHERE id = ?"
-      )
-      .run(ts, batchId);
+    const tx = this.db.transaction(() => {
+      // Mark any unattempted non-excluded pending items as failed so they are not stranded in an executed batch (R2-12c)
+      this.db
+        .query(
+          `UPDATE action_batch_items
+           SET execution_state = 'failed',
+               last_error = COALESCE(last_error, 'Not attempted after earlier chunk failure or interruption')
+           WHERE batch_id = ? AND excluded = 0 AND execution_state = 'pending'`
+        )
+        .run(batchId);
+      this.db
+        .query(
+          "UPDATE action_batches SET status = 'executed', executed_at = COALESCE(executed_at, ?) WHERE id = ?"
+        )
+        .run(ts, batchId);
+    });
+    tx();
   }
 
   recordUndoItemResults(
@@ -1994,6 +2048,14 @@ export class TriageRepository {
           .get(b.id) as { cnt: number };
 
         if (touched.cnt > 0) {
+          this.db
+            .query(
+              `UPDATE action_batch_items
+               SET execution_state = 'failed',
+                   last_error = COALESCE(last_error, 'Not attempted before daemon shutdown/crash')
+               WHERE batch_id = ? AND excluded = 0 AND execution_state = 'pending'`
+            )
+            .run(b.id);
           this.db
             .query(
               "UPDATE action_batches SET status = 'executed', executed_at = COALESCE(executed_at, ?) WHERE id = ?"

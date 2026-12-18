@@ -38,11 +38,18 @@ if (-not $NoStartMenu) {
   $StartMenuDir = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs"
   $ShortcutPath = Join-Path $StartMenuDir "Email Triage.lnk"
   $WshShell = New-Object -ComObject WScript.Shell
+  $ShortcutMarker = "managed-by: email-triage"
+  if ((Test-Path $ShortcutPath) -and (-not $Force)) {
+    $Existing = $WshShell.CreateShortcut($ShortcutPath)
+    if (-not ($Existing.Description -and $Existing.Description.Contains($ShortcutMarker))) {
+      throw "Refusing to overwrite unmanaged Start Menu shortcut: $ShortcutPath (pass -Force to override)"
+    }
+  }
   $Shortcut = $WshShell.CreateShortcut($ShortcutPath)
   $Shortcut.TargetPath = "powershell.exe"
   $Shortcut.Arguments = "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$RepoRoot\scripts\tray-windows.ps1`""
   $Shortcut.WorkingDirectory = $RepoRoot
-  $Shortcut.Description = "Email Triage — Agent-Operated, Human-Approved Inbox Cleanup"
+  $Shortcut.Description = "Email Triage — Agent-Operated, Human-Approved Inbox Cleanup ($ShortcutMarker)"
   $Shortcut.Save()
   $CreatedFiles += $ShortcutPath
 }

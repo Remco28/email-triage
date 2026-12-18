@@ -1378,7 +1378,9 @@ describe("Safety Regressions: Preview CSP, Sanitizer, Bounded Fetch, Vault & Ins
       await expect(vault.set("k2", "secret2")).rejects.toThrow(/invalid JSON/i);
       expect(readFileSync(paths.vaultPath, "utf8")).toBe("{broken json");
 
-      // ResilientSecretStore.delete attempts BOTH backends even after fallback activated
+      // ResilientSecretStore.delete:
+      // (a) When primary was active (useFallback=false) and fails -> throws Incomplete credential deletion
+      // (b) When fallback mode is active (broken keyring) and fallback delete succeeds -> succeeds without deadlocking account removal (R2-04)
       let primaryDeleteCalls = 0;
       let fallbackDeleteCalls = 0;
       const primary: SecretStore = {
@@ -1410,13 +1412,18 @@ describe("Safety Regressions: Preview CSP, Sanitizer, Bounded Fetch, Vault & Ins
           return false;
         },
       };
-      const resilient = new ResilientSecretStore(primary, fallback);
-      await resilient.set("a", "b"); // triggers fallback mode
-      await expect(resilient.delete("a")).rejects.toThrow(
+      const resilientActivePrimary = new ResilientSecretStore(primary, fallback);
+      await expect(resilientActivePrimary.delete("a")).rejects.toThrow(
         /Incomplete credential deletion/i
       );
       expect(primaryDeleteCalls).toBe(1);
       expect(fallbackDeleteCalls).toBe(1);
+
+      const resilientFallback = new ResilientSecretStore(primary, fallback);
+      await resilientFallback.set("a", "b"); // triggers fallback mode
+      await resilientFallback.delete("a"); // succeeds with warning so account removal isn't deadlocked
+      expect(primaryDeleteCalls).toBe(2);
+      expect(fallbackDeleteCalls).toBe(2);
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
     }
@@ -1474,6 +1481,246 @@ describe("Safety Regressions: Preview CSP, Sanitizer, Bounded Fetch, Vault & Ins
       expect(ledger2.files).toContain(extraArtifact);
       expect(ledger2.files).toContain(wrapperPath);
     } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("Round 2 regressions: Sent cursor-skip blocked, second daemon cannot clobber live token/batches, nested sanitizer tags, boolean confidence, intended_action binding, live \\Answered, uncertain Undo & dedup, generic label Undo safety, tray no-clipboard", async () => {
+    // R2-05: Windows tray must NOT copy unlock code to clipboard
+    const trayPs1 = readFileSync(
+      join(import.meta.dir, "..", "scripts", "tray-windows.ps1"),
+      "utf8"
+    );
+    expect(trayPs1).not.toContain("Clipboard");
+
+    // R2-13: Nested tag reconstruction blocked in sanitizer
+    const nested = sanitizeHtmlForPreview(
+      `<met<meta>a http-equiv="refresh" content="0;url=https://evil.example/x"><lin<link>k rel="dns-prefetch" href="//evil.example">`
+    );
+    expect(nested.html).not.toMatch(/<(meta|link)\b/i);
+
+    // R2-02: Second daemon failing to bind same port must NOT overwrite live daemon.token or mutate active batches
+    const tmpDir = makeTempDir("email-triage-r2-");
+    const srv = new MockImapServer("r2@example.com", "pw", {
+      capabilities: ["IMAP4rev1", "UIDPLUS", "MOVE", "SPECIAL-USE"],
+      createDefaultGmailFolders: false,
+    });
+    srv.ensureMailbox("Trash", "\\Trash");
+    srv.ensureMailbox("Sent", "\\Sent");
+    srv.ensureMailbox("Receipts");
+    for (let i = 1; i <= 3; i++) {
+      srv.addEmail("Sent", {
+        flags: ["\\Seen"],
+        from: "r2@example.com",
+        to: ["bob@example.com"],
+        subject: `Sent #${i}`,
+        date: "Thu, 11 Dec 2026 08:00:00 +0000",
+        messageId: `<sent-${i}@example.com>`,
+        textBody: "Reply",
+      });
+    }
+    srv.addEmail("INBOX", {
+      flags: [],
+      from: "ads@shop.example",
+      to: ["r2@example.com"],
+      subject: "Live answered test",
+      date: "Thu, 11 Dec 2026 09:00:00 +0000",
+      messageId: "<ans-1@shop.example>",
+      textBody: "Hi",
+    });
+    srv.addEmail("INBOX", {
+      flags: [],
+      from: "billing@shop.example",
+      to: ["r2@example.com"],
+      subject: "Generic label undo safety",
+      date: "Thu, 11 Dec 2026 09:05:00 +0000",
+      messageId: "<lbl-2@shop.example>",
+      textBody: "Copy test",
+    });
+    await srv.start();
+
+    const daemon = await startDaemon({
+      port: 0,
+      dataDir: join(tmpDir, "data"),
+      secrets: new MemorySecretStore(),
+      rejectUnauthorizedTls: false,
+      allowInsecureLocalImapTest: true,
+      unlockThrottleMs: 10,
+    });
+
+    try {
+      const origTokenOnDisk = readFileSync(daemon.paths.tokenPath, "utf8").trim();
+      await expect(
+        startDaemon({
+          port: daemon.port,
+          dataDir: join(tmpDir, "data"),
+          secrets: new MemorySecretStore(),
+        })
+      ).rejects.toThrow();
+      // Live daemon token on disk MUST remain untouched!
+      expect(readFileSync(daemon.paths.tokenPath, "utf8").trim()).toBe(
+        origTokenOnDisk
+      );
+
+      // R2-01: Sent cursor skip (batch_size=1 then cursor_uid=999999) must NOT mark Sent complete!
+      const acct = daemon.repo.createAccount({
+        id: "acct-r2",
+        label: "R2",
+        provider_kind: "generic",
+        username: "r2@example.com",
+        imap_host: "127.0.0.1",
+        imap_port: srv.port,
+        use_tls: false,
+        auth_type: "app_password",
+        secret_ref: accountSecretKey("acct-r2"),
+        trash_folder: "Trash",
+        sent_folder: "Sent",
+      });
+      await daemon.secrets.set(acct.secret_ref, "pw");
+      await daemon.imap.syncHeadersBatch(acct.id, "Sent", {
+        cursor_uid: null,
+        batch_size: 1,
+      });
+      await daemon.imap.syncHeadersBatch(acct.id, "Sent", {
+        cursor_uid: 999999,
+        batch_size: 500,
+      });
+      expect(daemon.repo.getSentSyncStatus(acct.id).verified).toBe(false);
+
+      // Properly sync all Sent messages -> now verified
+      await daemon.imap.syncHeadersBatch(acct.id, "Sent", {
+        cursor_uid: null,
+        batch_size: 500,
+      });
+      expect(daemon.repo.getSentSyncStatus(acct.id).verified).toBe(true);
+      await daemon.imap.syncHeadersBatch(acct.id, "INBOX");
+
+      // R2-15 & R2-19: Boolean confidence `true` must escalate; intended_action mismatch demotes Tier 1 -> Tier 2
+      await daemon.secrets.set(GEMINI_API_KEY_SECRET, "fake-key");
+      const decRunner = new DecisionsRunner(
+        daemon.repo,
+        daemon.secrets,
+        async (_url, init) => {
+          const body = JSON.parse(String(init?.body ?? "{}")) as {
+            contents?: Array<{ parts?: Array<{ text?: string }> }>;
+          };
+          const text = body.contents?.[0]?.parts?.[0]?.text ?? "";
+          if (text.includes("Live answered test")) {
+            return new Response(
+              JSON.stringify({
+                decisions: [{ id: "q1", answer: "yes", confidence: true }],
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } }
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              decisions: [{ id: "q1", answer: "yes", confidence: 0.96 }],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          );
+        }
+      );
+      const evalR2 = await decRunner.evaluateBatch({
+        account_id: acct.id,
+        folder: "INBOX",
+        uids: [1, 2],
+        rubric: {
+          name: "Archive-only rubric",
+          goal: "Find archive candidates",
+          intended_action: "archive",
+          questions: [
+            { id: "q1", type: "noul", instructions: "Archive?", act_on: ["yes"] },
+          ],
+          high_certainty_threshold: 0.85,
+        },
+      });
+      expect(evalR2.escalate_tier2_uids).toContain(1); // boolean confidence rejected!
+      expect(evalR2.high_certainty_uids).toContain(2);
+
+      // Staging UID 2 for TRASH when rubric intended ARCHIVE must demote to tier2_agent
+      const mismatchBatch = daemon.repo.stageActionBatch({
+        account_id: acct.id,
+        title: "Action mismatch",
+        action_type: "trash",
+        summary_reason: "Test",
+        items: [{ uid: 2, confidence: 0.99, tier: "tier1_decisions", reason: "Try spoof" }],
+        require_sent_sync: true,
+      });
+      expect(mismatchBatch.batch.items[0]!.tier).toBe("tier2_agent");
+      daemon.repo.markBatchDismissed(mismatchBatch.batch.id);
+
+      // R2-07: Live IMAP \Answered flag added AFTER staging skips UID 1 at Trash execute time
+      const ansBatch = daemon.repo.stageActionBatch({
+        account_id: acct.id,
+        title: "Trash live answered",
+        action_type: "trash",
+        summary_reason: "Test live answered",
+        items: [{ uid: 1, confidence: 0.95, reason: "Promo" }],
+        require_sent_sync: true,
+      });
+      srv.mailboxes.get("INBOX")!.messages.find((m) => m.uid === 1)!.flags.push("\\Answered");
+      const ansExec = await daemon.imap.executeActionBatch(ansBatch.batch.id);
+      expect(ansExec.skipped_count).toBe(1);
+      expect(ansExec.executed_count).toBe(0);
+      expect(srv.mailboxes.get("INBOX")!.messages.some((m) => m.uid === 1)).toBe(true);
+
+      // R2-10: Generic IMAP label Undo moves copy back instead of expunging when original was deleted externally
+      const lblBatch = daemon.repo.stageActionBatch({
+        account_id: acct.id,
+        title: "Label copy",
+        action_type: "label",
+        target_label: "Receipts",
+        summary_reason: "Label",
+        items: [{ uid: 2, confidence: 0.95, reason: "Receipt" }],
+      });
+      const lblExec = await daemon.imap.executeActionBatch(lblBatch.batch.id);
+      expect(lblExec.executed_count).toBe(1);
+      // Externally delete original from INBOX
+      srv.mailboxes.get("INBOX")!.messages = srv.mailboxes
+        .get("INBOX")!
+        .messages.filter((m) => m.uid !== 2);
+      const lblUndo = await daemon.imap.undoActionBatch(lblBatch.batch.id);
+      expect(lblUndo.restored_count).toBe(1);
+      // Original message was rescued back to INBOX instead of permanently expunged!
+      expect(
+        srv.mailboxes
+          .get("INBOX")!
+          .messages.some((m) => m.messageId === "<lbl-2@shop.example>")
+      ).toBe(true);
+
+      // R2-06: `uncertain` items cannot be re-staged AND can be reconciled/undone cleanly
+      const uncBatch = daemon.repo.stageActionBatch({
+        account_id: acct.id,
+        title: "Uncertain test",
+        action_type: "trash",
+        summary_reason: "Crash",
+        items: [{ uid: 1, confidence: 0.95, reason: "Test" }],
+        require_sent_sync: true,
+      });
+      expect(daemon.repo.claimBatchForExecution(uncBatch.batch.id)).toBe(true);
+      daemon.repo.markItemsInFlight(uncBatch.batch.id, [{ folder: "INBOX", uid: 1 }]);
+      daemon.repo.reconcileInterruptedBatchesOnStartup();
+      // Cannot re-stage uncertain UID 1!
+      const dupUnc = daemon.repo.stageActionBatch({
+        account_id: acct.id,
+        title: "Dup uncertain",
+        action_type: "trash",
+        summary_reason: "Dup",
+        items: [{ uid: 1, confidence: 0.95, reason: "Dup" }],
+        require_sent_sync: true,
+      });
+      expect(dupUnc.staged_count).toBe(0);
+      expect(dupUnc.skipped_already_staged_count).toBe(1);
+      // Undo reconciles uncertain UID 1 (still in INBOX) cleanly to `undone`!
+      const uncUndo = await daemon.imap.undoActionBatch(uncBatch.batch.id);
+      expect(uncUndo.restored_count).toBe(1);
+      expect(daemon.repo.getActionBatchDetail(uncBatch.batch.id)?.status).toBe(
+        "undone"
+      );
+    } finally {
+      await daemon.stop();
+      await srv.stop();
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });

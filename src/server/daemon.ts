@@ -200,30 +200,16 @@ export async function startDaemon(opts?: DaemonOptions): Promise<RunningDaemon> 
   const paths = resolveAppPaths(opts?.dataDir);
   ensureAppDirs(paths);
 
-  const db = openDatabase(paths.dbPath);
-  const repo = new TriageRepository(db);
-  // Startup crash reconciliation: convert any interrupted executing/undoing batches safely
-  repo.reconcileInterruptedBatchesOnStartup();
-
-  const secrets = opts?.secrets ?? createSecretStore(paths);
-  const imap =
-    opts?.imapEngine ??
-    new ImapEngine(repo, secrets, {
-      rejectUnauthorized: opts?.rejectUnauthorizedTls ?? true,
-      allowInsecureLocalTest: opts?.allowInsecureLocalImapTest ?? false,
-    });
-  const decisions = new DecisionsRunner(
-    repo,
-    secrets,
-    opts?.decisionsFetch ?? fetch
-  );
+  const requestedPort = opts?.port ?? 4820;
+  let actualPort = requestedPort;
+  let ready = false;
+  let draining = false;
+  let stopping = false;
 
   // Separate credentials:
-  // 1. mcpToken: stage-only agent credential written 0600 to daemon.token
+  // 1. mcpToken: stage-only agent credential written 0600 to daemon.token AFTER port bind (R2-02)
   // 2. uiUnlockCode: human-only startup code kept ONLY in RAM (never written to disk)
   const mcpToken = randomBytes(32).toString("hex");
-  atomicWriteFile(paths.tokenPath, `${mcpToken}\n`, 0o600);
-
   const rawUnlockCode = opts?.uiUnlockCode
     ? normalizeUnlockCode(opts.uiUnlockCode)
     : randomBytes(4).toString("hex").toUpperCase();
@@ -232,12 +218,36 @@ export async function startDaemon(opts?: DaemonOptions): Promise<RunningDaemon> 
 
   // In-memory human browser sessions (origin+port-scoped via Bearer header, never cookies!)
   const humanSessions = new Map<string, HumanSession>();
+  const deletingAccounts = new Set<string>();
   let unlockAttemptChain: Promise<void> = Promise.resolve();
+  let pendingUnlockAttempts = 0;
 
   const sseClients = new Set<ReadableStreamDefaultController<Uint8Array>>();
   const encoder = new TextEncoder();
 
+  const pruneExpiredSessions = () => {
+    const now = Date.now();
+    for (const [token, sess] of humanSessions) {
+      if (
+        now - sess.lastUsed > SESSION_IDLE_MS ||
+        now - sess.createdAt > SESSION_MAX_MS
+      ) {
+        for (const ctrl of sess.sseControllers) {
+          try {
+            ctrl.close();
+          } catch {
+            // ignore
+          }
+          sseClients.delete(ctrl);
+        }
+        humanSessions.delete(token);
+      }
+    }
+  };
+
   const broadcast = (event: string, payload: unknown) => {
+    // R2-14a: Prune expired sessions and close their SSE streams before broadcasting
+    pruneExpiredSessions();
     const chunk = encoder.encode(
       `event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`
     );
@@ -249,11 +259,6 @@ export async function startDaemon(opts?: DaemonOptions): Promise<RunningDaemon> 
       }
     }
   };
-
-  const janitor = new EphemeralJanitor(repo, 15 * 60_000, (purged) => {
-    broadcast("cache_purged", { purged_rows: purged });
-  });
-  janitor.start();
 
   const validateHumanSession = (token: string | null): HumanSession | null => {
     if (!token) return null;
@@ -284,14 +289,19 @@ export async function startDaemon(opts?: DaemonOptions): Promise<RunningDaemon> 
     return bearer !== null && safeEqualString(bearer, mcpToken);
   };
 
-  const requestedPort = opts?.port ?? 4820;
-  let actualPort = requestedPort;
-  let stopping = false;
+  // Late-initialized resources (populated strictly AFTER Bun.serve binds the port, R2-02)
+  let db!: ReturnType<typeof openDatabase>;
+  let repo!: TriageRepository;
+  let secrets!: SecretStore;
+  let imap!: ImapEngineInterface;
+  let decisions!: DecisionsRunner;
+  let janitor!: EphemeralJanitor;
 
   const stopFn = async () => {
     if (stopping) return;
     stopping = true;
-    janitor.stop();
+    draining = true;
+    janitor?.stop();
     for (const ctrl of sseClients) {
       try {
         ctrl.close();
@@ -301,13 +311,22 @@ export async function startDaemon(opts?: DaemonOptions): Promise<RunningDaemon> 
     }
     sseClients.clear();
     humanSessions.clear();
-    server.stop(true);
-    await imap.closeAll();
-    db.close();
+    // R2-09a: Drain all active IMAP operations BEFORE closing HTTP & DB so uninstallers
+    // see 503 draining until IMAP mutations have completely finished and persisted!
     try {
-      if (existsSync(paths.tokenPath)) unlinkSync(paths.tokenPath);
-    } catch {
-      // ignore
+      await imap?.closeAll();
+    } finally {
+      server.stop(true);
+      try {
+        db?.close();
+      } catch {
+        // ignore
+      }
+      try {
+        if (existsSync(paths.tokenPath)) unlinkSync(paths.tokenPath);
+      } catch {
+        // ignore
+      }
     }
   };
 
@@ -318,6 +337,19 @@ export async function startDaemon(opts?: DaemonOptions): Promise<RunningDaemon> 
     async fetch(req) {
       const url = new URL(req.url);
       const path = url.pathname;
+
+      if (draining) {
+        return jsonResponse(
+          { ok: false, draining: true, error: "Daemon is draining active operations." },
+          503
+        );
+      }
+      if (!ready) {
+        return jsonResponse(
+          { ok: false, starting: true, error: "Daemon is starting up." },
+          503
+        );
+      }
 
       // 1. Strict loopback Host validation on every request (F26a-1, F26a-2)
       if (!isLoopbackHost(req.headers.get("host"), actualPort)) {
@@ -437,19 +469,35 @@ export async function startDaemon(opts?: DaemonOptions): Promise<RunningDaemon> 
           };
           const supplied = normalizeUnlockCode(String(body.code ?? ""));
 
+          // R2-23b: Bound pending unlock throttle queue depth to avoid unbounded stalling
+          if (pendingUnlockAttempts >= 10) {
+            return errorResponse(
+              "Too many concurrent unlock attempts. Wait a moment and try again.",
+              429
+            );
+          }
+
           // Serialize unlock attempts with a fixed failure throttle (no global lockout DoS!)
+          pendingUnlockAttempts++;
           let matched = false;
-          const attempt = unlockAttemptChain.then(async () => {
-            if (supplied.length === rawUnlockCode.length && safeEqualString(supplied, rawUnlockCode)) {
-              matched = true;
-              return;
-            }
-            if (unlockThrottleMs > 0) {
-              await new Promise((r) => setTimeout(r, unlockThrottleMs));
-            }
-          });
-          unlockAttemptChain = attempt.catch(() => undefined);
-          await attempt;
+          try {
+            const attempt = unlockAttemptChain.then(async () => {
+              if (
+                supplied.length === rawUnlockCode.length &&
+                safeEqualString(supplied, rawUnlockCode)
+              ) {
+                matched = true;
+                return;
+              }
+              if (unlockThrottleMs > 0) {
+                await new Promise((r) => setTimeout(r, unlockThrottleMs));
+              }
+            });
+            unlockAttemptChain = attempt.catch(() => undefined);
+            await attempt;
+          } finally {
+            pendingUnlockAttempts--;
+          }
 
           if (!matched) {
             return errorResponse("Invalid unlock code.", 401);
@@ -699,17 +747,31 @@ export async function startDaemon(opts?: DaemonOptions): Promise<RunningDaemon> 
           const accountId = decodeURIComponent(acctDelMatch[1]!);
           const account = repo.getAccount(accountId);
           if (!account) return errorResponse("Account not found.", 404);
-          if (repo.hasActiveBatchForAccount(accountId)) {
+          if (
+            deletingAccounts.has(accountId) ||
+            repo.hasActiveBatchForAccount(accountId)
+          ) {
             return errorResponse(
               "Cannot remove account while a batch is executing or undoing.",
               409
             );
           }
-          await imap.closeAccount(accountId);
-          await secrets.delete(account.secret_ref);
-          repo.deleteAccount(accountId);
-          broadcast("accounts_updated", { account_id: accountId });
-          return jsonResponse({ ok: true });
+          deletingAccounts.add(accountId);
+          try {
+            await imap.closeAccount(accountId);
+            if (repo.hasActiveBatchForAccount(accountId)) {
+              return errorResponse(
+                "Cannot remove account while a batch is executing or undoing.",
+                409
+              );
+            }
+            await secrets.delete(account.secret_ref);
+            repo.deleteAccount(accountId);
+            broadcast("accounts_updated", { account_id: accountId });
+            return jsonResponse({ ok: true });
+          } finally {
+            deletingAccounts.delete(accountId);
+          }
         }
 
         // ---------- UI-Managed Google Decisions API Key ----------
@@ -796,6 +858,10 @@ export async function startDaemon(opts?: DaemonOptions): Promise<RunningDaemon> 
         );
         if (req.method === "POST" && batchExecuteMatch) {
           const batchId = decodeURIComponent(batchExecuteMatch[1]!);
+          const detail = repo.getActionBatchDetail(batchId);
+          if (detail && deletingAccounts.has(detail.account_id)) {
+            return errorResponse("Account is currently being removed.", 409);
+          }
           // Disable request idle timeout for large chunked IMAP executions (B5)
           server.timeout(req, 0);
           const result = await imap.executeActionBatch(batchId);
@@ -807,6 +873,10 @@ export async function startDaemon(opts?: DaemonOptions): Promise<RunningDaemon> 
         const batchUndoMatch = path.match(/^\/api\/batches\/([^/]+)\/undo$/);
         if (req.method === "POST" && batchUndoMatch) {
           const batchId = decodeURIComponent(batchUndoMatch[1]!);
+          const detail = repo.getActionBatchDetail(batchId);
+          if (detail && deletingAccounts.has(detail.account_id)) {
+            return errorResponse("Account is currently being removed.", 409);
+          }
           server.timeout(req, 0);
           const result = await imap.undoActionBatch(batchId);
           const updated = repo.getActionBatchDetail(batchId);
@@ -922,6 +992,42 @@ export async function startDaemon(opts?: DaemonOptions): Promise<RunningDaemon> 
   });
 
   actualPort = server.port ?? requestedPort;
+
+  // R2-02: Initialize DB, run startup crash reconciliation, and write daemon.token
+  // STRICTLY AFTER the port is bound, so a second accidental `serve` never clobbers a live daemon!
+  try {
+    db = openDatabase(paths.dbPath);
+    repo = new TriageRepository(db);
+    repo.reconcileInterruptedBatchesOnStartup();
+
+    secrets = opts?.secrets ?? createSecretStore(paths);
+    imap =
+      opts?.imapEngine ??
+      new ImapEngine(repo, secrets, {
+        rejectUnauthorized: opts?.rejectUnauthorizedTls ?? true,
+        allowInsecureLocalTest: opts?.allowInsecureLocalImapTest ?? false,
+      });
+    decisions = new DecisionsRunner(
+      repo,
+      secrets,
+      opts?.decisionsFetch ?? fetch
+    );
+    atomicWriteFile(paths.tokenPath, `${mcpToken}\n`, 0o600);
+    janitor = new EphemeralJanitor(repo, 15 * 60_000, (purged) => {
+      broadcast("cache_purged", { purged_rows: purged });
+    });
+    janitor.start();
+    ready = true;
+  } catch (err) {
+    server.stop(true);
+    try {
+      db?.close();
+    } catch {
+      // ignore
+    }
+    throw err;
+  }
+
   const hostDisplay = host === "::1" ? "[::1]" : host;
   const daemonUrl = `http://${hostDisplay}:${actualPort}`;
 

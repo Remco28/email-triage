@@ -172,10 +172,14 @@ function parseDecisionResponse(
     }
     const label = String(rawLabel).trim();
 
-    // Do not fall back to a question's numeric `score` as confidence; require explicit confidence/probability
+    // Do not fall back to a question's numeric `score` as confidence; require explicit numeric confidence/probability
     const rawConf = found["confidence"] ?? found["probability"];
     const confNum =
-      rawConf !== undefined && rawConf !== null ? Number(rawConf) : Number.NaN;
+      typeof rawConf === "number"
+        ? rawConf
+        : typeof rawConf === "string" && rawConf.trim() !== ""
+          ? Number(rawConf)
+          : Number.NaN;
     if (!Number.isFinite(confNum) || confNum < 0 || confNum > 1) {
       hasMissingOrInvalid = true;
       answers[q.id] = { label, confidence: 0 };
@@ -540,6 +544,7 @@ export class DecisionsRunner {
           score: actionScore,
           tier: "tier1_decisions",
           bucket,
+          action_type: input.rubric.intended_action ?? null,
           reason: `${input.rubric.name}: ${Object.entries(parsed.answers)
             .map(
               ([k, v]) => `${k}=${v.label} (${Math.round(v.confidence * 100)}%)`

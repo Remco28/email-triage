@@ -643,12 +643,22 @@ export class MockImapServer {
         srcBox.messages = srcBox.messages.filter((x) => !movedSet.has(x.uid));
       }
 
-      if (srcUids.length > 0) {
-        send(
-          `* OK [COPYUID ${dstBox.uidValidity} ${srcUids.join(",")} ${dstUids.join(",")}] Copied`
-        );
+      if (isMove) {
+        if (srcUids.length > 0) {
+          send(
+            `* OK [COPYUID ${dstBox.uidValidity} ${srcUids.join(",")} ${dstUids.join(",")}] Moved`
+          );
+        }
+        send(`${tag} OK MOVE completed`);
+      } else {
+        if (srcUids.length > 0) {
+          send(
+            `${tag} OK [COPYUID ${dstBox.uidValidity} ${srcUids.join(",")} ${dstUids.join(",")}] COPY completed`
+          );
+        } else {
+          send(`${tag} OK COPY completed`);
+        }
       }
-      send(`${tag} OK ${isMove ? "MOVE" : "COPY"} completed`);
       return;
     }
 

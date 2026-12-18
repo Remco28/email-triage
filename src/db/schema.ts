@@ -212,13 +212,23 @@ export function runMigrations(db: Database): void {
         ALTER TABLE action_batch_items ADD COLUMN result_uidvalidity INTEGER;
         ALTER TABLE action_batch_items ADD COLUMN dest_folder TEXT;
         ALTER TABLE action_batch_items ADD COLUMN gm_msgid TEXT;
-        ALTER TABLE action_batch_items ADD COLUMN had_target_label_before INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE action_batch_items ADD COLUMN had_target_label_before INTEGER NOT NULL DEFAULT 1;
         ALTER TABLE action_batch_items ADD COLUMN last_error TEXT;
 
         CREATE INDEX IF NOT EXISTS idx_messages_gm_msgid ON messages(account_id, gm_msgid);
         CREATE INDEX IF NOT EXISTS idx_batch_items_state ON action_batch_items(account_id, execution_state);
 
         INSERT INTO schema_migrations (version, applied_at) VALUES (2, datetime('now'));
+      `);
+    });
+    tx();
+  }
+
+  if (currentVersion < 3) {
+    const tx = db.transaction(() => {
+      db.exec(`
+        ALTER TABLE messages ADD COLUMN decision_action_type TEXT;
+        INSERT INTO schema_migrations (version, applied_at) VALUES (3, datetime('now'));
       `);
     });
     tx();

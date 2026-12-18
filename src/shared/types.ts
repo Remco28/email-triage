@@ -88,6 +88,7 @@ export interface MessageRecord {
   decision_score: number | null;
   decision_tier: DecisionTier | null;
   decision_bucket: DecisionBucket | null;
+  decision_action_type?: ActionType | null;
   decision_reason: string | null;
   protected_reason: string | null;
   staged_at: string | null;
@@ -262,6 +263,7 @@ export interface DecisionQuestion {
 export interface DecisionRubric {
   name: string;
   goal: string;
+  intended_action?: ActionType;
   questions: DecisionQuestion[];
   high_certainty_threshold?: number;
   low_certainty_threshold?: number;

@@ -404,12 +404,28 @@ async function api<T>(
   return { ...json, status: res.status };
 }
 
+let cachePurgeEpoch = 0;
+
+function purgeCachedBodiesInState(): void {
+  cachePurgeEpoch++;
+  for (const b of state.batches) {
+    for (const it of b.items) {
+      it.has_cached_body = false;
+      delete it.plain_snippet;
+      delete it.sanitized_html;
+      delete it.blocked_image_count;
+      delete it.expires_at;
+    }
+  }
+}
+
 async function refreshAll(): Promise<void> {
   if (!state.sessionToken) {
     render();
     return;
   }
 
+  const startEpoch = cachePurgeEpoch;
   const [healthRes, acctRes, batchRes, ruleRes] = await Promise.all([
     api<HealthData>("/api/health"),
     api<{ accounts: AccountInfo[] }>("/api/accounts"),
@@ -419,6 +435,11 @@ async function refreshAll(): Promise<void> {
 
   if (!state.sessionToken) {
     render();
+    return;
+  }
+
+  // R2-14b: Discard stale pre-purge responses so overlapping refreshes cannot reinsert purged previews
+  if (startEpoch !== cachePurgeEpoch) {
     return;
   }
 
@@ -1113,7 +1134,8 @@ function renderHistoryView(): string {
                     .filter(Boolean)
                     .join(", ");
                   const canUndo =
-                    b.status === "executed" && b.executed_count > 0;
+                    b.status === "executed" &&
+                    b.executed_count + b.uncertain_count > 0;
                   return `<tr>
                     <td style="white-space:nowrap;">${esc(b.executed_at ? formatRelative(b.executed_at) : "—")}</td>
                     <td style="font-weight:600;">${esc(b.title)}</td>
@@ -1774,13 +1796,18 @@ function connectEvents(): void {
       "metrics_updated",
       "settings_updated",
       "mcp_activity",
-      "cache_purged",
     ];
     for (const evt of reloadEvents) {
       es.addEventListener(evt, () => {
         void refreshAll();
       });
     }
+    es.addEventListener("cache_purged", () => {
+      // R2-14b: Immediately evict cached previews from browser memory & invalidate overlapping fetches
+      purgeCachedBodiesInState();
+      render();
+      void refreshAll();
+    });
     es.onerror = () => {
       es.close();
       eventSource = null;

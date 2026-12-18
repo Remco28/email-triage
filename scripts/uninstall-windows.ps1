@@ -8,8 +8,22 @@ $DataDir = "$env:LOCALAPPDATA\EmailTriage"
 $LedgerPath = Join-Path $DataDir "install-ledger.json"
 $TokenPath = Join-Path $DataDir "daemon.token"
 $Marker = "REM managed-by: email-triage"
+$ShortcutMarker = "managed-by: email-triage"
 
-# Gracefully stop a running daemon before removing files (F23b-1)
+function Test-DaemonReachable([int]$P) {
+  try {
+    $resp = Invoke-WebRequest -UseBasicParsing -Uri "http://127.0.0.1:$P/api/health" -TimeoutSec 1 -ErrorAction Stop
+    return $true
+  } catch {
+    if ($_.Exception.Response) {
+      # Any HTTP status (including 503 draining) means daemon is still running/draining!
+      return $true
+    }
+    return $false
+  }
+}
+
+# Gracefully stop a running daemon before removing files (F23b-1, R2-09)
 if (Test-Path $TokenPath) {
   try {
     $Token = (Get-Content -Raw $TokenPath).Trim()
@@ -17,19 +31,20 @@ if (Test-Path $TokenPath) {
       Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:$Port/api/shutdown" `
         -Headers @{ Authorization = "Bearer $Token"; "Content-Type" = "application/json" } `
         -Body "{}" -TimeoutSec 5 | Out-Null
-      for ($i = 0; $i -lt 30; $i++) {
-        Start-Sleep -Milliseconds 300
-        try {
-          Invoke-RestMethod -Uri "http://127.0.0.1:$Port/api/health" -TimeoutSec 1 | Out-Null
-        } catch {
-          break
-        }
-      }
     }
   } catch {}
+  for ($i = 0; $i -lt 60; $i++) {
+    if (-not (Test-DaemonReachable $Port)) { break }
+    Start-Sleep -Milliseconds 500
+  }
+}
+
+if ($PurgeData -and (Test-DaemonReachable $Port)) {
+  throw "Email Triage daemon is still running or draining IMAP operations on port $Port. Stop it cleanly before running with -PurgeData."
 }
 
 if (Test-Path $LedgerPath) {
+  $WshShell = New-Object -ComObject WScript.Shell
   $Ledger = Get-Content -Raw $LedgerPath | ConvertFrom-Json
   foreach ($file in $Ledger.files) {
     if (Test-Path $file) {
@@ -37,6 +52,12 @@ if (Test-Path $LedgerPath) {
         $raw = Get-Content -Raw $file -ErrorAction SilentlyContinue
         if (-not ($raw -and $raw.Contains($Marker))) {
           Write-Warning "Skipping unmanaged file: $file"
+          continue
+        }
+      } elseif ($file.EndsWith(".lnk")) {
+        $sc = $WshShell.CreateShortcut($file)
+        if (-not ($sc.Description -and $sc.Description.Contains($ShortcutMarker))) {
+          Write-Warning "Skipping unmanaged shortcut: $file"
           continue
         }
       }

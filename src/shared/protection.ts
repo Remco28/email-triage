@@ -6,9 +6,9 @@ import type {
 } from "./types.ts";
 
 export const CRITICAL_PROTECT_PATTERNS = [
-  /\b(2fa|two[- ]factor|verification code|one[- ]time (pass)?code|otp)\b/i,
-  /\b(security alert|new sign[- ]in|unusual sign[- ]in|password reset)\b/i,
-  /\b(order confirmation|order #|receipt for|invoice #|tax document|1099|w-2)\b/i,
+  /\b(2fa|two[- ]factor|verification code|security code|one[- ]time (pass)?code|otp)\b/i,
+  /\b(security alert|new sign[- ]in|unusual sign[- ]in|password reset|reset (your )?password)\b/i,
+  /\b(order confirmation|order\s*#|receipt for|invoice\s*#|tax document|1099|w-2)\b/i,
 ];
 
 const RESERVED_SYSTEM_NAMES = new Set([

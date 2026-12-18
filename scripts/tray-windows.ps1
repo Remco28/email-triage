@@ -56,9 +56,8 @@ $openItem.Add_Click({ Start-Process $Url })
 
 $codeItem = $menu.Items.Add("Show Unlock Code")
 $codeItem.Add_Click({
-  [System.Windows.Forms.Clipboard]::SetText($UnlockCode)
   [System.Windows.Forms.MessageBox]::Show(
-    "Human UI Unlock Code: $UnlockCode`r`n`r`n(Copied to your clipboard.)",
+    "Human UI Unlock Code: $UnlockCode`r`n`r`nEnter this 8-character code in the Review UI (kept in RAM only; not copied to the clipboard).",
     "Email Triage Unlock Code",
     [System.Windows.Forms.MessageBoxButtons]::OK,
     [System.Windows.Forms.MessageBoxIcon]::Information
@@ -76,7 +75,7 @@ $exitItem.Add_Click({
       $daemonProc.StandardInput.Flush()
       $daemonProc.StandardInput.Close()
     } catch {}
-    if (-not $daemonProc.WaitForExit(20000)) {
+    if (-not $daemonProc.WaitForExit(60000)) {
       try { $daemonProc.Kill() } catch {}
     }
   }

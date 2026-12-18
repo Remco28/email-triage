@@ -14,30 +14,44 @@ DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/email-triage"
 LEDGER_PATH="$CONFIG_DIR/install-ledger.json"
 TOKEN_PATH="$CONFIG_DIR/daemon.token"
 
-# Gracefully stop a running local daemon before uninstalling (F23b-1)
+# Gracefully stop a running local daemon before uninstalling (F23b-1, R2-09)
+DAEMON_STILL_RUNNING=0
 if [ -f "$TOKEN_PATH" ]; then
-  bun -e '
+  if ! bun -e '
     import { readFileSync } from "node:fs";
     const [tokenPath, port] = process.argv.slice(1);
     const token = readFileSync(tokenPath, "utf8").trim();
-    if (!token) process.exit(0);
-    try {
-      await fetch(`http://127.0.0.1:${port}/api/shutdown`, {
-        method: "POST",
-        headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
-        body: "{}",
-      });
-      // Wait briefly for daemon to drain and close DB
-      for (let i = 0; i < 20; i++) {
-        await new Promise((r) => setTimeout(r, 250));
-        try {
-          await fetch(`http://127.0.0.1:${port}/api/health`);
-        } catch {
-          break;
-        }
+    const isReachable = async () => {
+      try {
+        await fetch(`http://127.0.0.1:${port}/api/health`);
+        return true; // Any HTTP status (including 503 draining) means still active
+      } catch {
+        return false;
       }
-    } catch {}
-  ' "$TOKEN_PATH" "$PORT" || true
+    };
+    if (token) {
+      try {
+        await fetch(`http://127.0.0.1:${port}/api/shutdown`, {
+          method: "POST",
+          headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
+          body: "{}",
+        });
+      } catch {}
+    }
+    for (let i = 0; i < 60; i++) {
+      if (!(await isReachable())) process.exit(0);
+      await new Promise((r) => setTimeout(r, 500));
+    }
+    process.exit(2);
+  ' "$TOKEN_PATH" "$PORT"; then
+    DAEMON_STILL_RUNNING=1
+  fi
+fi
+
+if [ "$PURGE_DATA" -eq 1 ] && [ "$DAEMON_STILL_RUNNING" -eq 1 ]; then
+  echo "Error: Email Triage daemon is still running or draining IMAP operations on port $PORT." >&2
+  echo "Stop it cleanly before running uninstall with --purge-data." >&2
+  exit 1
 fi
 
 if [ -f "$LEDGER_PATH" ]; then

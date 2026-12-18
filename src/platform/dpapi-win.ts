@@ -60,18 +60,20 @@ export class WindowsDpapiSecretStore implements SecretStore {
     if (exitCode !== 0) {
       throw new Error(`Windows DPAPI failed (${exitCode}): ${stderr.trim()}`);
     }
-    return stdout.trim();
+    return stdout.replace(/\r?\n$/, "");
   }
 
   async set(key: string, secret: string): Promise<void> {
     const script = [
+      "[Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false);",
+      "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false);",
       "Add-Type -AssemblyName System.Security;",
       "$raw = [Console]::In.ReadToEnd();",
       "$bytes = [System.Text.Encoding]::UTF8.GetBytes($raw);",
       "$enc = [System.Security.Cryptography.ProtectedData]::Protect($bytes, $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser);",
       "[Convert]::ToBase64String($enc)",
     ].join(" ");
-    const blob = await this.runPowerShell(script, secret);
+    const blob = (await this.runPowerShell(script, secret)).trim();
     const map = this.readMap();
     map[key] = blob;
     this.writeMap(map);
@@ -82,11 +84,13 @@ export class WindowsDpapiSecretStore implements SecretStore {
     const blob = map[key];
     if (!blob) return null;
     const script = [
+      "[Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false);",
+      "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false);",
       "Add-Type -AssemblyName System.Security;",
       "$b64 = [Console]::In.ReadToEnd().Trim();",
       "$bytes = [Convert]::FromBase64String($b64);",
       "$dec = [System.Security.Cryptography.ProtectedData]::Unprotect($bytes, $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser);",
-      "[System.Text.Encoding]::UTF8.GetString($dec)",
+      "[Console]::Out.Write([System.Text.Encoding]::UTF8.GetString($dec))",
     ].join(" ");
     return await this.runPowerShell(script, blob);
   }
