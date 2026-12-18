@@ -190,6 +190,8 @@ export interface ActionBatchDetail extends ActionBatchRecord {
   unscored_count: number;
   replied_thread_count: number;
   primary_sender: string;
+  oldest_sent_at: string | null;
+  newest_sent_at: string | null;
   approval_revision: string;
   uidvalidity_verified: boolean;
   sent_sync_verified: boolean;

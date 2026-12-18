@@ -638,6 +638,27 @@ body.is-resizing .preview-iframe {
   color: var(--sel-muted);
 }
 
+.date-cell {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.date-year {
+  font-weight: 700;
+  line-height: 1.25;
+}
+
+.date-md {
+  font-size: 11.5px;
+  color: var(--muted);
+  margin-top: 1px;
+  line-height: 1.25;
+}
+
+.triage-table tbody tr.selected .date-md {
+  color: var(--sel-muted);
+}
+
 .history-detail-row td {
   background: var(--pane);
   padding: 10px 18px !important;

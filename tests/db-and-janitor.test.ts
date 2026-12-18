@@ -239,4 +239,85 @@ describe("Milestone 1: SQLite Staging Layer, Janitor & Encrypted Vault", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("batch summary and detail expose oldest_sent_at and newest_sent_at across multi-year mail", () => {
+    const dir = mkdtempSync(join(tmpdir(), "email-triage-dates-"));
+    try {
+      const db = openDatabase(join(dir, "triage.db"));
+      const repo = new TriageRepository(db);
+      const acct = repo.createAccount({
+        label: "Archive Mail",
+        provider_kind: "gmail",
+        imap_host: "imap.gmail.com",
+        imap_port: 993,
+        username: "frank@example.com",
+        secret_ref: "acct-dates",
+        trash_folder: "[Gmail]/Trash",
+        sent_folder: "[Gmail]/Sent Mail",
+      });
+
+      const dates = [
+        "2012-03-15T10:00:00.000Z",
+        "2019-07-22T14:30:00.000Z",
+        "2026-11-04T08:15:00.000Z",
+      ];
+      repo.upsertMessages(
+        dates.map((sentAt, idx) => ({
+          account_id: acct.id,
+          folder: "INBOX",
+          uid: idx + 10,
+          uidvalidity: 7,
+          gm_thrid: `t-${idx}`,
+          gm_msgid: `m-${idx}`,
+          gm_labels: ["\\Inbox"],
+          thread_key: `gmail:t-${idx}`,
+          message_id: `<msg-${idx}@promo.example>`,
+          in_reply_to: null,
+          references: [],
+          is_from_self: false,
+          sender_address: "deals@promo.example",
+          sender_domain: "promo.example",
+          to_addresses: ["frank@example.com"],
+          cc_addresses: [],
+          subject: `Old promo ${idx + 1}`,
+          sent_at: sentAt,
+          size_bytes: 1200,
+          flags: [],
+          has_list_unsubscribe: true,
+          triage_status: "unprocessed",
+          decision_score: 0.99,
+          decision_tier: "tier1_decisions",
+          decision_reason: "Promo",
+          staged_at: null,
+        }))
+      );
+
+      const staged = repo.stageActionBatch({
+        account_id: acct.id,
+        title: "Old Promos",
+        action_type: "trash",
+        summary_reason: "Bulk promos",
+        items: [
+          { uid: 10, confidence: 0.99, tier: "tier1_decisions", reason: "Promo" },
+          { uid: 11, confidence: 0.99, tier: "tier1_decisions", reason: "Promo" },
+          { uid: 12, confidence: 0.99, tier: "tier1_decisions", reason: "Promo" },
+        ],
+      });
+      expect(staged.staged_count).toBe(3);
+
+      const summaries = repo.listActionBatchSummaries(acct.id);
+      expect(summaries).toHaveLength(1);
+      expect(summaries[0]!.oldest_sent_at).toBe("2012-03-15T10:00:00.000Z");
+      expect(summaries[0]!.newest_sent_at).toBe("2026-11-04T08:15:00.000Z");
+
+      expect(staged.batch).not.toBeNull();
+      const detail = repo.getActionBatchDetail(staged.batch!.id)!;
+      expect(detail.oldest_sent_at).toBe("2012-03-15T10:00:00.000Z");
+      expect(detail.newest_sent_at).toBe("2026-11-04T08:15:00.000Z");
+
+      db.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

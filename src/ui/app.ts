@@ -96,6 +96,8 @@ interface BatchDetail {
   unscored_count: number;
   replied_thread_count: number;
   primary_sender: string;
+  oldest_sent_at?: string | null;
+  newest_sent_at?: string | null;
   approval_revision: string;
   uidvalidity_verified: boolean;
   sent_sync_verified: boolean;
@@ -373,11 +375,90 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-function formatDateShort(iso: string): string {
-  if (!iso) return "";
+function parseSentDate(iso: string | null | undefined): Date | null {
+  if (!iso) return null;
   const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return iso.slice(0, 10);
-  return d.toLocaleDateString(undefined, { month: "short", day: "2-digit" });
+  return Number.isNaN(d.getTime()) ? null : d;
+}
+
+function formatDateWithYear(iso: string): string {
+  if (!iso) return "";
+  const d = parseSentDate(iso);
+  if (!d) return iso.slice(0, 10);
+  return d.toLocaleDateString(undefined, {
+    year: "numeric",
+    month: "short",
+    day: "numeric",
+  });
+}
+
+function formatDateFull(iso: string): string {
+  if (!iso) return "";
+  const d = parseSentDate(iso);
+  if (!d) return iso.slice(0, 10);
+  return d.toLocaleString(undefined, {
+    year: "numeric",
+    month: "short",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+  });
+}
+
+function formatDateTableParts(iso: string): {
+  year: string;
+  monthDay: string;
+  full: string;
+} {
+  if (!iso) return { year: "—", monthDay: "", full: "" };
+  const d = parseSentDate(iso);
+  if (!d) {
+    const fallback = iso.slice(0, 10);
+    return { year: fallback.slice(0, 4) || "—", monthDay: fallback.slice(5), full: fallback };
+  }
+  return {
+    year: String(d.getFullYear()),
+    monthDay: d.toLocaleDateString(undefined, { month: "short", day: "numeric" }),
+    full: formatDateFull(iso),
+  };
+}
+
+function formatYearRange(
+  oldestIso: string | null | undefined,
+  newestIso: string | null | undefined
+): string {
+  const oldest = parseSentDate(oldestIso);
+  const newest = parseSentDate(newestIso);
+  if (!oldest && !newest) return "";
+  const minYear = (oldest ?? newest)!.getFullYear();
+  const maxYear = (newest ?? oldest)!.getFullYear();
+  return minYear === maxYear ? String(minYear) : `${minYear}–${maxYear}`;
+}
+
+function formatBatchActiveYearRange(batch: BatchDetail): string {
+  const active = batch.items.filter((it) => !it.excluded);
+  const pool = active.length > 0 ? active : batch.items;
+  let oldestIso: string | null = null;
+  let oldestMs = Number.POSITIVE_INFINITY;
+  let newestIso: string | null = null;
+  let newestMs = Number.NEGATIVE_INFINITY;
+  for (const it of pool) {
+    if (!it.sent_at) continue;
+    const ms = Date.parse(it.sent_at);
+    if (!Number.isFinite(ms)) continue;
+    if (ms < oldestMs) {
+      oldestMs = ms;
+      oldestIso = it.sent_at;
+    }
+    if (ms > newestMs) {
+      newestMs = ms;
+      newestIso = it.sent_at;
+    }
+  }
+  return formatYearRange(
+    oldestIso ?? batch.oldest_sent_at,
+    newestIso ?? batch.newest_sent_at
+  );
 }
 
 function formatRelative(iso: string): string {
@@ -947,7 +1028,9 @@ function getFilteredItems(batch: BatchDetail | null): BatchItem[] {
       it.subject.toLowerCase().includes(q) ||
       it.sender_address.toLowerCase().includes(q) ||
       it.reason.toLowerCase().includes(q) ||
-      it.tier.toLowerCase().includes(q)
+      it.tier.toLowerCase().includes(q) ||
+      it.sent_at.toLowerCase().includes(q) ||
+      formatDateWithYear(it.sent_at).toLowerCase().includes(q)
   );
 }
 
@@ -1113,7 +1196,7 @@ function renderPreviewPane(
       <h3 class="preview-subject">${esc(item.subject)}</h3>
       <div class="preview-meta">
         <span>From: <strong>${esc(item.sender_address)}</strong></span>
-        <span>${esc(formatDateShort(item.sent_at))} | ${esc(item.folder)} UID ${item.uid} | ${item.thread_message_count} msg thread${replyMeta}</span>
+        <span><strong>${esc(formatDateFull(item.sent_at))}</strong> · ${esc(item.folder)} UID ${item.uid} · ${item.thread_message_count} msg thread${replyMeta}</span>
       </div>
       <div class="preview-actions">
         <button class="btn btn-sm" data-exclude-item="${item.uid}" data-folder="${esc(item.folder)}" data-excluded="${item.excluded ? "0" : "1"}" type="button">
@@ -1239,6 +1322,9 @@ function renderQueueView(acct: AccountInfo | null): string {
               ? Math.round((b.high_certainty_count / b.total_count) * 100)
               : 100;
           const isRename = b.action_type === "rename_label";
+          const bYearRange = isRename
+            ? ""
+            : formatYearRange(b.oldest_sent_at, b.newest_sent_at);
           return `<button class="chunk-item${b.id === batch.id ? " active" : ""}" data-select-batch="${esc(b.id)}" type="button">
             <div class="chunk-item-top">
               <span class="chunk-title">${esc(b.title)}</span>
@@ -1246,7 +1332,7 @@ function renderQueueView(acct: AccountInfo | null): string {
             </div>
             <div class="chunk-meta">
               <span class="${actionClass(b.action_type)}">${esc(actionLabel(b))}</span>
-              <span>${isRename ? "IMAP RENAME" : `${bHigh}% AI`}</span>
+              <span>${isRename ? "IMAP RENAME" : `${bYearRange ? `${esc(bYearRange)} · ` : ""}${bHigh}% AI`}</span>
             </div>
           </button>`;
         })
@@ -1270,7 +1356,10 @@ function renderQueueView(acct: AccountInfo | null): string {
               <div class="batch-sub">${
                 batch.action_type === "rename_label"
                   ? `Whole-label rename: ${esc(batch.source_label || "?")} → ${esc(batch.target_label || "?")}`
-                  : `${esc(batch.primary_sender)} · ${batch.active_count.toLocaleString()} active${batch.excluded_count > 0 ? ` (${batch.excluded_count} excluded)` : ""}`
+                  : (() => {
+                      const yr = formatBatchActiveYearRange(batch);
+                      return `${esc(batch.primary_sender)} · ${batch.active_count.toLocaleString()} active${batch.excluded_count > 0 ? ` (${batch.excluded_count} excluded)` : ""}${yr ? ` · ${esc(yr)}` : ""}`;
+                    })()
               }</div>
             </div>
           </div>
@@ -1360,7 +1449,7 @@ function renderQueueView(acct: AccountInfo | null): string {
         </div>
       </div>`
           : `<div class="table-toolbar">
-        <input class="input-field search-input" id="tableSearch" type="search" value="${esc(state.searchQuery)}" placeholder="Filter subject, sender, or tier (J/K move, X exclude, / search)..." />
+        <input class="input-field search-input" id="tableSearch" type="search" value="${esc(state.searchQuery)}" placeholder="Filter subject, sender, year, or tier (J/K move, X exclude, / search)..." />
         ${
           state.searchQuery.trim()
             ? `<span class="warn-strong" style="font-size:12px;">Showing ${rows.length.toLocaleString()} of ${batch.total_count.toLocaleString()} — approval applies to all ${batch.active_count.toLocaleString()} active</span>
@@ -1374,7 +1463,7 @@ function renderQueueView(acct: AccountInfo | null): string {
           <thead>
             <tr>
               <th>Subject</th>
-              <th style="width:74px;">Date</th>
+              <th style="width:76px;">Date</th>
               <th style="width:128px;">Confidence</th>
               <th style="width:82px;">Action</th>
             </tr>
@@ -1396,12 +1485,16 @@ function renderQueueView(acct: AccountInfo | null): string {
                       : r.tier === "rule"
                         ? "Rule"
                         : "AI";
+                const dt = formatDateTableParts(r.sent_at);
                 return `<tr class="${isSel ? "selected " : ""}${r.excluded ? "excluded" : ""}" data-select-item-key="${esc(rKey)}">
                   <td class="subj-cell">
                     <div class="subj-line" title="${esc(r.subject)}">${esc(r.subject)}</div>
                     <div class="subj-meta">${esc(r.sender_address)} · ${esc(r.folder)}</div>
                   </td>
-                  <td style="white-space:nowrap;">${esc(formatDateShort(r.sent_at))}</td>
+                  <td class="date-cell" title="${esc(dt.full)}">
+                    <div class="date-year">${esc(dt.year)}</div>
+                    ${dt.monthDay ? `<div class="date-md">${esc(dt.monthDay)}</div>` : ""}
+                  </td>
                   <td style="white-space:nowrap;">
                     <span class="score-cell">
                       <span class="score-num${isWarn ? " warn" : ""}">${isUnscored ? "Unscored" : `${pct}%`}</span>
@@ -1758,7 +1851,7 @@ function renderHistoryView(): string {
                                   .slice(0, 100)
                                   .map(
                                     (it) => `<div class="history-issue-item">
-                                      <div><strong>UID ${it.uid}</strong> (${esc(it.execution_state)}) — ${esc(it.subject)} <span class="status-muted">(${esc(it.sender_address)})</span></div>
+                                      <div><strong>UID ${it.uid}</strong> (${esc(it.execution_state)}) — ${esc(it.subject)} <span class="status-muted">(${esc(it.sender_address)}${it.sent_at ? ` · ${esc(formatDateWithYear(it.sent_at))}` : ""})</span></div>
                                       <div class="status-muted">${esc(it.last_error || "No error detail")}</div>
                                     </div>`
                                   )

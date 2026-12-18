@@ -92,7 +92,11 @@ export function listActionBatchSummariesInDb(
 
   const senderRows = repo.db
     .query(
-      `SELECT bi.batch_id, COALESCE(m.sender_address, 'unknown') AS sender_address, COUNT(*) AS cnt
+      `SELECT bi.batch_id,
+              COALESCE(m.sender_address, 'unknown') AS sender_address,
+              COUNT(*) AS cnt,
+              MIN(NULLIF(m.sent_at, '')) AS min_sent_at,
+              MAX(NULLIF(m.sent_at, '')) AS max_sent_at
        FROM action_batch_items bi
        LEFT JOIN messages m
          ON m.account_id = bi.account_id AND m.folder = bi.folder AND m.uid = bi.uid AND m.uidvalidity = bi.uidvalidity
@@ -104,15 +108,43 @@ export function listActionBatchSummariesInDb(
     batch_id: string;
     sender_address: string;
     cnt: number;
+    min_sent_at: string | null;
+    max_sent_at: string | null;
   }>;
   const sendersByBatch = new Map<
     string,
     Array<{ sender_address: string; cnt: number }>
   >();
+  const dateRangeByBatch = new Map<
+    string,
+    { oldest: string | null; oldestMs: number; newest: string | null; newestMs: number }
+  >();
   for (const sr of senderRows) {
     const list = sendersByBatch.get(sr.batch_id) ?? [];
     list.push({ sender_address: sr.sender_address, cnt: sr.cnt });
     sendersByBatch.set(sr.batch_id, list);
+
+    const range = dateRangeByBatch.get(sr.batch_id) ?? {
+      oldest: null,
+      oldestMs: Number.POSITIVE_INFINITY,
+      newest: null,
+      newestMs: Number.NEGATIVE_INFINITY,
+    };
+    if (sr.min_sent_at) {
+      const ms = Date.parse(sr.min_sent_at);
+      if (Number.isFinite(ms) && ms < range.oldestMs) {
+        range.oldest = sr.min_sent_at;
+        range.oldestMs = ms;
+      }
+    }
+    if (sr.max_sent_at) {
+      const ms = Date.parse(sr.max_sent_at);
+      if (Number.isFinite(ms) && ms > range.newestMs) {
+        range.newest = sr.max_sent_at;
+        range.newestMs = ms;
+      }
+    }
+    dateRangeByBatch.set(sr.batch_id, range);
   }
 
   const uvMismatchRows = repo.db
@@ -232,6 +264,8 @@ export function listActionBatchSummariesInDb(
       unscored_count: unscoredCount,
       replied_thread_count: 0,
       primary_sender: primarySender,
+      oldest_sent_at: dateRangeByBatch.get(id)?.oldest ?? null,
+      newest_sent_at: dateRangeByBatch.get(id)?.newest ?? null,
       approval_revision: approvalRevision,
       uidvalidity_verified: !uvFailedBatches.has(id),
       sent_sync_verified: sentStatus.verified,
@@ -444,6 +478,24 @@ export function getActionBatchDetailInDb(
     active: activeFingerprint,
   });
 
+  let oldestSentAt: string | null = null;
+  let oldestSentMs = Number.POSITIVE_INFINITY;
+  let newestSentAt: string | null = null;
+  let newestSentMs = Number.NEGATIVE_INFINITY;
+  for (const it of items) {
+    if (!it.sent_at) continue;
+    const ms = Date.parse(it.sent_at);
+    if (!Number.isFinite(ms)) continue;
+    if (ms < oldestSentMs) {
+      oldestSentMs = ms;
+      oldestSentAt = it.sent_at;
+    }
+    if (ms > newestSentMs) {
+      newestSentMs = ms;
+      newestSentAt = it.sent_at;
+    }
+  }
+
   return {
     ...batch,
     total_count: items.length,
@@ -458,6 +510,8 @@ export function getActionBatchDetailInDb(
     unscored_count: unscoredCount,
     replied_thread_count: repliedCount,
     primary_sender: primarySender,
+    oldest_sent_at: oldestSentAt,
+    newest_sent_at: newestSentAt,
     approval_revision: approvalRevision,
     uidvalidity_verified: uidvalidityVerified,
     sent_sync_verified: sentStatus.verified,
