@@ -461,7 +461,7 @@ export class DecisionsRunner {
             msg.account_id,
             msg.sender_address
           ),
-          actionType: "evaluate",
+          actionType: input.rubric.intended_action ?? "evaluate",
           allowExpiredAuthCleanup: Boolean(input.allow_expired_auth_cleanup),
           requireInspectedBody: true,
         });
@@ -549,7 +549,7 @@ export class DecisionsRunner {
             msg.account_id,
             msg.sender_address
           ),
-          actionType: "evaluate",
+          actionType: input.rubric.intended_action ?? "evaluate",
           allowExpiredAuthCleanup: Boolean(input.allow_expired_auth_cleanup),
           requireInspectedBody: true,
         });

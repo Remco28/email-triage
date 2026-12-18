@@ -770,6 +770,72 @@ describe("Milestones 3 & 4: Decisions API Triage, Thread Protection & Live MCP S
       expect(undoRes.restored_count).toBe(2);
       expect(undoRes.failed_count).toBe(0);
 
+      // 3. Non-destructive intended_action ("archive" / "label_and_archive") MUST NOT be blocked by
+      //    Trash-only transactional/order# guardrails (even when UID 6 already has a sticky protected_reason
+      //    from an earlier Trash evaluation!), while Trash stays strictly blocked afterward!
+      const archiveEval = (await invokeMcpTool(
+        deps,
+        "evaluate_with_decisions",
+        {
+          account_id: acct.id,
+          folder: "INBOX",
+          uids: [6],
+          include_body: false,
+          rubric: {
+            name: "Archive old order confirmations",
+            goal: "Archive descriptive order and delivery emails out of INBOX",
+            intended_action: "archive",
+            high_certainty_threshold: 0.9,
+            questions: [
+              {
+                id: "is_expired_auth",
+                type: "noul",
+                instructions: "Should this order email be archived?",
+                act_on: ["yes"],
+              },
+            ],
+          },
+        },
+        "test-agent"
+      )) as { protected_uids: number[]; high_certainty_uids: number[] };
+      expect(archiveEval.protected_uids).toEqual([]);
+      expect(archiveEval.high_certainty_uids).toEqual([6]);
+
+      const archiveStage = (await invokeMcpTool(
+        deps,
+        "stage_action_batch",
+        {
+          account_id: acct.id,
+          title: "Archive Order Confirmations",
+          action_type: "archive",
+          summary_reason: "Archive old delivery/order emails",
+          uids: [6],
+        },
+        "test-agent"
+      )) as { batch_id: string | null; staged_count: number };
+      expect(archiveStage.batch_id).not.toBeNull();
+      expect(archiveStage.staged_count).toBe(1);
+      const archDetail = repo.getActionBatchDetail(archiveStage.batch_id!)!;
+      expect(archDetail.items[0]!.tier).toBe("tier1_decisions");
+      repo.markBatchDismissed(archiveStage.batch_id!);
+
+      // Trashing UID 6 afterward MUST STILL remain blocked!
+      const trashOrderAttempt = (await invokeMcpTool(
+        deps,
+        "stage_action_batch",
+        {
+          account_id: acct.id,
+          title: "Attempt Trash Order",
+          action_type: "trash",
+          summary_reason: "Should remain blocked",
+          uids: [6],
+        },
+        "test-agent"
+      )) as { batch_id: string | null; staged_count: number; skipped_protected_count: number };
+      expect(trashOrderAttempt.batch_id).toBeNull();
+      expect(trashOrderAttempt.staged_count).toBe(0);
+      expect(trashOrderAttempt.skipped_protected_count).toBe(1);
+
       db.close();
     } finally {
       await srv.stop();
