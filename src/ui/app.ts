@@ -190,6 +190,8 @@ interface AppState {
   mcpClient: McpClientKey;
   mcpCopied: boolean;
   busyBatchId: string | null;
+  confirmDismissBatchId: string | null;
+  confirmDeleteAccountId: string | null;
   toast: { text: string; undoBatchId?: string } | null;
   accountFormMsg: { type: "ok" | "error"; text: string } | null;
   apiKeyMsg: { type: "ok" | "error"; text: string } | null;
@@ -229,6 +231,8 @@ const state: AppState = {
   mcpClient: "t3",
   mcpCopied: false,
   busyBatchId: null,
+  confirmDismissBatchId: null,
+  confirmDeleteAccountId: null,
   toast: null,
   accountFormMsg: null,
   apiKeyMsg: null,
@@ -239,6 +243,40 @@ const state: AppState = {
 let eventSource: EventSource | null = null;
 let sseReconnectTimer: number | null = null;
 let lastRenderedSelectedKey: string | null = null;
+let confirmResetTimer: number | null = null;
+
+function armInlineConfirm(
+  kind: "dismiss" | "delete_account",
+  id: string
+): void {
+  if (confirmResetTimer !== null) {
+    window.clearTimeout(confirmResetTimer);
+    confirmResetTimer = null;
+  }
+  state.confirmDismissBatchId = kind === "dismiss" ? id : null;
+  state.confirmDeleteAccountId = kind === "delete_account" ? id : null;
+  confirmResetTimer = window.setTimeout(() => {
+    confirmResetTimer = null;
+    if (
+      state.confirmDismissBatchId !== null ||
+      state.confirmDeleteAccountId !== null
+    ) {
+      state.confirmDismissBatchId = null;
+      state.confirmDeleteAccountId = null;
+      render();
+    }
+  }, 5000);
+  render();
+}
+
+function clearInlineConfirm(): void {
+  if (confirmResetTimer !== null) {
+    window.clearTimeout(confirmResetTimer);
+    confirmResetTimer = null;
+  }
+  state.confirmDismissBatchId = null;
+  state.confirmDeleteAccountId = null;
+}
 
 function loadStoredPaneWidth(key: string): number | null {
   const raw = localStorage.getItem(key);
@@ -1459,7 +1497,14 @@ function renderQueueView(acct: AccountInfo | null): string {
       </div>
 
       <div class="table-wrap">
-        <table class="triage-table">
+        ${
+          batch.total_count === 0 && state.loadingBatchId !== batch.id
+            ? `<div class="empty-state" style="padding:36px 24px;">
+                <h3 style="margin:0;">This staged batch has 0 messages</h3>
+                <p style="margin:0;max-width:440px;">All candidate messages were skipped or removed before execution. Dismissing clears it from your queue without touching your mailbox.</p>
+                <button class="btn btn-solid" data-dismiss-batch="${esc(batch.id)}" data-dismiss-immediate="1" ${isBusy ? "disabled" : ""} type="button">Dismiss empty batch</button>
+              </div>`
+            : `<table class="triage-table">
           <thead>
             <tr>
               <th>Subject</th>
@@ -1510,14 +1555,17 @@ function renderQueueView(acct: AccountInfo | null): string {
               })
               .join("")}
           </tbody>
-        </table>
+        </table>`
+        }
       </div>`
       }
 
       <div class="exec-bar">
         <div style="display:flex;gap:10px;flex-wrap:wrap;">
           ${
-            batch.action_type === "rename_label"
+            batch.action_type === "rename_label" ||
+            batch.total_count === 0 ||
+            !batch.primary_sender.includes("@")
               ? ""
               : `<button class="btn btn-sm" data-whitelist-sender="${esc(batch.primary_sender.split(" (")[0])}" type="button" title="Whitelist exact sender ${esc(batch.primary_sender.split(" (")[0])}">Whitelist ${esc(batch.primary_sender.split(" (")[0])}</button>`
           }
@@ -1526,7 +1574,18 @@ function renderQueueView(acct: AccountInfo | null): string {
               ? `<button class="btn btn-sm" data-restore-all-batch="${esc(batch.id)}" ${isBusy ? "disabled" : ""} type="button">Restore all excluded (${batch.excluded_count})</button>`
               : ""
           }
-          <button class="btn btn-sm" data-dismiss-batch="${esc(batch.id)}" ${isBusy ? "disabled" : ""} type="button">Dismiss batch</button>
+          ${(() => {
+            const isEmptyNonRename =
+              batch.action_type !== "rename_label" && batch.total_count === 0;
+            const armed = state.confirmDismissBatchId === batch.id;
+            return `<button class="btn btn-sm${armed ? " btn-trash" : ""}" data-dismiss-batch="${esc(batch.id)}"${isEmptyNonRename ? ' data-dismiss-immediate="1"' : ""} ${isBusy ? "disabled" : ""} type="button">${
+              armed
+                ? "Click again to dismiss"
+                : isEmptyNonRename
+                  ? "Dismiss empty batch"
+                  : "Dismiss batch"
+            }</button>`;
+          })()}
         </div>
         <button class="btn ${batch.action_type === "trash" ? "btn-trash" : "btn-solid"}" data-execute-batch="${esc(batch.id)}" data-execute-revision="${esc(batch.approval_revision)}" ${canApprove ? "" : "disabled"} type="button" title="${esc(approveDisabledTitle)}">
           ${esc(execBtnText)}
@@ -1650,7 +1709,7 @@ function renderAccountsView(): string {
                       </div>
                       <div style="display:flex;gap:8px;">
                         <button class="btn btn-sm" data-test-account="${esc(a.id)}" type="button">Test</button>
-                        <button class="btn btn-sm" data-delete-account="${esc(a.id)}" type="button">Remove</button>
+                        <button class="btn btn-sm${state.confirmDeleteAccountId === a.id ? " btn-trash" : ""}" data-delete-account="${esc(a.id)}" type="button">${state.confirmDeleteAccountId === a.id ? "Confirm remove" : "Remove"}</button>
                       </div>
                     </div>
                     <div style="font-size:12px;color:var(--muted);">
@@ -2095,6 +2154,7 @@ document.addEventListener("click", async (ev) => {
 
   const batchBtn = target.closest<HTMLElement>("[data-select-batch]");
   if (batchBtn) {
+    clearInlineConfirm();
     const nextId = batchBtn.dataset["selectBatch"] ?? null;
     state.selectedBatchId = nextId;
     state.selectedItemKey = null;
@@ -2327,18 +2387,20 @@ document.addEventListener("click", async (ev) => {
 
   const dismissBtn = target.closest<HTMLElement>("[data-dismiss-batch]");
   if (dismissBtn) {
-    if (
-      !window.confirm(
-        "Dismiss this pending batch without changing your mailbox? (You can still see it in History.)"
-      )
-    ) {
+    const batchId = dismissBtn.dataset["dismissBatch"]!;
+    const immediate = dismissBtn.dataset["dismissImmediate"] === "1";
+    if (!immediate && state.confirmDismissBatchId !== batchId) {
+      armInlineConfirm("dismiss", batchId);
       return;
     }
-    const batchId = dismissBtn.dataset["dismissBatch"]!;
+    clearInlineConfirm();
+    state.busyBatchId = batchId;
+    render();
     const res = await api(`/api/batches/${encodeURIComponent(batchId)}/dismiss`, {
       method: "POST",
       body: "{}",
     });
+    state.busyBatchId = null;
     showToast(
       res.ok
         ? "Batch dismissed without touching your mailbox."
@@ -2389,9 +2451,11 @@ document.addEventListener("click", async (ev) => {
   const delAccBtn = target.closest<HTMLElement>("[data-delete-account]");
   if (delAccBtn) {
     const id = delAccBtn.dataset["deleteAccount"]!;
-    if (!window.confirm("Remove this account and its local staging cache?")) {
+    if (state.confirmDeleteAccountId !== id) {
+      armInlineConfirm("delete_account", id);
       return;
     }
+    clearInlineConfirm();
     const res = await api(`/api/accounts/${encodeURIComponent(id)}`, {
       method: "DELETE",
     });

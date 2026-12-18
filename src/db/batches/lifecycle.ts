@@ -310,6 +310,18 @@ export function reconcileInterruptedBatchesOnStartupInDb(db: Database): number {
       }
     }
     resetStrandedFailedStagedMessagesInDb(db, nowIso());
+    const emptyPending = db
+      .query(
+        `UPDATE action_batches
+         SET status = 'dismissed'
+         WHERE status = 'pending'
+           AND action_type <> 'rename_label'
+           AND NOT EXISTS (
+             SELECT 1 FROM action_batch_items bi WHERE bi.batch_id = action_batches.id
+           )`
+      )
+      .run();
+    reconciled += Number(emptyPending.changes ?? 0);
   });
   tx();
   return reconciled;

@@ -315,6 +315,22 @@ describe("Milestone 1: SQLite Staging Layer, Janitor & Encrypted Vault", () => {
       expect(detail.oldest_sent_at).toBe("2012-03-15T10:00:00.000Z");
       expect(detail.newest_sent_at).toBe("2026-11-04T08:15:00.000Z");
 
+      // Legacy/orphaned 0-item pending batch gets auto-dismissed on startup reconciliation,
+      // while non-empty pending batches and rename_label batches stay pending.
+      db.query(
+        `INSERT INTO action_batches
+          (id, account_id, title, action_type, source_label, target_label, summary_reason, status, created_by, created_at)
+         VALUES
+          ('legacy-empty', ?, 'Empty Archive', 'archive', NULL, NULL, 'Legacy empty batch', 'pending', 'agent', '2026-12-18T00:00:00.000Z'),
+          ('valid-rename', ?, 'Rename Nico', 'rename_label', 'Nico', 'Kids/Nico', 'Label rename', 'pending', 'agent', '2026-12-18T00:01:00.000Z')`
+      ).run(acct.id, acct.id);
+
+      const reconciled = repo.reconcileInterruptedBatchesOnStartup();
+      expect(reconciled).toBe(1);
+      expect(repo.getActionBatchDetail("legacy-empty")!.status).toBe("dismissed");
+      expect(repo.getActionBatchDetail("valid-rename")!.status).toBe("pending");
+      expect(repo.getActionBatchDetail(staged.batch!.id)!.status).toBe("pending");
+
       db.close();
     } finally {
       rmSync(dir, { recursive: true, force: true });
