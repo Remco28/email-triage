@@ -979,7 +979,9 @@ export async function startDaemon(opts?: DaemonOptions): Promise<RunningDaemon> 
               res.conflict ? 409 : 404
             );
           }
-          const batch = repo.getActionBatchDetail(batchId);
+          const batch = repo.getActionBatchDetail(batchId, {
+            includeBodies: false,
+          });
           broadcast("batch_updated", { batch_id: batchId });
           return jsonResponse({ ok: true, batch });
         }
@@ -996,7 +998,9 @@ export async function startDaemon(opts?: DaemonOptions): Promise<RunningDaemon> 
               res.conflict ? 409 : 404
             );
           }
-          const batch = repo.getActionBatchDetail(batchId);
+          const batch = repo.getActionBatchDetail(batchId, {
+            includeBodies: false,
+          });
           broadcast("batch_updated", { batch_id: batchId });
           return jsonResponse({
             ok: true,

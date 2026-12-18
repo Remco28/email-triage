@@ -438,6 +438,7 @@ export async function executeActionBatchOperation(
               executedCount += out.executed;
               skippedCount += out.skipped;
               failedCount += out.failed;
+              uncertainCount += out.uncertain;
 
               // Persist chunk immediately & purge bodies of confirmed executed messages
               ctx.repo.recordBatchItemResults(batchId, chunkResults);

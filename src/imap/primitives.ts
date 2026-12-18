@@ -261,31 +261,39 @@ export async function safeArchive(
   // confirmed in visible [Gmail]/All Mail by COPYUID that is still in the source
   // folder, run `UID STORE +FLAGS (\Deleted)` + `UID EXPUNGE` to strip the source
   // folder label (archiving cleanly while keeping the message in All Mail).
-  if (session.isGmail && moveRes.uidMap && moveRes.uidMap.size > 0) {
+  if (session.isGmail) {
+    if (!moveRes.uidMap || moveRes.uidMap.size === 0) {
+      throw new Error(
+        `Gmail archive to "${archiveFolder}" returned no COPYUID mapping; state uncertain.`
+      );
+    }
     const confirmedSrcUids = uids.filter((u) => moveRes.uidMap!.has(u));
-    if (confirmedSrcUids.length > 0) {
-      const stillPresent = await client.search(
-        { uid: confirmedSrcUids.join(",") },
+    if (confirmedSrcUids.length === 0) {
+      throw new Error(
+        `Gmail archive to "${archiveFolder}" COPYUID mapping confirmed 0 requested UIDs; state uncertain.`
+      );
+    }
+    const stillPresent = await client.search(
+      { uid: confirmedSrcUids.join(",") },
+      { uid: true }
+    );
+    if (stillPresent === false || !Array.isArray(stillPresent)) {
+      throw new Error(
+        `Gmail archive verification UID SEARCH failed in "${selectedPath || "source"}"; state uncertain.`
+      );
+    }
+    if (stillPresent.length > 0) {
+      await safeDelete(client, session, stillPresent.join(","));
+      const afterExpunge = await client.search(
+        { uid: stillPresent.join(",") },
         { uid: true }
       );
-      if (stillPresent === false || !Array.isArray(stillPresent)) {
+      if (afterExpunge === false || !Array.isArray(afterExpunge)) {
         throw new Error(
-          `Gmail archive verification UID SEARCH failed in "${selectedPath || "source"}"; state uncertain.`
+          `Gmail archive post-EXPUNGE UID SEARCH verification failed in "${selectedPath || "source"}"; state uncertain.`
         );
       }
-      if (stillPresent.length > 0) {
-        await safeDelete(client, session, stillPresent.join(","));
-        const afterExpunge = await client.search(
-          { uid: stillPresent.join(",") },
-          { uid: true }
-        );
-        if (afterExpunge === false || !Array.isArray(afterExpunge)) {
-          throw new Error(
-            `Gmail archive post-EXPUNGE UID SEARCH verification failed in "${selectedPath || "source"}"; state uncertain.`
-          );
-        }
-        for (const u of afterExpunge) stuckUids.add(u);
-      }
+      for (const u of afterExpunge) stuckUids.add(u);
     }
   }
 

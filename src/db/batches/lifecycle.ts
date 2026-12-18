@@ -515,6 +515,7 @@ export function markBatchDismissedInDb(
              SELECT 1 FROM action_batch_items bi
              WHERE bi.batch_id = ? AND bi.account_id = messages.account_id
                AND bi.folder = messages.folder AND bi.uid = messages.uid
+               AND bi.uidvalidity = messages.uidvalidity
            )`
       )
       .run(ts, batch.account_id, batchId);

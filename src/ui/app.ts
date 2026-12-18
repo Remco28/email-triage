@@ -536,12 +536,25 @@ function purgeCachedBodiesInState(): void {
   }
 }
 
+function isCachedDetailFresh(batchId: string): boolean {
+  const detail = state.batchDetails[batchId];
+  if (!detail) return false;
+  const summary = state.batches.find((b) => b.id === batchId);
+  if (!summary) return false;
+  return (
+    detail.approval_revision === summary.approval_revision &&
+    detail.status === summary.status &&
+    detail.active_count === summary.active_count &&
+    detail.excluded_count === summary.excluded_count
+  );
+}
+
 async function ensureBatchDetailLoaded(
   batchId: string,
   opts?: { force?: boolean }
 ): Promise<BatchDetail | null> {
   if (!state.sessionToken) return null;
-  if (!opts?.force && state.batchDetails[batchId]) {
+  if (!opts?.force && isCachedDetailFresh(batchId)) {
     return state.batchDetails[batchId]!;
   }
   const startEpoch = cachePurgeEpoch;
@@ -568,6 +581,102 @@ async function ensureBatchDetailLoaded(
 
 const inFlightPreviewLoads = new Set<string>();
 
+function getMatchingCurrentSelection(
+  expectedBatchId: string,
+  expectedAccountId: string,
+  expectedFolder: string,
+  expectedUid: number,
+  expectedUidValidity: number
+): { batch: BatchDetail; item: BatchItem } | null {
+  if (state.selectedBatchId !== expectedBatchId) return null;
+  const curBatch = state.batchDetails[expectedBatchId];
+  if (!curBatch) return null;
+  const expectedSelKey = `${expectedFolder}:${expectedUid}`;
+  if (state.selectedItemKey !== expectedSelKey) return null;
+  const curItem = curBatch.items.find(
+    (i) =>
+      i.account_id === expectedAccountId &&
+      i.folder === expectedFolder &&
+      i.uid === expectedUid &&
+      i.uidvalidity === expectedUidValidity
+  );
+  return curItem ? { batch: curBatch, item: curItem } : null;
+}
+
+function loadSelectedCachedPreview(): void {
+  const activeBatch = getSelectedBatch();
+  if (!activeBatch || !state.selectedItemKey) return;
+  const sel = activeBatch.items.find(
+    (i) => itemSelectionKey(i) === state.selectedItemKey
+  );
+  if (sel) void loadCachedPreviewForItem(activeBatch, sel);
+}
+
+async function fetchLivePreviewForItem(
+  batch: BatchDetail,
+  item: BatchItem
+): Promise<void> {
+  if (!state.sessionToken) return;
+  const startEpoch = cachePurgeEpoch;
+  const expectedBatchId = batch.id;
+  const expectedAccountId = item.account_id;
+  const expectedFolder = item.folder;
+  const expectedUid = item.uid;
+  const expectedUidValidity = item.uidvalidity;
+  const consentKey = itemConsentKey(item);
+
+  state.loadingPreviewKey = consentKey;
+  const preMatch = getMatchingCurrentSelection(
+    expectedBatchId,
+    expectedAccountId,
+    expectedFolder,
+    expectedUid,
+    expectedUidValidity
+  );
+  if (preMatch) updatePreviewPaneDom(preMatch.batch, preMatch.item);
+
+  const prevRes = await api<{ preview: CachedPreview | null }>(
+    "/api/messages/preview",
+    {
+      method: "POST",
+      body: JSON.stringify({
+        account_id: expectedAccountId,
+        folder: expectedFolder,
+        uid: expectedUid,
+      }),
+    }
+  );
+
+  if (state.loadingPreviewKey === consentKey) {
+    state.loadingPreviewKey = null;
+  }
+  if (startEpoch !== cachePurgeEpoch) return;
+
+  if (prevRes.ok && prevRes.preview) {
+    state.previewCache[consentKey] = prevRes.preview;
+    const liveBatch = state.batchDetails[expectedBatchId];
+    const liveItem = liveBatch?.items.find(
+      (i) =>
+        i.account_id === expectedAccountId &&
+        i.folder === expectedFolder &&
+        i.uid === expectedUid &&
+        i.uidvalidity === expectedUidValidity
+    );
+    if (liveItem) liveItem.has_cached_body = true;
+  }
+
+  const postMatch = getMatchingCurrentSelection(
+    expectedBatchId,
+    expectedAccountId,
+    expectedFolder,
+    expectedUid,
+    expectedUidValidity
+  );
+  if (postMatch) {
+    updatePreviewPaneDom(postMatch.batch, postMatch.item);
+  }
+}
+
 async function loadCachedPreviewForItem(
   batch: BatchDetail,
   item: BatchItem
@@ -577,12 +686,17 @@ async function loadCachedPreviewForItem(
   if (inFlightPreviewLoads.has(consentKey)) return;
   inFlightPreviewLoads.add(consentKey);
   const startEpoch = cachePurgeEpoch;
+  const expectedBatchId = batch.id;
+  const expectedAccountId = item.account_id;
+  const expectedFolder = item.folder;
+  const expectedUid = item.uid;
+  const expectedUidValidity = item.uidvalidity;
   try {
     const q = new URLSearchParams({
-      account_id: item.account_id,
-      folder: item.folder,
-      uid: String(item.uid),
-      uidvalidity: String(item.uidvalidity),
+      account_id: expectedAccountId,
+      folder: expectedFolder,
+      uid: String(expectedUid),
+      uidvalidity: String(expectedUidValidity),
     });
     const res = await api<{ preview: CachedPreview | null }>(
       `/api/messages/preview?${q.toString()}`
@@ -590,14 +704,29 @@ async function loadCachedPreviewForItem(
     if (startEpoch !== cachePurgeEpoch) return;
     if (res.ok && res.preview) {
       state.previewCache[consentKey] = res.preview;
-      if (
-        state.selectedBatchId === batch.id &&
-        state.selectedItemKey === itemSelectionKey(item)
-      ) {
-        updatePreviewPaneDom(batch, item);
+      const match = getMatchingCurrentSelection(
+        expectedBatchId,
+        expectedAccountId,
+        expectedFolder,
+        expectedUid,
+        expectedUidValidity
+      );
+      if (match) {
+        updatePreviewPaneDom(match.batch, match.item);
       }
     } else if (res.ok && !res.preview) {
       item.has_cached_body = false;
+      const match = getMatchingCurrentSelection(
+        expectedBatchId,
+        expectedAccountId,
+        expectedFolder,
+        expectedUid,
+        expectedUidValidity
+      );
+      if (match) {
+        match.item.has_cached_body = false;
+        updatePreviewPaneDom(match.batch, match.item);
+      }
     }
   } finally {
     inFlightPreviewLoads.delete(consentKey);
@@ -649,12 +778,15 @@ function selectItemInPlace(
   void loadCachedPreviewForItem(batch, item);
 }
 
-async function refreshAll(): Promise<void> {
+async function refreshAll(opts?: {
+  forceActiveDetail?: boolean;
+}): Promise<void> {
   if (!state.sessionToken) {
     render();
     return;
   }
 
+  const forceActiveDetail = opts?.forceActiveDetail ?? true;
   const startEpoch = cachePurgeEpoch;
   const [healthRes, acctRes, batchRes, ruleRes] = await Promise.all([
     api<HealthData>("/api/health"),
@@ -685,28 +817,46 @@ async function refreshAll(): Promise<void> {
   }
   if (batchRes.ok) {
     state.batches = batchRes.batches;
-    // Prune cached details for batches that no longer exist
-    const validIds = new Set(state.batches.map((b) => b.id));
+    // Prune deleted OR stale cached details whose revision/status/counts drifted from the latest summary
+    const summaryById = new Map(state.batches.map((b) => [b.id, b]));
     for (const id of Object.keys(state.batchDetails)) {
-      if (!validIds.has(id)) delete state.batchDetails[id];
+      const sum = summaryById.get(id);
+      const cached = state.batchDetails[id];
+      if (
+        !sum ||
+        !cached ||
+        cached.approval_revision !== sum.approval_revision ||
+        cached.status !== sum.status ||
+        cached.active_count !== sum.active_count ||
+        cached.excluded_count !== sum.excluded_count
+      ) {
+        delete state.batchDetails[id];
+      }
     }
   }
   if (ruleRes.ok) {
     state.rules = ruleRes.rules;
   }
 
-  // Determine active batch and load ONLY that batch's item metadata (no bulk HTML bodies!)
+  // Determine active batch and load ONLY that batch's item metadata when forced or stale/missing
   const pending = getPendingBatches();
   if (pending.length > 0) {
     const activeSummary =
       pending.find((b) => b.id === state.selectedBatchId) ?? pending[0]!;
     state.selectedBatchId = activeSummary.id;
-    await ensureBatchDetailLoaded(activeSummary.id, { force: true });
+    await ensureBatchDetailLoaded(activeSummary.id, {
+      force: forceActiveDetail,
+    });
   } else {
     state.selectedBatchId = null;
   }
-  if (state.expandedHistoryBatchId && state.batches.some((b) => b.id === state.expandedHistoryBatchId)) {
-    await ensureBatchDetailLoaded(state.expandedHistoryBatchId, { force: true });
+  if (
+    state.expandedHistoryBatchId &&
+    state.batches.some((b) => b.id === state.expandedHistoryBatchId)
+  ) {
+    await ensureBatchDetailLoaded(state.expandedHistoryBatchId, {
+      force: forceActiveDetail,
+    });
   }
 
   if (startEpoch !== cachePurgeEpoch) return;
@@ -714,14 +864,7 @@ async function refreshAll(): Promise<void> {
   evictExpiredBodiesInState();
   ensureValidSelections();
   render();
-
-  const activeBatch = getSelectedBatch();
-  if (activeBatch && state.selectedItemKey) {
-    const sel = activeBatch.items.find(
-      (i) => itemSelectionKey(i) === state.selectedItemKey
-    );
-    if (sel) void loadCachedPreviewForItem(activeBatch, sel);
-  }
+  loadSelectedCachedPreview();
 }
 
 function getSelectedAccount(): AccountInfo | null {
@@ -992,8 +1135,8 @@ function renderPreviewPane(
             </div>`
           : `<div class="empty-state" style="padding:28px 16px;border:1px dashed var(--border-strong);background:var(--bg);">
             <p style="margin:0;">Email body not downloaded yet.</p>
-            <button class="btn btn-sm btn-solid" data-fetch-preview="${item.uid}" data-folder="${esc(item.folder)}" ${state.loadingPreviewKey === selKey ? "disabled" : ""} type="button">
-              ${state.loadingPreviewKey === selKey ? "Loading email..." : "Load email"}
+            <button class="btn btn-sm btn-solid" data-fetch-preview="${item.uid}" data-folder="${esc(item.folder)}" ${state.loadingPreviewKey === consentKey ? "disabled" : ""} type="button">
+              ${state.loadingPreviewKey === consentKey ? "Loading email..." : "Load email"}
             </button>
           </div>`
     }
@@ -1041,11 +1184,25 @@ function renderQueueView(acct: AccountInfo | null): string {
   const isBusy =
     state.busyBatchId === batch.id || batch.status === "executing";
   const prog = state.batchProgress[batch.id];
+  const detailReady = isCachedDetailFresh(batch.id) && state.loadingBatchId !== batch.id;
+  const canApprove =
+    !isBusy &&
+    detailReady &&
+    (batch.action_type === "rename_label" ||
+      (batch.active_count > 0 &&
+        !(Boolean(state.searchQuery.trim()) && rows.length === 0)));
+  const approveDisabledTitle = !detailReady
+    ? "Loading batch details..."
+    : Boolean(state.searchQuery.trim()) && rows.length === 0
+      ? "Clear filter before approving"
+      : "";
   const execBtnText = isBusy
     ? prog && prog.total > 0
       ? `Executing ${prog.processed.toLocaleString()} / ${prog.total.toLocaleString()} (${prog.executed.toLocaleString()} ok${prog.failed > 0 ? `, ${prog.failed} failed` : ""})...`
       : "Executing on IMAP..."
-    : actionVerb(batch, acct);
+    : !detailReady
+      ? "Loading batch details..."
+      : actionVerb(batch, acct);
 
   const replyBadge = batch.sent_sync_verified
     ? `<strong class="${batch.replied_thread_count > 0 ? "warn-strong" : ""}">${batch.replied_thread_count} replied</strong>`
@@ -1263,7 +1420,7 @@ function renderQueueView(acct: AccountInfo | null): string {
           }
           <button class="btn btn-sm" data-dismiss-batch="${esc(batch.id)}" ${isBusy ? "disabled" : ""} type="button">Dismiss batch</button>
         </div>
-        <button class="btn ${batch.action_type === "trash" ? "btn-trash" : "btn-solid"}" data-execute-batch="${esc(batch.id)}" ${isBusy || (batch.action_type !== "rename_label" && (batch.active_count === 0 || (Boolean(state.searchQuery.trim()) && rows.length === 0))) ? "disabled" : ""} type="button" title="${Boolean(state.searchQuery.trim()) && rows.length === 0 ? "Clear filter before approving" : ""}">
+        <button class="btn ${batch.action_type === "trash" ? "btn-trash" : "btn-solid"}" data-execute-batch="${esc(batch.id)}" data-execute-revision="${esc(batch.approval_revision)}" ${canApprove ? "" : "disabled"} type="button" title="${esc(approveDisabledTitle)}">
           ${esc(execBtnText)}
         </button>
       </div>
@@ -1909,30 +2066,11 @@ document.addEventListener("click", async (ev) => {
   if (fetchPrev) {
     const uid = Number(fetchPrev.dataset["fetchPreview"]);
     const folder = fetchPrev.dataset["folder"] || "INBOX";
-    if (!state.selectedAccountId) return;
     const batch = getSelectedBatch();
     const item = batch?.items.find((i) => i.folder === folder && i.uid === uid) ?? null;
-    state.loadingPreviewKey = `${folder}:${uid}`;
-    if (batch && item) updatePreviewPaneDom(batch, item);
-    else render();
-    const prevRes = await api<{ preview: CachedPreview | null }>(
-      "/api/messages/preview",
-      {
-        method: "POST",
-        body: JSON.stringify({
-          account_id: state.selectedAccountId,
-          folder,
-          uid,
-        }),
-      }
-    );
-    state.loadingPreviewKey = null;
-    if (prevRes.ok && prevRes.preview && item) {
-      item.has_cached_body = true;
-      state.previewCache[itemConsentKey(item)] = prevRes.preview;
+    if (batch && item) {
+      await fetchLivePreviewForItem(batch, item);
     }
-    if (batch && item) updatePreviewPaneDom(batch, item);
-    else await refreshAll();
     return;
   }
 
@@ -1955,13 +2093,26 @@ document.addEventListener("click", async (ev) => {
     state.searchQuery = quickFilterBtn.dataset["quickFilter"] ?? "";
     ensureValidSelections();
     render();
+    loadSelectedCachedPreview();
     return;
   }
 
   const execBtn = target.closest<HTMLElement>("[data-execute-batch]");
   if (execBtn) {
     const batchId = execBtn.dataset["executeBatch"]!;
-    const targetBatch = state.batches.find((b) => b.id === batchId) ?? null;
+    const renderedRevision = (execBtn.dataset["executeRevision"] ?? "").trim();
+    const renderedDetail = state.batchDetails[batchId] ?? null;
+    if (
+      !renderedDetail ||
+      !renderedRevision ||
+      renderedDetail.approval_revision !== renderedRevision
+    ) {
+      showToast(
+        "Batch contents updated since this view rendered — refreshing for review."
+      );
+      await refreshAll({ forceActiveDetail: true });
+      return;
+    }
     state.busyBatchId = batchId;
     render();
     const res = await api<{
@@ -1976,16 +2127,16 @@ document.addEventListener("click", async (ev) => {
     }>(`/api/batches/${encodeURIComponent(batchId)}/execute`, {
       method: "POST",
       body: JSON.stringify({
-        expected_revision: targetBatch?.approval_revision ?? "",
+        expected_revision: renderedRevision,
       }),
     });
     state.busyBatchId = null;
     delete state.batchProgress[batchId];
     if (!res.ok) {
       showToast(`Execution error: ${res.error}`);
-    } else if (targetBatch?.action_type === "rename_label") {
+    } else if (renderedDetail.action_type === "rename_label") {
       showToast(
-        `Renamed label "${targetBatch.source_label}" → "${targetBatch.target_label}".`,
+        `Renamed label "${renderedDetail.source_label}" → "${renderedDetail.target_label}".`,
         batchId
       );
     } else {
@@ -2190,6 +2341,7 @@ document.addEventListener("input", (ev) => {
     state.searchQuery = target.value;
     ensureValidSelections();
     render();
+    loadSelectedCachedPreview();
     const el = document.getElementById("tableSearch") as HTMLInputElement | null;
     if (el) {
       el.focus();
@@ -2344,27 +2496,9 @@ document.addEventListener("keydown", async (ev) => {
     document.getElementById("tableSearch")?.focus();
   } else if (ev.key === " ") {
     const cur = rows[idx];
-    if (cur && !isBodyFresh(cur) && state.selectedAccountId) {
+    if (cur && !isBodyFresh(cur)) {
       ev.preventDefault();
-      state.loadingPreviewKey = itemSelectionKey(cur);
-      updatePreviewPaneDom(batch, cur);
-      const prevRes = await api<{ preview: CachedPreview | null }>(
-        "/api/messages/preview",
-        {
-          method: "POST",
-          body: JSON.stringify({
-            account_id: state.selectedAccountId,
-            folder: cur.folder,
-            uid: cur.uid,
-          }),
-        }
-      );
-      state.loadingPreviewKey = null;
-      if (prevRes.ok && prevRes.preview) {
-        cur.has_cached_body = true;
-        state.previewCache[itemConsentKey(cur)] = prevRes.preview;
-      }
-      updatePreviewPaneDom(batch, cur);
+      await fetchLivePreviewForItem(batch, cur);
     }
   }
 });
@@ -2395,20 +2529,27 @@ function connectEvents(): void {
       `/api/events?s=${encodeURIComponent(state.sessionToken)}`
     );
     eventSource = es;
-    const reloadEvents = [
+    const batchReloadEvents = [
       "batch_staged",
       "batch_updated",
       "batch_executed",
       "batch_undone",
       "accounts_updated",
       "rules_updated",
+    ];
+    for (const evt of batchReloadEvents) {
+      es.addEventListener(evt, () => {
+        void refreshAll({ forceActiveDetail: true });
+      });
+    }
+    const lightweightEvents = [
       "metrics_updated",
       "settings_updated",
       "mcp_activity",
     ];
-    for (const evt of reloadEvents) {
+    for (const evt of lightweightEvents) {
       es.addEventListener(evt, () => {
-        void refreshAll();
+        void refreshAll({ forceActiveDetail: false });
       });
     }
     es.addEventListener("batch_progress", (ev) => {

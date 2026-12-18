@@ -146,6 +146,8 @@ export class MockImapServer {
   public readonly rejectCommands = new Set<string>();
   public rejectNextMoveCount = 0;
   public rejectNextSearchCount = 0;
+  public omitNextCopyUidCount = 0;
+  public clearTrashAfterNextSearch = false;
   public totalMoveAttempts = 0;
   public totalConnectionsOpened = 0;
   public currentConnections = 0;
@@ -554,6 +556,15 @@ export class MockImapServer {
       const uids = results.map((m) => m.uid).sort((a, b) => a - b);
       send(`* SEARCH${uids.length > 0 ? ` ${uids.join(" ")}` : ""}`);
       send(`${tag} OK SEARCH completed`);
+      if (
+        this.clearTrashAfterNextSearch &&
+        folder === "[Gmail]/Trash" &&
+        box &&
+        uids.length > 0
+      ) {
+        this.clearTrashAfterNextSearch = false;
+        box.messages = [];
+      }
       return;
     }
 
@@ -770,15 +781,17 @@ export class MockImapServer {
         }
       }
 
+      const suppressCopyUid = this.omitNextCopyUidCount > 0;
+      if (suppressCopyUid) this.omitNextCopyUidCount--;
       if (isMove) {
-        if (srcUids.length > 0) {
+        if (srcUids.length > 0 && !suppressCopyUid) {
           send(
             `* OK [COPYUID ${dstBox.uidValidity} ${srcUids.join(",")} ${dstUids.join(",")}] Moved`
           );
         }
         send(`${tag} OK MOVE completed`);
       } else {
-        if (srcUids.length > 0) {
+        if (srcUids.length > 0 && !suppressCopyUid) {
           send(
             `${tag} OK [COPYUID ${dstBox.uidValidity} ${srcUids.join(",")} ${dstUids.join(",")}] COPY completed`
           );

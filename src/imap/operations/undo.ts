@@ -45,6 +45,7 @@ export async function undoActionBatchOperation(
 
   let finalState = { fullyUndone: false, remainingExecuted: 0 };
   let handledExplicitFinalization = false;
+  const isRenameLabel = preDetail.action_type === "rename_label";
   try {
     await ctx.enqueue(account.id, async (session) => {
       const batch = ctx.repo.getActionBatchDetail(batchId)!;
@@ -198,6 +199,68 @@ export async function undoActionBatchOperation(
           } catch (err) {
             const msg = err instanceof Error ? err.message : String(err);
             errors.push(`Reconnect failed during undo: ${msg}`);
+            /**
+             * Requires positive server confirmation (COPYUID containing uidToRestore) for every
+             * Undo MOVE or COPY, or independent destination verification on non-UIDPLUS servers.
+             * Prevents silent false-positive Undo when a message vanishes right after presence SEARCH.
+             */
+            const confirmUndoTransfer = async (
+              it: ActionBatchItemView,
+              uidToRestore: number,
+              res: { uidMap?: Map<number, number>; uidValidity: number | null },
+              destFolder: string,
+              opName: "MOVE" | "COPY"
+            ): Promise<void> => {
+              if (res.uidMap && res.uidMap.has(uidToRestore)) {
+                return;
+              }
+              if (
+                res.uidMap &&
+                res.uidMap.size > 0 &&
+                !res.uidMap.has(uidToRestore)
+              ) {
+                throw new Error(
+                  `Undo ${opName} to "${destFolder}" omitted UID ${uidToRestore}.`
+                );
+              }
+              if (session.isGmail || session.capabilities.has("UIDPLUS")) {
+                throw new Error(
+                  `Undo ${opName} to "${destFolder}" returned no COPYUID confirmation for UID ${uidToRestore}.`
+                );
+              }
+              // Non-UIDPLUS fallback: independently verify the restored message exists in destFolder
+              if (
+                destFolder.toLowerCase() !== sourceFolder.toLowerCase() &&
+                (it.gm_msgid || it.message_id)
+              ) {
+                lock.release();
+                try {
+                  const destLock = await liveClient.getMailboxLock(destFolder);
+                  try {
+                    const found = it.gm_msgid
+                      ? await liveClient.search(
+                          { emailId: it.gm_msgid },
+                          { uid: true }
+                        )
+                      : await liveClient.search(
+                          { header: { "message-id": it.message_id! } },
+                          { uid: true }
+                        );
+                    if (Array.isArray(found) && found.length > 0) {
+                      return;
+                    }
+                  } finally {
+                    destLock.release();
+                  }
+                } finally {
+                  lock = await liveClient.getMailboxLock(sourceFolder);
+                }
+              }
+              throw new Error(
+                `Undo ${opName} to "${destFolder}" could not confirm restoration of UID ${uidToRestore}.`
+              );
+            };
+
             for (const it of chunk) {
               failedCount++;
               ctx.repo.recordUndoItemResults(batchId, [
@@ -265,6 +328,68 @@ export async function undoActionBatchOperation(
               }
             };
 
+            /**
+             * Requires positive server confirmation (COPYUID containing uidToRestore) for every
+             * Undo MOVE or COPY, or independent destination verification on non-UIDPLUS servers.
+             * Prevents silent false-positive Undo when a message vanishes right after presence SEARCH.
+             */
+            const confirmUndoTransfer = async (
+              it: ActionBatchItemView,
+              uidToRestore: number,
+              res: { uidMap?: Map<number, number>; uidValidity: number | null },
+              destFolder: string,
+              opName: "MOVE" | "COPY"
+            ): Promise<void> => {
+              if (res.uidMap && res.uidMap.has(uidToRestore)) {
+                return;
+              }
+              if (
+                res.uidMap &&
+                res.uidMap.size > 0 &&
+                !res.uidMap.has(uidToRestore)
+              ) {
+                throw new Error(
+                  `Undo ${opName} to "${destFolder}" omitted UID ${uidToRestore}.`
+                );
+              }
+              if (session.isGmail || session.capabilities.has("UIDPLUS")) {
+                throw new Error(
+                  `Undo ${opName} to "${destFolder}" returned no COPYUID confirmation for UID ${uidToRestore}.`
+                );
+              }
+              // Non-UIDPLUS fallback: independently verify the restored message exists in destFolder
+              if (
+                destFolder.toLowerCase() !== sourceFolder.toLowerCase() &&
+                (it.gm_msgid || it.message_id)
+              ) {
+                lock.release();
+                try {
+                  const destLock = await liveClient.getMailboxLock(destFolder);
+                  try {
+                    const found = it.gm_msgid
+                      ? await liveClient.search(
+                          { emailId: it.gm_msgid },
+                          { uid: true }
+                        )
+                      : await liveClient.search(
+                          { header: { "message-id": it.message_id! } },
+                          { uid: true }
+                        );
+                    if (Array.isArray(found) && found.length > 0) {
+                      return;
+                    }
+                  } finally {
+                    destLock.release();
+                  }
+                } finally {
+                  lock = await liveClient.getMailboxLock(sourceFolder);
+                }
+              }
+              throw new Error(
+                `Undo ${opName} to "${destFolder}" could not confirm restoration of UID ${uidToRestore}.`
+              );
+            };
+
             for (const it of chunk) {
               try {
                 // Gmail label-only where message already had the label before our batch
@@ -329,12 +454,19 @@ export async function undoActionBatchOperation(
                       String(uidToRestore)
                     );
                   } else {
-                    await safeMove(
+                    const moveRes = await safeMove(
                       liveClient,
                       session,
                       String(uidToRestore),
                       it.original_folder,
                       moveRetryDelaysMs
+                    );
+                    await confirmUndoTransfer(
+                      it,
+                      uidToRestore,
+                      moveRes,
+                      it.original_folder,
+                      "MOVE"
                     );
                   }
                 } else if (
@@ -346,10 +478,17 @@ export async function undoActionBatchOperation(
                     it.original_folder.toLowerCase() ===
                     targetLabel.toLowerCase()
                   ) {
-                    await safeCopy(
+                    const copyRes = await safeCopy(
                       liveClient,
                       String(uidToRestore),
                       targetLabel
+                    );
+                    await confirmUndoTransfer(
+                      it,
+                      uidToRestore,
+                      copyRes,
+                      targetLabel,
+                      "COPY"
                     );
                   } else {
                     await runGmailInPlaceOrAllMail(
@@ -379,10 +518,17 @@ export async function undoActionBatchOperation(
                     it.original_folder.toLowerCase() ===
                     sourceLabel.toLowerCase()
                   ) {
-                    await safeCopy(
+                    const copyRes = await safeCopy(
                       liveClient,
                       String(uidToRestore),
                       sourceLabel
+                    );
+                    await confirmUndoTransfer(
+                      it,
+                      uidToRestore,
+                      copyRes,
+                      sourceLabel,
+                      "COPY"
                     );
                     if (!it.had_target_label_before) {
                       await safeGmailLabels(
@@ -422,10 +568,17 @@ export async function undoActionBatchOperation(
                   batch.action_type === "archive" &&
                   session.isGmail
                 ) {
-                  await safeCopy(
+                  const copyRes = await safeCopy(
                     liveClient,
                     String(uidToRestore),
                     it.original_folder
+                  );
+                  await confirmUndoTransfer(
+                    it,
+                    uidToRestore,
+                    copyRes,
+                    it.original_folder,
+                    "COPY"
                   );
                 } else if (
                   batch.action_type === "label_and_archive" &&
@@ -450,15 +603,13 @@ export async function undoActionBatchOperation(
                       String(uidToRestore),
                       it.original_folder
                     );
-                    if (
-                      copyRes.uidMap &&
-                      copyRes.uidMap.size > 0 &&
-                      !copyRes.uidMap.has(uidToRestore)
-                    ) {
-                      throw new Error(
-                        `Undo COPY to "${it.original_folder}" omitted UID ${uidToRestore}.`
-                      );
-                    }
+                    await confirmUndoTransfer(
+                      it,
+                      uidToRestore,
+                      copyRes,
+                      it.original_folder,
+                      "COPY"
+                    );
                   }
                 } else {
                   const moveRes = await safeMove(
@@ -468,15 +619,13 @@ export async function undoActionBatchOperation(
                     it.original_folder,
                     moveRetryDelaysMs
                   );
-                  if (
-                    moveRes.uidMap &&
-                    moveRes.uidMap.size > 0 &&
-                    !moveRes.uidMap.has(uidToRestore)
-                  ) {
-                    throw new Error(
-                      `Undo MOVE to "${it.original_folder}" omitted UID ${uidToRestore}.`
-                    );
-                  }
+                  await confirmUndoTransfer(
+                    it,
+                    uidToRestore,
+                    moveRes,
+                    it.original_folder,
+                    "MOVE"
+                  );
                 }
 
                 restoredCount++;
@@ -508,7 +657,12 @@ export async function undoActionBatchOperation(
     });
   } finally {
     if (!handledExplicitFinalization) {
-      finalState = ctx.repo.finalizeBatchUndo(batchId);
+      if (isRenameLabel) {
+        ctx.repo.releaseBatchClaim(batchId, "executed");
+        finalState = { fullyUndone: false, remainingExecuted: 1 };
+      } else {
+        finalState = ctx.repo.finalizeBatchUndo(batchId);
+      }
     }
   }
 

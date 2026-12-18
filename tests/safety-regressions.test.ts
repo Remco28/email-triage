@@ -2950,4 +2950,220 @@ describe("Safety Regressions: Preview CSP, Sanitizer, Bounded Fetch, Vault & Ins
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  test("Re-review hardening: Undo post-SEARCH vanish & COPYUID check, Gmail archive missing-COPYUID/absent-UID uncertain, rename-Undo disconnect recovery, stale-batch active_count & UIDVALIDITY-scoped dismiss, and UI approval/preview guards", async () => {
+    const tmpDir = makeTempDir("email-triage-rereview-");
+    const db = openDatabase(join(tmpDir, "staging.db"));
+    const repo = new TriageRepository(db);
+    const secrets = new MemorySecretStore();
+    const srv = new MockImapServer("tester@gmail.com", "pass", {
+      capabilities: ["IMAP4rev1", "UIDPLUS", "MOVE", "SPECIAL-USE", "X-GM-EXT-1"],
+      createDefaultGmailFolders: true,
+    });
+    srv.ensureMailbox("LegacyOffers");
+    srv.addEmail("INBOX", {
+      flags: [],
+      gmLabels: ["\\Inbox"],
+      from: "m1@example.com",
+      to: ["tester@gmail.com"],
+      subject: "Undo race msg",
+      date: new Date("2025-11-01T10:00:00Z").toUTCString(),
+      messageId: "<rr-undo-1@example.com>",
+      gmMsgid: "9001",
+      gmThrid: "t9001",
+      textBody: "Undo race",
+    });
+    srv.addEmail("INBOX", {
+      flags: [],
+      gmLabels: ["\\Inbox"],
+      from: "m2@example.com",
+      to: ["tester@gmail.com"],
+      subject: "Archive missing COPYUID",
+      date: new Date("2025-11-02T10:00:00Z").toUTCString(),
+      messageId: "<rr-arch-1@example.com>",
+      gmMsgid: "9002",
+      gmThrid: "t9002",
+      textBody: "Archive test",
+    });
+    srv.addEmail("INBOX", {
+      flags: [],
+      gmLabels: ["\\Inbox"],
+      from: "m3@example.com",
+      to: ["tester@gmail.com"],
+      subject: "Archive vanished UID",
+      date: new Date("2025-11-03T10:00:00Z").toUTCString(),
+      messageId: "<rr-arch-2@example.com>",
+      gmMsgid: "9003",
+      gmThrid: "t9003",
+      textBody: "Vanished test",
+    });
+    srv.addEmail("LegacyOffers", {
+      flags: [],
+      gmLabels: ["LegacyOffers"],
+      from: "promo@example.com",
+      to: ["tester@gmail.com"],
+      subject: "Old deal",
+      date: new Date("2025-11-04T10:00:00Z").toUTCString(),
+      messageId: "<rr-old-1@example.com>",
+      gmMsgid: "9004",
+      gmThrid: "t9004",
+      textBody: "Old deal",
+    });
+    await srv.start();
+
+    const engine = new ImapEngine(repo, secrets, { allowInsecureLocalTest: true });
+    try {
+      const acct = repo.createAccount({
+        label: "ReReview Gmail",
+        username: "tester@gmail.com",
+        imap_host: "127.0.0.1",
+        imap_port: srv.port,
+        use_tls: false,
+        secret_ref: "acct-rereview",
+      });
+      await secrets.set(accountSecretKey(acct.id), "pass");
+      const disc = await engine.verifyAndDiscover(acct);
+      repo.updateAccountDiscovery(acct.id, {
+        provider_kind: disc.provider_kind,
+        trash_folder: disc.trash_folder,
+        sent_folder: disc.sent_folder,
+        archive_folder: disc.archive_folder,
+      });
+      await engine.syncHeadersBatch(acct.id, "[Gmail]/Sent Mail", { batch_size: 50 });
+      await engine.syncHeadersBatch(acct.id, "INBOX", { batch_size: 50 });
+      await engine.syncHeadersBatch(acct.id, "LegacyOffers", { batch_size: 50 });
+
+      // 1. Undo post-SEARCH vanish race: Trash message is deleted right after presence SEARCH,
+      //    so UID MOVE returns OK with no COPYUID. Undo MUST fail (never claim restored/undone)!
+      const trashStage = repo.stageActionBatch({
+        account_id: acct.id,
+        title: "Trash for undo race",
+        action_type: "trash",
+        summary_reason: "Test",
+        folder: "INBOX",
+        items: [{ uid: 1, confidence: 0.95, reason: "Test" }],
+        require_sent_sync: true,
+      });
+      const trExec = await engine.executeActionBatch(trashStage.batch!.id);
+      expect(trExec.executed_count).toBe(1);
+      srv.clearTrashAfterNextSearch = true;
+      const trUndo = await engine.undoActionBatch(trashStage.batch!.id);
+      expect(trUndo.restored_count).toBe(0);
+      expect(trUndo.failed_count).toBe(1);
+      expect(repo.getActionBatchDetail(trashStage.batch!.id)?.status).toBe("executed");
+
+      // 2. Gmail archive with missing COPYUID MUST NOT report executed -> must record uncertain!
+      const archStage = repo.stageActionBatch({
+        account_id: acct.id,
+        title: "Archive missing COPYUID",
+        action_type: "archive",
+        summary_reason: "Test",
+        folder: "INBOX",
+        items: [{ uid: 2, confidence: 0.95, reason: "Test" }],
+      });
+      srv.omitNextCopyUidCount = 1;
+      const archRes = await engine.executeActionBatch(archStage.batch!.id);
+      expect(archRes.executed_count).toBe(0);
+      expect(archRes.uncertain_count).toBe(1);
+
+      // 3. Gmail archive on an absent source UID MUST NOT report executed!
+      const inboxBox = srv.mailboxes.get("INBOX")!;
+      inboxBox.messages = inboxBox.messages.filter((m) => m.uid !== 3);
+      const absentArchStage = repo.stageActionBatch({
+        account_id: acct.id,
+        title: "Archive absent UID",
+        action_type: "archive",
+        summary_reason: "Test",
+        folder: "INBOX",
+        items: [{ uid: 3, confidence: 0.95, reason: "Test" }],
+      });
+      const absentArchRes = await engine.executeActionBatch(absentArchStage.batch!.id);
+      expect(absentArchRes.executed_count).toBe(0);
+      expect(absentArchRes.uncertain_count).toBe(1);
+
+      // 4. Stale pending batch after folder rename reports active_count=0 & uidvalidity_verified=false,
+      //    and dismissing the old batch does NOT reset the replacement UID's staged status!
+      const oldOfferBatch = repo.stageActionBatch({
+        account_id: acct.id,
+        title: "Old LegacyOffers batch",
+        action_type: "archive",
+        summary_reason: "Old",
+        folder: "LegacyOffers",
+        items: [{ uid: 1, confidence: 0.95, reason: "Old" }],
+      });
+      const renameBatch = repo.stageLabelRename({
+        account_id: acct.id,
+        source_label: "LegacyOffers",
+        target_label: "ArchivedLegacyOffers",
+      });
+      await engine.executeActionBatch(renameBatch.id);
+
+      const staleDetail = repo.getActionBatchDetail(oldOfferBatch.batch!.id)!;
+      const staleSummary = repo
+        .listActionBatchSummaries(acct.id, "pending")
+        .find((b) => b.id === oldOfferBatch.batch!.id)!;
+      expect(staleDetail.active_count).toBe(0);
+      expect(staleDetail.uidvalidity_verified).toBe(false);
+      expect(staleSummary.active_count).toBe(0);
+      expect(staleSummary.uidvalidity_verified).toBe(false);
+
+      // Recreate LegacyOffers with new UIDVALIDITY and stage replacement UID 1
+      srv.mailboxes.set("LegacyOffers", {
+        name: "LegacyOffers",
+        uidValidity: 9999,
+        nextUid: 1,
+        messages: [],
+      });
+      srv.addEmail("LegacyOffers", {
+        flags: [],
+        gmLabels: ["LegacyOffers"],
+        from: "boss@company.com",
+        to: ["tester@gmail.com"],
+        subject: "New Q4 plan",
+        date: new Date("2025-11-05T10:00:00Z").toUTCString(),
+        messageId: "<rr-new-1@company.com>",
+        gmMsgid: "9005",
+        gmThrid: "t9005",
+        textBody: "New plan",
+      });
+      await engine.syncHeadersBatch(acct.id, "LegacyOffers", { batch_size: 50 });
+      const newOfferBatch = repo.stageActionBatch({
+        account_id: acct.id,
+        title: "New LegacyOffers batch",
+        action_type: "label",
+        target_label: "Work",
+        summary_reason: "New",
+        folder: "LegacyOffers",
+        items: [{ uid: 1, confidence: 0.9, reason: "New" }],
+      });
+      expect(newOfferBatch.staged_count).toBe(1);
+      // Dismissing the OLD batch must NOT clear triage_status='staged' on the NEW UIDVALIDITY=9999 message!
+      expect(repo.markBatchDismissed(oldOfferBatch.batch!.id)).toBe(true);
+      expect(repo.getMessage(acct.id, "LegacyOffers", 1)?.triage_status).toBe("staged");
+
+      // 5. Failed rename_label Undo due to connection failure MUST release back to 'executed' (never stuck in 'undoing')!
+      await engine.closeAll();
+      await srv.stop();
+      const disconnectedUndo = await engine.undoActionBatch(renameBatch.id);
+      expect(disconnectedUndo.restored_count).toBe(0);
+      expect(disconnectedUndo.failed_count).toBe(1);
+      expect(disconnectedUndo.remaining_executed_count).toBe(1);
+      expect(repo.getActionBatchDetail(renameBatch.id)?.status).toBe("executed");
+
+      // 6. UI approval-revision & preview-race structural guards in src/ui/app.ts
+      const uiSource = readFileSync(
+        join(import.meta.dir, "..", "src", "ui", "app.ts"),
+        "utf8"
+      );
+      expect(uiSource).toContain('data-execute-revision=');
+      expect(uiSource).toContain("isCachedDetailFresh");
+      expect(uiSource).toContain("fetchLivePreviewForItem");
+      expect(uiSource).toContain("getMatchingCurrentSelection");
+    } finally {
+      await engine.closeAll();
+      await srv.stop();
+      db.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

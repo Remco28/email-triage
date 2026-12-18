@@ -47,6 +47,7 @@ export interface ChunkActionOutput {
   executed: number;
   skipped: number;
   failed: number;
+  uncertain: number;
 }
 
 /**
@@ -74,6 +75,7 @@ export async function runChunkAction(
   let executed = 0;
   let skipped = 0;
   let failed = 0;
+  let uncertain = 0;
 
   const pushMappedMoveResult = (
     it: ActionBatchItemView,
@@ -81,7 +83,7 @@ export async function runChunkAction(
     dest: string,
     hadBefore?: boolean
   ) => {
-    // R2-11c: If server returned a COPYUID/MOVE map, only mark UIDs present in it as executed!
+    // R2-11c: If server returned a non-empty COPYUID/MOVE map that omits this UID, it failed cleanly.
     if (
       moveRes.uidMap &&
       moveRes.uidMap.size > 0 &&
@@ -93,6 +95,27 @@ export async function runChunkAction(
         uid: it.uid,
         state: "failed",
         last_error: `Server COPYUID/MOVE mapping omitted UID ${it.uid} (message may already be absent).`,
+      });
+      return;
+    }
+    // Missing or empty COPYUID mapping on Gmail/UIDPLUS (or an explicitly empty uidMap):
+    // never falsely report executed when destination delivery was not positively confirmed!
+    if (
+      (!moveRes.uidMap || moveRes.uidMap.size === 0) &&
+      (session.isGmail ||
+        session.capabilities.has("UIDPLUS") ||
+        moveRes.uidMap !== undefined)
+    ) {
+      uncertain++;
+      results.push({
+        folder,
+        uid: it.uid,
+        state: "uncertain",
+        result_uid: null,
+        result_uidvalidity: moveRes.uidValidity,
+        dest_folder: dest,
+        ...(hadBefore !== undefined ? { had_target_label_before: hadBefore } : {}),
+        last_error: `Server returned no COPYUID confirmation for UID ${it.uid} in "${dest}"; state uncertain.`,
       });
       return;
     }
@@ -477,5 +500,5 @@ export async function runChunkAction(
     }
   }
 
-  return { results, executed, skipped, failed };
+  return { results, executed, skipped, failed, uncertain };
 }

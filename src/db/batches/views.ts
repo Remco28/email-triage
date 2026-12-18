@@ -51,7 +51,7 @@ export function listActionBatchSummariesInDb(
       `SELECT
         b.*,
         COUNT(bi.uid) AS total_count,
-        COALESCE(SUM(CASE WHEN bi.excluded = 0 THEN 1 ELSE 0 END), 0) AS active_count,
+        COALESCE(SUM(CASE WHEN bi.excluded = 0 AND (b.status NOT IN ('pending', 'executing') OR bi.execution_state IN ('pending', 'in_flight')) THEN 1 ELSE 0 END), 0) AS active_count,
         COALESCE(SUM(CASE WHEN bi.excluded = 1 THEN 1 ELSE 0 END), 0) AS excluded_count,
         COALESCE(SUM(CASE WHEN bi.execution_state = 'executed' THEN 1 ELSE 0 END), 0) AS executed_count,
         COALESCE(SUM(CASE WHEN bi.execution_state = 'failed' THEN 1 ELSE 0 END), 0) AS failed_count,
@@ -117,8 +117,9 @@ export function listActionBatchSummariesInDb(
 
   const uvMismatchRows = repo.db
     .query(
-      `SELECT DISTINCT bi.batch_id, bi.account_id, bi.folder, bi.uidvalidity
+      `SELECT DISTINCT bi.batch_id, bi.account_id, bi.folder, bi.uidvalidity, bi.excluded, bi.execution_state, b.status AS batch_status
        FROM action_batch_items bi
+       JOIN action_batches b ON b.id = bi.batch_id
        WHERE bi.batch_id IN (${idPlaceholders})`
     )
     .all(...batchIds) as Array<{
@@ -126,11 +127,21 @@ export function listActionBatchSummariesInDb(
     account_id: string;
     folder: string;
     uidvalidity: number;
+    excluded: number;
+    execution_state: BatchItemExecutionState;
+    batch_status: BatchStatus;
   }>;
   const uvFailedBatches = new Set<string>();
   for (const ur of uvMismatchRows) {
     const liveUv = folderUvByAccount.get(ur.account_id)?.get(ur.folder);
-    if (liveUv !== undefined && liveUv !== ur.uidvalidity) {
+    const invalidatedPendingItem =
+      (ur.batch_status === "pending" || ur.batch_status === "executing") &&
+      ur.excluded === 0 &&
+      ur.execution_state === "skipped";
+    if (
+      (liveUv !== undefined && liveUv !== ur.uidvalidity) ||
+      invalidatedPendingItem
+    ) {
       uvFailedBatches.add(ur.batch_id);
     }
   }
@@ -319,6 +330,13 @@ export function getActionBatchDetailInDb(
     const execState = String(
       r["execution_state"]
     ) as BatchItemExecutionState;
+    if (
+      (batch.status === "pending" || batch.status === "executing") &&
+      !excluded &&
+      execState === "skipped"
+    ) {
+      uidvalidityVerified = false;
+    }
     const rawConf = Number(r["confidence"]);
     const tier = String(r["tier"]) as DecisionTier;
     const confidence: number | null =
@@ -331,7 +349,13 @@ export function getActionBatchDetailInDb(
     const senderAddr = String(r["m_sender_address"] ?? "unknown");
 
     if (excluded) excludedCount++;
-    else activeCount++;
+    else if (
+      (batch.status !== "pending" && batch.status !== "executing") ||
+      execState === "pending" ||
+      execState === "in_flight"
+    ) {
+      activeCount++;
+    }
 
     if (execState === "executed") executedCount++;
     else if (execState === "failed") failedCount++;

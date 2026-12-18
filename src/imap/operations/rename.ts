@@ -51,8 +51,8 @@ export async function executeLabelRename(
 ): Promise<void> {
   const sourceLabel = (batch.source_label || "").trim();
   const targetLabel = (batch.target_label || "").trim();
-  const client = await ctx.ensureConnected(session, account);
   try {
+    const client = await ctx.ensureConnected(session, account);
     await assertSafeLabelTarget(client, account, sourceLabel);
     await assertSafeLabelTarget(client, account, targetLabel);
     if (sourceLabel.toLowerCase() === targetLabel.toLowerCase()) {
@@ -109,8 +109,8 @@ export async function undoLabelRename(
 }> {
   const sourceLabel = (batch.source_label || "").trim();
   const targetLabel = (batch.target_label || "").trim();
-  const client = await ctx.ensureConnected(session, account);
   try {
+    const client = await ctx.ensureConnected(session, account);
     const boxes = await client.list();
     const targetBox = boxes.find(
       (b) => b.path.toLowerCase() === targetLabel.toLowerCase()
