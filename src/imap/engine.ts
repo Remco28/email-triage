@@ -2337,10 +2337,15 @@ export class ImapEngine implements ImapEngineInterface {
         // (a) uncertain move/trash/archive items (if still in original folder, mark undone without touching dest)
         // (b) generic IMAP label items (R2-10: verify original copy still exists before expunging label copy!)
         const originalPresentSet = new Set<string>();
+        const isSameFolderRemoveLabel = (it: ActionBatchItemView) =>
+          batch.action_type === "remove_label" &&
+          it.original_folder.toLowerCase() !==
+            (batch.target_label || "").trim().toLowerCase();
         const needOrigCheck = executedItems.filter(
           (it) =>
             (it.execution_state === "uncertain" &&
-              batch.action_type !== "label") ||
+              batch.action_type !== "label" &&
+              !isSameFolderRemoveLabel(it)) ||
             (batch.action_type === "label" && !session.isGmail)
         );
         if (needOrigCheck.length > 0) {
@@ -2387,6 +2392,7 @@ export class ImapEngine implements ImapEngineInterface {
           if (
             it.execution_state === "uncertain" &&
             batch.action_type !== "label" &&
+            !isSameFolderRemoveLabel(it) &&
             originalPresentSet.has(`${it.original_folder}:${it.uid}`)
           ) {
             // Message never left its original folder — reconcile cleanly as undone!
