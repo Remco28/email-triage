@@ -131,6 +131,7 @@ export interface ActionBatchRecord {
   action_type: ActionType;
   source_label: string | null;
   target_label: string | null;
+  allow_expired_auth_cleanup?: boolean;
   summary_reason: string;
   status: BatchStatus;
   created_by: "user" | "agent";

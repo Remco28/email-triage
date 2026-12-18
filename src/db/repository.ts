@@ -1192,7 +1192,7 @@ export class TriageRepository {
       "UPDATE messages SET triage_status = ?, updated_at = ? WHERE account_id = ? AND folder = ? AND uid = ?"
     );
     const pendingItemsForMsg = this.db.query(
-      `SELECT bi.batch_id, b.action_type
+      `SELECT bi.batch_id, b.action_type, b.allow_expired_auth_cleanup
        FROM action_batch_items bi
        JOIN action_batches b ON b.id = bi.batch_id
        WHERE bi.account_id = ? AND bi.folder = ? AND bi.uid = ?
@@ -1218,7 +1218,11 @@ export class TriageRepository {
           msg.account_id,
           msg.folder,
           msg.uid
-        ) as Array<{ batch_id: string; action_type: ActionType }>;
+        ) as Array<{
+          batch_id: string;
+          action_type: ActionType;
+          allow_expired_auth_cleanup: number;
+        }>;
 
         let restoredToBatch = false;
         for (const pm of pendingMatches) {
@@ -1227,6 +1231,7 @@ export class TriageRepository {
             thread,
             isWhitelisted: false,
             actionType: pm.action_type,
+            allowExpiredAuthCleanup: Boolean(pm.allow_expired_auth_cleanup),
           });
           if (reasons.length === 0) {
             unexcludeItem.run(pm.batch_id, msg.account_id, msg.folder, msg.uid);
@@ -1309,6 +1314,7 @@ export class TriageRepository {
     folder?: string;
     created_by?: "user" | "agent";
     require_sent_sync?: boolean;
+    allow_expired_auth_cleanup?: boolean;
     items: Array<{
       uid: number;
       folder?: string;

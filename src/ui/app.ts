@@ -73,6 +73,7 @@ interface BatchDetail {
     | "label_and_archive";
   source_label: string | null;
   target_label: string | null;
+  allow_expired_auth_cleanup?: boolean;
   summary_reason: string;
   status:
     | "pending"
@@ -1451,6 +1452,11 @@ function renderQueueView(acct: AccountInfo | null): string {
                   <span><strong class="${batch.uidvalidity_verified ? "" : "warn-strong"}">${batch.uidvalidity_verified ? "Identity verified" : "Identity mismatch"}</strong></span>
                   <span>${replyBadge}</span>
                   <span><strong>Reversible</strong></span>
+                  ${
+                    batch.allow_expired_auth_cleanup
+                      ? `<span title="Opt-in enabled for expired login codes (≥7d) and sign-in/password-reset alerts (≥30d); recent alerts and permanent backup/recovery codes remain blocked."><strong class="warn-strong">Expired auth cleanup</strong></span>`
+                      : ""
+                  }
                   ${chips.length > 0 ? `<span>|</span>${chips.join(" ")}` : ""}
                 </div>
                 ${

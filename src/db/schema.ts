@@ -243,4 +243,14 @@ export function runMigrations(db: Database): void {
     });
     tx();
   }
+
+  if (currentVersion < 5) {
+    const tx = db.transaction(() => {
+      db.exec(`
+        ALTER TABLE action_batches ADD COLUMN allow_expired_auth_cleanup INTEGER NOT NULL DEFAULT 0;
+        INSERT INTO schema_migrations (version, applied_at) VALUES (5, datetime('now'));
+      `);
+    });
+    tx();
+  }
 }

@@ -130,6 +130,7 @@ export const MCP_TOOL_INPUT_SHAPES = {
     details: z
       .enum(["non_high_certainty", "all"])
       .default("non_high_certainty"),
+    allow_expired_auth_cleanup: z.boolean().default(false),
     rubric: z.object({
       name: z.string().min(1),
       goal: z.string().min(1),
@@ -183,6 +184,7 @@ export const MCP_TOOL_INPUT_SHAPES = {
     default_reason: z.string().min(1).optional(),
     default_confidence: z.number().min(0).max(1).optional(),
     default_tier: DecisionTierEnum.optional(),
+    allow_expired_auth_cleanup: z.boolean().default(false),
     items: z
       .array(
         z.object({

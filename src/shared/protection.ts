@@ -5,10 +5,35 @@ import type {
   ThreadHistory,
 } from "./types.ts";
 
-export const CRITICAL_PROTECT_PATTERNS = [
+export const EXPIRED_AUTH_CODE_MIN_AGE_DAYS = 7;
+export const EXPIRED_AUTH_ALERT_MIN_AGE_DAYS = 30;
+const MS_PER_DAY = 24 * 60 * 60 * 1000;
+
+/** Permanent account-recovery credentials — NEVER bypassable for Trash. */
+export const PERMANENT_SECURITY_PATTERNS = [
+  /\b(backup codes?|recovery codes?|recovery keys?|recovery phrases?|seed phrases?|master password|2fa recovery)\b/i,
+];
+
+/** Ephemeral one-time login/verification codes — protected by default; opt-in cleanup allowed at >= 7 days old. */
+export const EPHEMERAL_AUTH_CODE_PATTERNS = [
   /\b(2fa|two[- ]factor|verification code|security code|one[- ]time (pass)?code|otp)\b/i,
+];
+
+/** Automated sign-in & password-reset alerts — protected by default; opt-in cleanup allowed at >= 30 days old. */
+export const EPHEMERAL_AUTH_ALERT_PATTERNS = [
   /\b(security alert|new sign[- ]in|unusual sign[- ]in|password reset|reset (your )?password)\b/i,
+];
+
+/** Financial, order, and tax records — NEVER bypassable for Trash. */
+export const TRANSACTIONAL_FINANCE_PATTERNS = [
   /\b(order confirmation|order\s*#|receipt for|invoice\s*#|tax document|1099|w-2)\b/i,
+];
+
+export const CRITICAL_PROTECT_PATTERNS = [
+  ...PERMANENT_SECURITY_PATTERNS,
+  ...EPHEMERAL_AUTH_CODE_PATTERNS,
+  ...EPHEMERAL_AUTH_ALERT_PATTERNS,
+  ...TRANSACTIONAL_FINANCE_PATTERNS,
 ];
 
 const RESERVED_SYSTEM_NAMES = new Set([
@@ -111,16 +136,93 @@ export function isDescendantLabel(candidate: string, ancestor: string): boolean 
   return cand.startsWith(`${anc}/`);
 }
 
+function getMessageAgeDays(
+  sentAt: string | null | undefined,
+  nowMs = Date.now()
+): number | null {
+  if (!sentAt) return null;
+  const parsed = Date.parse(sentAt);
+  if (!Number.isFinite(parsed)) return null;
+  return (nowMs - parsed) / MS_PER_DAY;
+}
+
+function classifyStoredEphemeralAuthReason(
+  clause: string
+): "code" | "alert" | null {
+  const c = clause.trim();
+  if (
+    c.startsWith("Recent auth code (") ||
+    c.includes("(\\b(2fa|two[- ]factor")
+  ) {
+    return "code";
+  }
+  if (
+    c.startsWith("Recent security alert (") ||
+    c.includes("(\\b(security alert|new sign")
+  ) {
+    return "alert";
+  }
+  return null;
+}
+
 export function matchCriticalProtectPattern(
   subject: string,
-  snippet?: string | null
+  snippet?: string | null,
+  opts?: {
+    sentAt?: string | null;
+    allowExpiredAuthCleanup?: boolean;
+    nowMs?: number;
+  }
 ): string | null {
   const textToScan = `${subject}\n${snippet ?? ""}`;
-  for (const pat of CRITICAL_PROTECT_PATTERNS) {
+
+  for (const pat of PERMANENT_SECURITY_PATTERNS) {
+    if (pat.test(textToScan)) {
+      return `Permanent security credential keyword matched (${pat.source.slice(0, 32)})`;
+    }
+  }
+
+  for (const pat of TRANSACTIONAL_FINANCE_PATTERNS) {
     if (pat.test(textToScan)) {
       return `Critical transactional/security keyword matched (${pat.source.slice(0, 32)})`;
     }
   }
+
+  const allowExpired = Boolean(opts?.allowExpiredAuthCleanup);
+  const ageDays = allowExpired
+    ? getMessageAgeDays(opts?.sentAt, opts?.nowMs)
+    : null;
+
+  for (const pat of EPHEMERAL_AUTH_CODE_PATTERNS) {
+    if (pat.test(textToScan)) {
+      if (
+        allowExpired &&
+        ageDays !== null &&
+        ageDays >= EXPIRED_AUTH_CODE_MIN_AGE_DAYS
+      ) {
+        continue;
+      }
+      return allowExpired
+        ? `Recent auth code (<${EXPIRED_AUTH_CODE_MIN_AGE_DAYS} days old) protected (${pat.source.slice(0, 32)})`
+        : `Critical transactional/security keyword matched (${pat.source.slice(0, 32)})`;
+    }
+  }
+
+  for (const pat of EPHEMERAL_AUTH_ALERT_PATTERNS) {
+    if (pat.test(textToScan)) {
+      if (
+        allowExpired &&
+        ageDays !== null &&
+        ageDays >= EXPIRED_AUTH_ALERT_MIN_AGE_DAYS
+      ) {
+        continue;
+      }
+      return allowExpired
+        ? `Recent security alert (<${EXPIRED_AUTH_ALERT_MIN_AGE_DAYS} days old) protected (${pat.source.slice(0, 32)})`
+        : `Critical transactional/security keyword matched (${pat.source.slice(0, 32)})`;
+    }
+  }
+
   return null;
 }
 
@@ -129,11 +231,15 @@ export function matchCriticalProtectPattern(
  * batch staging, Restore validation, and execution preflight.
  */
 export function collectProtectionReasons(input: {
-  msg: Pick<MessageRecord, "subject" | "protected_reason" | "flags">;
+  msg: Pick<MessageRecord, "subject" | "protected_reason" | "flags"> & {
+    sent_at?: string | null;
+  };
   thread?: Pick<ThreadHistory, "has_user_reply" | "has_multi_human_exchange"> | null;
   snippet?: string | null;
   isWhitelisted: boolean;
   actionType?: ActionType | "evaluate";
+  allowExpiredAuthCleanup?: boolean;
+  nowMs?: number;
 }): string[] {
   const reasons: string[] = [];
 
@@ -161,11 +267,57 @@ export function collectProtectionReasons(input: {
     ) {
       reasons.push("Multi-party human conversation detected across thread");
     }
+
+    const allowExpired = Boolean(input.allowExpiredAuthCleanup);
+    const liveCrit = matchCriticalProtectPattern(
+      input.msg.subject,
+      input.snippet,
+      {
+        sentAt: input.msg.sent_at,
+        allowExpiredAuthCleanup: allowExpired,
+        nowMs: input.nowMs,
+      }
+    );
+
     if (input.msg.protected_reason) {
-      reasons.push(input.msg.protected_reason);
-    } else {
-      const crit = matchCriticalProtectPattern(input.msg.subject, input.snippet);
-      if (crit) reasons.push(crit);
+      if (!allowExpired) {
+        reasons.push(input.msg.protected_reason);
+      } else {
+        const ageDays = getMessageAgeDays(input.msg.sent_at, input.nowMs);
+        const clauses = input.msg.protected_reason
+          .split(";")
+          .map((s) => s.trim())
+          .filter(Boolean);
+        for (const clause of clauses) {
+          const ephem = classifyStoredEphemeralAuthReason(clause);
+          if (ephem === "code") {
+            if (
+              ageDays === null ||
+              ageDays < EXPIRED_AUTH_CODE_MIN_AGE_DAYS
+            ) {
+              reasons.push(
+                `Recent auth code (<${EXPIRED_AUTH_CODE_MIN_AGE_DAYS} days old) protected`
+              );
+            }
+          } else if (ephem === "alert") {
+            if (
+              ageDays === null ||
+              ageDays < EXPIRED_AUTH_ALERT_MIN_AGE_DAYS
+            ) {
+              reasons.push(
+                `Recent security alert (<${EXPIRED_AUTH_ALERT_MIN_AGE_DAYS} days old) protected`
+              );
+            }
+          } else if (!reasons.includes(clause)) {
+            reasons.push(clause);
+          }
+        }
+        if (liveCrit && !reasons.includes(liveCrit)) {
+          reasons.push(liveCrit);
+        }
+      }
+    } else if (liveCrit) {
+      reasons.push(liveCrit);
     }
   }
 

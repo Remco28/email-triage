@@ -408,6 +408,7 @@ export class DecisionsRunner {
     uids: number[];
     rubric: DecisionRubric;
     include_body?: boolean;
+    allow_expired_auth_cleanup?: boolean;
   }): Promise<DecisionsBatchReport> {
     // Validate unique question IDs
     const seenQ = new Set<string>();
@@ -461,6 +462,7 @@ export class DecisionsRunner {
             msg.sender_address
           ),
           actionType: "evaluate",
+          allowExpiredAuthCleanup: Boolean(input.allow_expired_auth_cleanup),
         });
         const isProtected = protectionReasons.length > 0;
         if (isProtected) {
@@ -484,6 +486,9 @@ export class DecisionsRunner {
           uid: msg.uid,
           folder: msg.folder,
           thread_key: msg.thread_key,
+          sender_address: msg.sender_address,
+          subject: msg.subject,
+          sent_at: msg.sent_at,
           has_user_reply: thread.has_user_reply,
           answers: {},
           overall_confidence: 0,
@@ -544,6 +549,7 @@ export class DecisionsRunner {
             msg.sender_address
           ),
           actionType: "evaluate",
+          allowExpiredAuthCleanup: Boolean(input.allow_expired_auth_cleanup),
         });
 
         const contextText = buildCompactContext(msg, thread, snippet);

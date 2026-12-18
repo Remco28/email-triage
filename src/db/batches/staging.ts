@@ -61,6 +61,7 @@ export function stageActionBatchInDb(
     folder?: string;
     created_by?: "user" | "agent";
     require_sent_sync?: boolean;
+    allow_expired_auth_cleanup?: boolean;
     items: Array<{
       uid: number;
       folder?: string;
@@ -289,6 +290,7 @@ export function stageActionBatchInDb(
       snippet: cachedBody?.plain_snippet ?? null,
       isWhitelisted: isWl,
       actionType: input.action_type,
+      allowExpiredAuthCleanup: Boolean(input.allow_expired_auth_cleanup),
     });
 
     if (reasons.length > 0) {
@@ -378,8 +380,8 @@ export function stageActionBatchInDb(
     repo.db
       .query(
         `INSERT INTO action_batches (
-          id, account_id, title, action_type, source_label, target_label, summary_reason, status, created_by, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`
+          id, account_id, title, action_type, source_label, target_label, allow_expired_auth_cleanup, summary_reason, status, created_by, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`
       )
       .run(
         batchId,
@@ -388,6 +390,7 @@ export function stageActionBatchInDb(
         input.action_type,
         normalizedSourceLabel,
         input.target_label ? input.target_label.trim() : null,
+        input.allow_expired_auth_cleanup ? 1 : 0,
         input.summary_reason,
         input.created_by ?? "agent",
         createdAt

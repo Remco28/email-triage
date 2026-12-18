@@ -445,4 +445,255 @@ describe("Milestones 3 & 4: Decisions API Triage, Thread Protection & Live MCP S
       rmSync(daemonDir, { recursive: true, force: true });
     }
   });
+
+  test("expired 2FA & security alert opt-in enforces age floors, permanent backup-code blocks, sticky protected_reason, and execute-time preflight", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "email-triage-exp-auth-"));
+    const srv = new MockImapServer("frank@gmail.com", "pw");
+    const dayMs = 24 * 60 * 60 * 1000;
+    const daysAgoUtc = (days: number) =>
+      new Date(Date.now() - days * dayMs).toUTCString();
+
+    try {
+      // UID 1: Old 2FA verification code (60d old -> eligible ONLY with opt-in)
+      srv.addEmail("INBOX", {
+        gmThrid: "auth-1",
+        flags: [],
+        from: "no-reply@substack.com",
+        to: ["frank@gmail.com"],
+        subject: "483180 is your Substack verification code",
+        date: daysAgoUtc(60),
+        messageId: "<auth-1@substack.com>",
+        textBody: "Your one-time verification code is 483180.",
+      });
+      // UID 2: Old sign-in alert (90d old -> eligible ONLY with opt-in)
+      srv.addEmail("INBOX", {
+        gmThrid: "auth-2",
+        flags: [],
+        from: "no-reply@dropbox.com",
+        to: ["frank@gmail.com"],
+        subject: "Security alert: New sign-in to your account",
+        date: daysAgoUtc(90),
+        messageId: "<auth-2@dropbox.com>",
+        textBody: "We noticed a new sign-in from Linux.",
+      });
+      // UID 3: Fresh 2FA code (2d old -> MUST stay blocked even with opt-in)
+      srv.addEmail("INBOX", {
+        gmThrid: "auth-3",
+        flags: [],
+        from: "no-reply@paypal.com",
+        to: ["frank@gmail.com"],
+        subject: "Your PayPal security code is 991122",
+        date: daysAgoUtc(2),
+        messageId: "<auth-3@paypal.com>",
+        textBody: "Enter 991122 within 10 minutes.",
+      });
+      // UID 4: Recent sign-in alert (15d old < 30d -> MUST stay blocked even with opt-in)
+      srv.addEmail("INBOX", {
+        gmThrid: "auth-4",
+        flags: [],
+        from: "no-reply@google.com",
+        to: ["frank@gmail.com"],
+        subject: "Security alert: New sign-in on Chrome",
+        date: daysAgoUtc(15),
+        messageId: "<auth-4@google.com>",
+        textBody: "New sign-in detected.",
+      });
+      // UID 5: Old permanent 2FA backup/recovery codes (365d old -> NEVER bypassable)
+      srv.addEmail("INBOX", {
+        gmThrid: "auth-5",
+        flags: [],
+        from: "security@github.com",
+        to: ["frank@gmail.com"],
+        subject: "Your 2FA backup codes and recovery key",
+        date: daysAgoUtc(365),
+        messageId: "<auth-5@github.com>",
+        textBody: "Store these backup codes in a safe place.",
+      });
+      // UID 6: Old order confirmation receipt (365d old -> NEVER bypassable)
+      srv.addEmail("INBOX", {
+        gmThrid: "auth-6",
+        flags: [],
+        from: "orders@vendor.com",
+        to: ["frank@gmail.com"],
+        subject: "Order confirmation #99221",
+        date: daysAgoUtc(365),
+        messageId: "<auth-6@vendor.com>",
+        textBody: "Thanks for your order.",
+      });
+      // Sent message so Sent sync is verified
+      srv.addEmail("[Gmail]/Sent Mail", {
+        gmThrid: "sent-other",
+        flags: ["\\Seen"],
+        from: "frank@gmail.com",
+        to: ["friend@example.com"],
+        subject: "Hi",
+        date: daysAgoUtc(5),
+        messageId: "<sent-other@gmail.com>",
+        textBody: "Hello",
+      });
+
+      const port = await srv.start();
+      const db = openDatabase(join(dir, "triage.db"));
+      const repo = new TriageRepository(db);
+      const secrets = new MemorySecretStore();
+      const imap = new ImapEngine(repo, secrets, { allowInsecureLocalTest: true });
+      const approveAllFetch: FetchLike = async () =>
+        new Response(
+          JSON.stringify({
+            answers: {
+              is_expired_auth: { noul: 0.99, confidence: 0.99 },
+            },
+            usage: { total_input_tokens: 150 },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      const decisions = new DecisionsRunner(repo, secrets, approveAllFetch);
+      await secrets.set(GEMINI_API_KEY_SECRET, "AIza-test-exp-auth");
+
+      const acct = repo.createAccount({
+        label: "Frank",
+        imap_host: "127.0.0.1",
+        imap_port: port,
+        use_tls: false,
+        username: "frank@gmail.com",
+        secret_ref: "acct-exp-auth",
+        provider_kind: "gmail",
+      });
+      await secrets.set(accountSecretKey(acct.id), "pw");
+      await imap.verifyAndDiscover(acct);
+      await imap.syncHeadersBatch(acct.id, "INBOX", { batch_size: 50 });
+      await imap.syncHeadersBatch(acct.id, "[Gmail]/Sent Mail", { batch_size: 50 });
+
+      const deps = { repo, imap, decisions };
+      const rubric = {
+        name: "Expired 2FA sweep",
+        goal: "Identify expired one-time login codes and old sign-in alerts",
+        intended_action: "trash" as const,
+        high_certainty_threshold: 0.9,
+        questions: [
+          {
+            id: "is_expired_auth",
+            type: "noul" as const,
+            instructions: "Is this an expired one-time auth code or routine old sign-in alert?",
+            act_on: ["yes"],
+          },
+        ],
+      };
+
+      // 1. Default (allow_expired_auth_cleanup omitted -> false): ALL 6 are hard-protected
+      //    and their protected_reason is persisted in SQLite.
+      const defaultEval = (await invokeMcpTool(
+        deps,
+        "evaluate_with_decisions",
+        {
+          account_id: acct.id,
+          folder: "INBOX",
+          uids: [1, 2, 3, 4, 5, 6],
+          include_body: false,
+          rubric,
+        },
+        "test-agent"
+      )) as { protected_uids: number[]; high_certainty_uids: number[] };
+      expect(defaultEval.protected_uids.sort((a, b) => a - b)).toEqual([
+        1, 2, 3, 4, 5, 6,
+      ]);
+      expect(defaultEval.high_certainty_uids).toEqual([]);
+      expect(repo.getMessage(acct.id, "INBOX", 1)!.protected_reason).toContain(
+        "Critical transactional/security keyword matched"
+      );
+
+      // Default staging also blocks all 6
+      const defaultStage = (await invokeMcpTool(
+        deps,
+        "stage_action_batch",
+        {
+          account_id: acct.id,
+          title: "Blocked default sweep",
+          action_type: "trash",
+          summary_reason: "Should be blocked without opt-in",
+          uids: [1, 2, 3, 4, 5, 6],
+        },
+        "test-agent"
+      )) as { batch_id: string | null; staged_count: number; skipped_protected_count: number };
+      expect(defaultStage.batch_id).toBeNull();
+      expect(defaultStage.staged_count).toBe(0);
+      expect(defaultStage.skipped_protected_count).toBe(6);
+
+      // 2. Opt-in (allow_expired_auth_cleanup: true):
+      //    UIDs 1 (60d code) & 2 (90d alert) unlock despite sticky protected_reason;
+      //    UIDs 3 (<7d code), 4 (<30d alert), 5 (backup codes), 6 (order receipt) stay hard-blocked!
+      const optInEval = (await invokeMcpTool(
+        deps,
+        "evaluate_with_decisions",
+        {
+          account_id: acct.id,
+          folder: "INBOX",
+          uids: [1, 2, 3, 4, 5, 6],
+          include_body: false,
+          allow_expired_auth_cleanup: true,
+          rubric,
+        },
+        "test-agent"
+      )) as { protected_uids: number[]; high_certainty_uids: number[] };
+      expect(optInEval.high_certainty_uids.sort((a, b) => a - b)).toEqual([1, 2]);
+      expect(optInEval.protected_uids.sort((a, b) => a - b)).toEqual([3, 4, 5, 6]);
+
+      // Staging WITHOUT opt-in still blocks UIDs 1 & 2 even after opt-in evaluation!
+      const defaultStageAfter = (await invokeMcpTool(
+        deps,
+        "stage_action_batch",
+        {
+          account_id: acct.id,
+          title: "Still blocked without opt-in",
+          action_type: "trash",
+          summary_reason: "No opt-in on stage",
+          uids: [1, 2],
+        },
+        "test-agent"
+      )) as { batch_id: string | null; staged_count: number };
+      expect(defaultStageAfter.batch_id).toBeNull();
+      expect(defaultStageAfter.staged_count).toBe(0);
+
+      // Staging WITH opt-in stages ONLY UIDs 1 & 2 (skipping 3, 4, 5, 6)
+      const optInStage = (await invokeMcpTool(
+        deps,
+        "stage_action_batch",
+        {
+          account_id: acct.id,
+          title: "Expired 2FA & Sign-in Alerts",
+          action_type: "trash",
+          summary_reason: "Expired auth cleanup",
+          allow_expired_auth_cleanup: true,
+          uids: [1, 2, 3, 4, 5, 6],
+        },
+        "test-agent"
+      )) as { batch_id: string | null; staged_count: number; skipped_protected_count: number };
+      expect(optInStage.batch_id).not.toBeNull();
+      expect(optInStage.staged_count).toBe(2);
+      expect(optInStage.skipped_protected_count).toBe(4);
+
+      const detail = repo.getActionBatchDetail(optInStage.batch_id!)!;
+      expect(detail.allow_expired_auth_cleanup).toBe(true);
+      expect(detail.items.map((it) => it.uid).sort((a, b) => a - b)).toEqual([1, 2]);
+
+      const summaries = repo.listActionBatchSummaries(acct.id);
+      expect(summaries[0]!.allow_expired_auth_cleanup).toBe(true);
+
+      // Execute MUST move UIDs 1 & 2 to Trash (not silently skipped by execute-time preflight!)
+      const execRes = await imap.executeActionBatch(optInStage.batch_id!);
+      expect(execRes.executed_count).toBe(2);
+      expect(execRes.skipped_count).toBe(0);
+      expect(execRes.failed_count).toBe(0);
+
+      // Undo restores both back to INBOX cleanly
+      const undoRes = await imap.undoActionBatch(optInStage.batch_id!);
+      expect(undoRes.restored_count).toBe(2);
+      expect(undoRes.failed_count).toBe(0);
+
+      db.close();
+    } finally {
+      await srv.stop();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

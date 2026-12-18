@@ -299,11 +299,13 @@ export async function executeActionBatchOperation(
             subject: it.subject,
             protected_reason: null,
             flags: [],
+            sent_at: it.sent_at,
           },
           thread,
           snippet: cachedBody?.plain_snippet ?? null,
           isWhitelisted: isWl,
           actionType: batch.action_type,
+          allowExpiredAuthCleanup: Boolean(batch.allow_expired_auth_cleanup),
         });
         if (reasons.length > 0) {
           skippedCount++;

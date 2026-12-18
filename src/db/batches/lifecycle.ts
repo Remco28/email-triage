@@ -368,6 +368,7 @@ export function toggleBatchItemExcludedInDb(
         thread,
         isWhitelisted: isWl,
         actionType: batch.action_type,
+        allowExpiredAuthCleanup: Boolean(batch.allow_expired_auth_cleanup),
       });
       if (reasons.length > 0) {
         return {
@@ -483,6 +484,7 @@ export function restoreAllExcludedInBatchInDb(
           thread,
           isWhitelisted: isWl,
           actionType: batch.action_type,
+          allowExpiredAuthCleanup: Boolean(batch.allow_expired_auth_cleanup),
         });
         if (reasons.length > 0) {
           blocked++;

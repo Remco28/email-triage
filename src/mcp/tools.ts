@@ -220,6 +220,7 @@ export async function invokeMcpTool(
         uids: args.uids,
         rubric: args.rubric as DecisionRubric,
         include_body: args.include_body,
+        allow_expired_auth_cleanup: args.allow_expired_auth_cleanup,
       });
 
       deps.repo.logMcpActivity({
@@ -438,6 +439,7 @@ export async function invokeMcpTool(
         folder: args.folder,
         created_by: "agent",
         require_sent_sync: true,
+        allow_expired_auth_cleanup: args.allow_expired_auth_cleanup,
         items: resolvedItems,
       });
       if (!res.batch) {
