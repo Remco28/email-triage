@@ -328,17 +328,25 @@ export class DecisionsRunner {
       if (res.ok) {
         return (await res.json()) as Record<string, unknown>;
       }
+      const errText = await res.text();
       if ((res.status === 429 || res.status === 503) && attempt < maxRetries) {
-        const retryAfterSec = Number(res.headers?.get?.("retry-after") ?? "");
+        const retryAfterHdr = Number(res.headers?.get?.("retry-after") ?? "");
+        const bodyRetryMatch = errText.match(/retry in\s+(\d+(?:\.\d+)?)s/i);
+        const bodyRetrySec = bodyRetryMatch ? Number(bodyRetryMatch[1]) : Number.NaN;
+        const suggestedSec =
+          Number.isFinite(retryAfterHdr) && retryAfterHdr > 0
+            ? retryAfterHdr
+            : Number.isFinite(bodyRetrySec) && bodyRetrySec > 0
+              ? bodyRetrySec
+              : 0;
         const baseMs =
-          Number.isFinite(retryAfterSec) && retryAfterSec > 0
-            ? Math.min(15_000, retryAfterSec * 1000)
-            : 800 * Math.pow(2, attempt);
-        const jitterMs = Math.floor(Math.random() * 350);
+          suggestedSec > 0
+            ? Math.min(35_000, Math.ceil(suggestedSec * 1000))
+            : 1000 * Math.pow(2, attempt);
+        const jitterMs = Math.floor(Math.random() * 400);
         await new Promise((r) => setTimeout(r, baseMs + jitterMs));
         continue;
       }
-      const errText = await res.text();
       throw new Error(
         `Decisions API error (${res.status}): ${errText.slice(0, 200)}`
       );
