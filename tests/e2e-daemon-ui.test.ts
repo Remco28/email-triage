@@ -48,10 +48,37 @@ describe("Milestone 5: End-to-End Daemon + UI API + Undo + Clean Install Footpri
   });
 
   test("full flow: UI account onboarding -> UI API key -> MCP staging -> UI exclude -> UI execute -> body purge -> UI undo", async () => {
-    // 1. UI serves HTML, CSS, and bundled JS
+    // 1. UI serves HTML, CSS, bundled JS, and site icons/favicons
     const indexRes = await fetch(`${daemon.url}/`);
     expect(indexRes.status).toBe(200);
-    expect(await indexRes.text()).toContain("Email Triage");
+    const indexHtml = await indexRes.text();
+    expect(indexHtml).toContain("Email Triage");
+    expect(indexHtml).toContain('href="/favicon.svg"');
+    expect(indexHtml).toContain('href="/favicon.ico"');
+    expect(indexHtml).toContain('href="/apple-touch-icon.png"');
+
+    const svgRes = await fetch(`${daemon.url}/favicon.svg`);
+    expect(svgRes.status).toBe(200);
+    expect(svgRes.headers.get("content-type")).toContain("image/svg+xml");
+    expect(await svgRes.text()).toContain("<svg");
+
+    const icoRes = await fetch(`${daemon.url}/favicon.ico`);
+    expect(icoRes.status).toBe(200);
+    expect(icoRes.headers.get("content-type")).toContain("image/x-icon");
+    const icoBytes = new Uint8Array(await icoRes.arrayBuffer());
+    expect(icoBytes.length).toBeGreaterThan(100);
+    // ICO header: reserved=0x0000, type=0x0001 (icon)
+    expect(icoBytes[0]).toBe(0);
+    expect(icoBytes[1]).toBe(0);
+    expect(icoBytes[2]).toBe(1);
+    expect(icoBytes[3]).toBe(0);
+
+    const pngRes = await fetch(`${daemon.url}/apple-touch-icon.png`);
+    expect(pngRes.status).toBe(200);
+    expect(pngRes.headers.get("content-type")).toContain("image/png");
+    const pngBytes = new Uint8Array(await pngRes.arrayBuffer());
+    // PNG magic signature: 89 50 4E 47
+    expect(Array.from(pngBytes.slice(0, 4))).toEqual([0x89, 0x50, 0x4e, 0x47]);
 
     const cssRes = await fetch(`${daemon.url}/styles.css`);
     expect(cssRes.status).toBe(200);

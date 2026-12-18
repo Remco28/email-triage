@@ -44,7 +44,18 @@ for ($i = 0; $i -lt 30; $i++) {
 Start-Process $Url
 
 $tray = New-Object System.Windows.Forms.NotifyIcon
-$tray.Icon = [System.Drawing.SystemIcons]::Application
+$IconPath = Join-Path $RootDir "src\ui\favicon.ico"
+$customIcon = $null
+if (Test-Path $IconPath) {
+  try {
+    $customIcon = New-Object System.Drawing.Icon($IconPath)
+    $tray.Icon = $customIcon
+  } catch {
+    $tray.Icon = [System.Drawing.SystemIcons]::Application
+  }
+} else {
+  $tray.Icon = [System.Drawing.SystemIcons]::Application
+}
 $tray.Text = "Email Triage ($Url)"
 $tray.Visible = $true
 $tray.ShowBalloonTip(5000, "Email Triage Ready", "Use tray menu > Show Unlock Code to unlock the Review UI.", [System.Windows.Forms.ToolTipIcon]::Info)
@@ -68,6 +79,7 @@ $exitItem = $menu.Items.Add("Exit Email Triage")
 $exitItem.Add_Click({
   $tray.Visible = $false
   $tray.Dispose()
+  if ($customIcon) { $customIcon.Dispose() }
   if ($daemonProc -and -not $daemonProc.HasExited) {
     try {
       # Graceful shutdown over stdin pipe so active IMAP chunks drain and persist undo records!

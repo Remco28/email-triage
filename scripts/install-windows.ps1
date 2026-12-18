@@ -50,6 +50,10 @@ if (-not $NoStartMenu) {
   $Shortcut.Arguments = "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$RepoRoot\scripts\tray-windows.ps1`""
   $Shortcut.WorkingDirectory = $RepoRoot
   $Shortcut.Description = "Email Triage — Agent-Operated, Human-Approved Inbox Cleanup ($ShortcutMarker)"
+  $IconPath = Join-Path $RepoRoot "src\ui\favicon.ico"
+  if (Test-Path $IconPath) {
+    $Shortcut.IconLocation = "$IconPath,0"
+  }
   $Shortcut.Save()
   $CreatedFiles += $ShortcutPath
 }

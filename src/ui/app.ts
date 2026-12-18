@@ -1206,6 +1206,16 @@ function renderHistoryView(): string {
   </div>`;
 }
 
+function renderBrandIcon(): string {
+  return `<svg class="brand-icon" viewBox="0 0 32 32" aria-hidden="true">
+    <rect class="brand-tile" x="1.25" y="1.25" width="29.5" height="29.5" rx="4" stroke-width="1.5"/>
+    <path d="M6.5 9.5 H25.5 V15.5 M6.5 9.5 V21.5 H15" fill="none" stroke="#ffffff" stroke-width="2.2" stroke-linecap="square" stroke-linejoin="miter"/>
+    <path d="M6.8 10 L16 16.5 L25.2 10" fill="none" stroke="#ffffff" stroke-width="2.1" stroke-linejoin="miter"/>
+    <rect x="16.5" y="16" width="10.5" height="10.5" rx="2" fill="#4ade80"/>
+    <path d="M19.1 21.3 L21.1 23.3 L24.6 19.1" fill="none" stroke="#09090b" stroke-width="2.1" stroke-linecap="square" stroke-linejoin="miter"/>
+  </svg>`;
+}
+
 function render(opts?: { scrollSelected?: boolean }): void {
   applyTheme();
   const root = document.getElementById("app");
@@ -1228,7 +1238,7 @@ function render(opts?: { scrollSelected?: boolean }): void {
       <header class="topbar">
         <div class="brand-group">
           <span class="wordmark">
-            <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="5" width="18" height="14" rx="1"/><path d="m3 7 9 6 9-6"/></svg>
+            ${renderBrandIcon()}
             Email Triage
           </span>
         </div>
@@ -1257,7 +1267,7 @@ function render(opts?: { scrollSelected?: boolean }): void {
     <header class="topbar">
       <div class="brand-group">
         <span class="wordmark">
-          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="5" width="18" height="14" rx="1"/><path d="m3 7 9 6 9-6"/></svg>
+          ${renderBrandIcon()}
           Email Triage
         </span>
         ${

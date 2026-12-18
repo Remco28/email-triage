@@ -487,6 +487,36 @@ export async function startDaemon(opts?: DaemonOptions): Promise<RunningDaemon> 
             },
           });
         }
+        if ((req.method === "GET" || req.method === "HEAD") && path === "/favicon.svg") {
+          const svgPath = join(PROJECT_ROOT, "src", "ui", "favicon.svg");
+          return new Response(req.method === "HEAD" ? null : readFileSync(svgPath, "utf8"), {
+            headers: {
+              "content-type": "image/svg+xml; charset=utf-8",
+              "cache-control": "no-cache",
+              "x-content-type-options": "nosniff",
+            },
+          });
+        }
+        if ((req.method === "GET" || req.method === "HEAD") && path === "/favicon.ico") {
+          const icoPath = join(PROJECT_ROOT, "src", "ui", "favicon.ico");
+          return new Response(req.method === "HEAD" ? null : readFileSync(icoPath), {
+            headers: {
+              "content-type": "image/x-icon",
+              "cache-control": "no-cache",
+              "x-content-type-options": "nosniff",
+            },
+          });
+        }
+        if ((req.method === "GET" || req.method === "HEAD") && path === "/apple-touch-icon.png") {
+          const pngPath = join(PROJECT_ROOT, "src", "ui", "apple-touch-icon.png");
+          return new Response(req.method === "HEAD" ? null : readFileSync(pngPath), {
+            headers: {
+              "content-type": "image/png",
+              "cache-control": "no-cache",
+              "x-content-type-options": "nosniff",
+            },
+          });
+        }
         if (req.method === "GET" && path === "/app.js") {
           const distJs = join(PROJECT_ROOT, "dist", "ui", "app.js");
           if (existsSync(distJs)) {

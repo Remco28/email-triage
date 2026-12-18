@@ -89,6 +89,23 @@ body.is-resizing .preview-iframe {
   vertical-align: middle;
 }
 
+.brand-icon {
+  width: 18px;
+  height: 18px;
+  flex-shrink: 0;
+  display: inline-block;
+  vertical-align: middle;
+}
+
+.brand-icon .brand-tile {
+  fill: #141416;
+  stroke: #141416;
+}
+
+[data-theme="dark"] .brand-icon .brand-tile {
+  stroke: #3f3f46;
+}
+
 /* =========================================================
    Top Command Bar (generous spacing, single crisp line)
    ========================================================= */
