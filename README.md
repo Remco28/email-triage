@@ -4,13 +4,19 @@ Local-first, agent-operated, human-approved email cleanup utility for Gmail, Goo
 
 ## Core Principles
 
-- **Agent-Operated, Human-Approved:** AI agents (T3 Code, Claude Code, Codex, Antigravity) discover, cluster, evaluate, and stage named action batches over MCP. **Direct IMAP deletion is omitted from the MCP surface** — only your click in the local Review UI executes `trash`, `archive`, `label`, `label_and_archive`, or `undo`.
+- **Agent-Operated, Human-Approved:** AI agents (T3 Code, Claude Code, Codex, Antigravity) discover, cluster, evaluate, and stage named action batches over MCP. **Direct IMAP deletion is omitted from the MCP surface** — only your click in the local Review UI executes `trash`, `archive`, `label`, `remove_label`, `label_and_archive`, or `undo`. Permanent deletion (`expunge`) is disabled; Trash always moves to the verified Trash folder.
 - **Token-Efficient 3-Tier Funnel:**
-  1. **Tier 0 (Header-Only):** Server-side IMAP `SEARCH` + header-only sync (`X-GM-THRID` + RFC 5322 threading headers) across Inbox and Sent.
-  2. **Tier 1 (Daemon-Run Google Decisions API):** Agent authors custom rubrics for your goal; the local daemon fetches bounded bodies into `ephemeral_bodies` (with TTL) and scores them in parallel via `gemini-decision-2` (`$0.10 / 1M` input tokens, `$0` output) without spending agent context.
-  3. **Tier 2 (Agent Escalation):** Only borderline / low-certainty emails are read by the CLI agent.
-  4. **Tier 3 (Human Review UI):** Paper & Carbon Ink 3-pane workspace with Compact Searchable Table, stylized certainty meters, permanent reading preview (trackers blocked by default), and one-click Undo.
+  1. **Tier 0 (Header-Only):** Server-side IMAP `SEARCH` (sender, date range, folder, Gmail raw query) + header-only sync (`X-GM-THRID` + RFC 5322 threading headers) across Inbox and Sent. Full Sent sync is enforced before staging or executing Trash so replied threads are never trashed.
+  2. **Tier 1 (Daemon-Run Google Decisions API):** Agent authors custom rubrics for your goal; the local daemon fetches bounded bodies into `ephemeral_bodies` (with TTL), deduplicates identical-context messages in-batch, retries `429`/`503` rate limits automatically, and scores them via `gemini-decision-2` (`$0.10 / 1M` input tokens, `$0` output) without spending agent context.
+  3. **Tier 2 (Agent Escalation):** Only borderline / low-certainty emails are read by the CLI agent. `fetch_ephemeral_snippets` supports `warm_ui_only: true` (~99% token savings) to pre-load UI previews without dumping body text into agent context, and `stage_action_batch` supports compact `uids` and SQLite `query` selectors for 1,000-email chunks.
+  4. **Tier 3 (Human Review UI):** Paper & Carbon Ink viewport-locked, resizable 3-pane workspace with Compact Searchable Table (`J`/`K` scroll-follow, `X` exclude/restore, bulk restore-all, exact-address whitelisting with auto-reconciliation), permanent full-height reading preview (trackers blocked by default in a strict-CSP sandboxed iframe), and reversible one-click Undo.
 - **100% UI-Managed Encrypted Credentials:** Enter IMAP App Passwords and your optional Google Decisions API key directly in **Accounts & Keys**. Secrets are encrypted via Windows DPAPI on Windows, `libsecret` on desktop Linux, or AES-256-GCM local vault on WSL2/headless Linux.
+
+## MCP Tools (Stage-Only Surface)
+
+- **Discovery & Cache:** `list_accounts`, `list_folders`, `imap_count_messages`, `sync_headers_batch`, `cluster_senders`, `list_cached_messages`, `inspect_thread_history`
+- **Verification & Previews:** `evaluate_with_decisions`, `fetch_ephemeral_snippets` (supports `warm_ui_only: true`)
+- **Rules & Staging:** `manage_sender_rule`, `stage_action_batch` (supports `items`, compact `uids`, or SQLite `query`; actions: `trash`, `archive`, `label`, `remove_label`, `label_and_archive`), `get_staged_batches` (`status: "all"` or specific status), `purge_ephemeral_cache`
 
 ## Quickstart
 

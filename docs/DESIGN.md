@@ -1,10 +1,10 @@
 # Email-Triage — Living Design & Decisions Doc
 
-**Status:** Planning & Alignment (Pre-Build)  
-**Last Updated:** 2026-12-17  
-**Owner:** Frank + Antigravity (`antigravity-5707`)
+**Status:** Built, Safety-Hardened (3-Round Review Loop), & Live-Verified on Gmail  
+**Last Updated:** 2026-12-18  
+**Owner:** Frank + Antigravity
 
-This document tracks our evolving architectural and product decisions before implementation begins. Everything here remains open to refinement until we lock the build plan.
+This document tracks our settled architectural, safety, and UX decisions alongside the shipped MCP surface and verified Gmail IMAP behaviors.
 
 ---
 
@@ -28,16 +28,17 @@ This document tracks our evolving architectural and product decisions before imp
 | **Credentials & API Keys** | **100% UI-Managed (Encrypted Local Store)** | Confirmed by Frank (2026-12-17). All IMAP App Passwords and the Google Decisions API key are entered, tested, and managed inside the app UI (no manual `.env` or config-file edits). Encrypted via Windows DPAPI on Windows, OS keyring on desktop Linux, or encrypted local vault on WSL2/headless Linux. |
 | **Multi-Account Support** | **First-Class Multi-Account in UI & DB** | Supports logging into multiple Gmail/Workspace accounts from one machine (e.g., triaging a family member's inbox from Frank's own computer), while still shipping a clean Windows installer/uninstaller for standalone self-use. |
 | **Agent Control Surface** | **External Agent Interface (e.g., T3 Code / CLI) via MCP** | Confirmed (2026-12-17). All conversational instructions/steering happen in T3 Code (or any MCP-capable CLI); the Email-Triage Web UI is strictly the human review, preview, approval, undo, and credential-management surface (no duplicate chat box). |
-| **UI Structure (Locked)** | **Chunk Rail + Compact Searchable Table + Right Third Permanent Reading Pane + Live Stats Strip & Tabs** | Locked via Round 1 & Round 2 decision boards (`explorations/ui-round-1/ui-round-1-decisions.json`, `explorations/ui-round-2/ui-round-2-decisions.json`). Includes chunk-level certainty bar + stylized scannable inline score meters in the table, generous breathing room between elements, and all 6 v1 ergonomics. |
+| **UI Structure (Locked)** | **Viewport-Locked Resizable 3-Pane Workspace: Chunk Rail + Compact Searchable Table + Right Third Permanent Reading Pane + Live Stats Strip & Tabs** | Locked via Round 1 & Round 2 decision boards (`explorations/ui-round-1/ui-round-1-decisions.json`, `explorations/ui-round-2/ui-round-2-decisions.json`). Independent pane scrolling (`100vh` on desktop), draggable column dividers persisted to `localStorage` (double-click to reset), `J`/`K` scroll-follow, bulk restore-all, exact-address whitelisting with live unwhitelist auto-restore, and Dismiss confirmation + History audit visibility. |
 | **Agent Onboarding (MCP)** | **Dedicated "Connect Agent" Guide Inside App UI** | Confirmed by Frank (2026-12-17). Built-in step-by-step instructions + 1-click copyable MCP configs for T3 Code, Claude Code, Codex, and Antigravity CLI, plus a live daemon/agent heartbeat indicator. |
 | **Visual Design (Locked)** | **Paper & Carbon Ink (Utilitarian, Extra Breathing Room)** | Locked by Frank (2026-12-17). Clean, minimal, non-bubbly, task-focused aesthetic: stark paper/chalk surfaces separated by `1px` rules, crisp `2px` corners, inverted ink selection, tabular numerals, surgical color strictly for operational states, generous element spacing for clear visual separation, and zero generic AI-SaaS clichés. |
+| **Site Icon & Favicon (Locked)** | **Direction A — Approved Mail (Solid Carbon Tile + Approve Green Check Seal)** | Locked by Frank (2026-12-18) via `explorations/icon-round-1/decision-board.html`. Crisp carbon `#141416` rounded-square tile (with `#3f3f46` border in dark mode), white envelope outline, and notched bottom-right `#4ade80` approval badge with `#09090b` checkmark. Shipped as `src/ui/favicon.svg`, multi-size `src/ui/favicon.ico` (16/32/48/256px, also used by Windows tray & Start Menu shortcut), `src/ui/apple-touch-icon.png` (180px), and the `.topbar` wordmark icon. |
 | **Email Providers** | **Gmail & Google Workspace first**; Outlook lower priority | Gmail/Workspace: **IMAP TLS (993) + 16-char App Password** (requires 2-Step Verification; zero GCP/OAuth setup). Auth layer abstracts `app_password` vs `xoauth2` so Outlook (which requires OAuth 2.0) or Workspace OAuth can drop in cleanly later. |
-| **Staged Actions** | **`trash`**, **`archive`**, **`label`** (create if missing), and **Batch `undo`** | Supports multi-step cleanup workflows (e.g., proactively label receipts as `Receipts` & archive them first, archive privacy updates, then trash high-certainty holiday/promo blasts). |
-| **Batching & Scale (20k+ emails)** | **Chunked & Grouped by Likeness**, never 20,000 flat checkboxes | Large cleanups are sliced into manageable chunks and grouped by likeness/sub-category (e.g., holiday promos, privacy updates, receipts/invoices). Users review chunk summaries, optionally inspect previews, and approve chunk-by-chunk. |
-| **Decisions API Integration** | **Daemon-executed `gemini-decision-2` with Agent-Authored Rubrics** | Agent supplies dynamic questions/rubrics + target UIDs; daemon loads headers/snippets from local SQLite, runs parallel `gemini-decision-2` calls (`$0.10/1M` input, `$0` output), and returns calibrated scores + low-certainty UIDs without flooding agent context. Graceful fallback to agent-direct classification if no API key is configured. |
-| **Reasons in Review UI** | **Agent-generated natural-language reasons** + structured signals | Agent crafts clear per-batch and per-email explanations alongside confidence scores and thread/rule flags. |
-| **Email Preview Rendering** | **Sanitized HTML in sandboxed `<iframe>` + plain-text fallback** | Bodies fetched for Decisions API verification are cached in `ephemeral_bodies` (strict TTL) so clicking any email in a chunk renders a clean preview instantly. External tracking pixels/images blocked by default with an optional per-message toggle. On-demand preview fetch for header-only items. |
-| **IMAP Safety Invariants** | **1 connection/account, `UIDVALIDITY` checks, RFC 6154 folder discovery, native Gmail threading, daily bandwidth cap** | Never mutate UIDs without verifying `UIDVALIDITY`. Detect `\Trash`, `\Sent`, `\Archive` via IMAP `LIST`. Reconstruct full conversation chains via `X-GM-THRID` (Gmail) + RFC 5322 headers (generic IMAP) across Inbox + Sent so threads with user/human replies at *any* depth are flagged/protected. Track rolling 24h bytes (warn 500 MB, pause body fetches 1,500 MB). |
+| **Staged Actions** | **`trash`**, **`archive`**, **`label`** (create if missing), **`remove_label`** (Gmail), **`label_and_archive`**, and **Batch `undo`** | Permanent `expunge` delete mode is disabled. Supports multi-step cleanup workflows (e.g., proactively label receipts as `Receipts` & archive them first, remove temporary labels cleanly, archive updates, then trash high-certainty promos/newsletters). Empty `0`-item batches are never persisted. |
+| **Batching & Scale (20k+ emails)** | **Chunked & Grouped by Likeness**, never 20,000 flat checkboxes | Large cleanups are sliced into manageable chunks (up to 1,000 per batch) via explicit `items`, compact `uids`, or SQLite `query` selectors (enabling 6,000+ email staging in ~350 tokens while running all safety guards). |
+| **Decisions API Integration** | **Daemon-executed `gemini-decision-2` with Agent-Authored Rubrics** | Uses live `/v1beta/decisions` schema (`model: "gemini-decision-2"`, `input: [{ type: "text", text }]`, object-keyed `questions`). Includes in-batch identical-context deduplication and automatic `429`/`503` backoff (honoring `Retry-After` and Google's `"retry in Xs"` body hint). Graceful fallback to agent-direct classification if no API key is configured. |
+| **Reasons in Review UI** | **Agent-generated natural-language reasons** + daemon-owned Tier-1 provenance | Agent crafts clear per-batch and per-email explanations; Tier-1 confidence & badge provenance are enforced strictly from daemon-recorded Decisions evaluations matching `intended_action`. |
+| **Email Preview Rendering** | **Sanitized HTML in sandboxed `<iframe>` (`sandbox=""`) + strict CSP + plain-text fallback** | Bodies fetched for Decisions API verification (or warmed via `warm_ui_only: true`) are cached in `ephemeral_bodies` (strict TTL) so clicking any email renders a clean preview instantly. External tracking pixels/images blocked by default with an optional per-message toggle. On-demand preview fetch for header-only items. |
+| **IMAP Safety & Gmail Quirks (Verified Live)** | **1 connection/account, `UIDVALIDITY` checks, mandatory Sent sync before Trash, verified Gmail Archive/Undo** | Never mutate UIDs without verifying `UIDVALIDITY`. Detect `\Trash`, `\Sent`, `\All`/`\Archive` via IMAP `LIST`. Reconstruct full conversation chains via `X-GM-THRID` + RFC 5322 headers across Inbox + Sent and re-check live `\Answered` flags before Trash. **Gmail Archive quirk (verified live):** Gmail silently ignores both `UID STORE -X-GM-LABELS (\Inbox)` and `UID MOVE` removal from `INBOX`; `safeArchive` runs `UID MOVE` → `[Gmail]/All Mail` (proving `COPYUID` presence in visible All Mail) then `UID STORE +FLAGS (\Deleted)` + `UID EXPUNGE` on confirmed UIDs still in `INBOX` and verifies removal. **Gmail Archive Undo** runs `UID COPY <allMailUid> INBOX` (never `MOVE` out of All Mail). Track rolling 24h bytes (warn 500 MB, pause body fetches 1,500 MB). |
 
 ---
 
@@ -73,30 +74,29 @@ Tier 3: Human Approval in Local Browser UI (Minimal Manual Effort)
 
 ---
 
-## 4. Draft MCP Tool Surface (Subject to Refinement)
+## 4. Shipped MCP Tool Surface (13 Stage-Only Tools)
 
-* **Account & Discovery**
-  * `list_accounts()` — configured accounts, provider capabilities, connection status, and quick IMAP `STATUS` folder stats.
-  * `imap_count_messages(account_id, folder, search_criteria)` — lightweight pre-flight count + estimated header bandwidth.
+* **Account, Folder & Cache Discovery**
+  * `list_accounts()` — configured accounts, provider capabilities, connection status, `sent_sync_verified`, folder states, and rolling 24h bandwidth & Decisions API metrics.
+  * `list_folders(account_id)` — lists all selectable IMAP folders and custom Gmail labels (sorted `INBOX` → custom labels → system folders) in a single `LIST` call.
+  * `imap_count_messages(account_id, folder, search_criteria)` — lightweight pre-flight count + estimated header bandwidth (`exceeds_preflight_gate` above 2,000).
   * `sync_headers_batch(account_id, folder, search_criteria, batch_size, cursor_uid)` — header-only sync with threading headers and `UIDVALIDITY` tracking.
-  * `cluster_senders(account_id, scope_filter, min_count)` — rank/group senders by volume, size, `List-Unsubscribe`, and replied-thread counts.
+  * `cluster_senders(account_id, folder, min_count, status_filter, limit)` — rank/group senders by volume, size, `List-Unsubscribe`, and replied-thread counts.
+  * `list_cached_messages(account_id, folder, sender, sender_domain, subject_contains, status_filter, limit, offset)` — query local SQLite header cache with zero IMAP traffic.
   * `inspect_thread_history(account_id, thread_key)` — full chronological thread chain across Inbox + Sent (`has_user_reply`, participants, subjects).
 * **Decisions API & Targeted Body Access**
-  * `evaluate_with_decisions(account_id, uids, rubric, include_body, max_chars)` — daemon fetches bounded snippets if needed, runs agent-authored `gemini-decision-2` rubric, caches bodies for UI preview, returns scores + threshold buckets without dumping bodies into agent context.
-  * `fetch_ephemeral_snippets(account_id, uids, max_chars, ttl_minutes)` — Tier 2 escalation tool for the agent to inspect *only* ambiguous/low-certainty emails.
-* **Rules & Staging (No Direct Delete!)**
-  * `manage_sender_rule(account_id, action, pattern, rule_type)` — whitelist / protection / custom notes.
-  * `stage_action_batch(account_id, batch_title, action_type, target_label, summary_reason, items)` — stages a named chunk (`trash` | `archive` | `label`) with per-item confidence & agent-authored reasons.
-  * `get_staged_batches(account_id)` — inspect pending/approved/undone batches awaiting UI action.
+  * `evaluate_with_decisions(account_id, folder, uids, rubric, include_body, max_chars, ttl_minutes)` — daemon fetches bounded snippets if needed, deduplicates identical payloads, runs `gemini-decision-2` with `429`/`503` backoff, caches bodies for UI preview, and returns calibrated buckets without dumping bodies into agent context.
+  * `fetch_ephemeral_snippets(account_id, folder, uids, max_chars, ttl_minutes, warm_ui_only)` — Tier-2 escalation tool for reading ambiguous snippets, or `warm_ui_only: true` (~99% token savings) to pre-warm Review UI previews in SQLite.
+* **Rules & Staging (No Direct Mutation!)**
+  * `manage_sender_rule(account_id, action, pattern, rule_type, note)` — add/list/remove agent-created rules (cannot remove user-created rules).
+  * `stage_action_batch(account_id, title, action_type, target_label, summary_reason, folder, items | uids | query)` — stages a named chunk (`trash` | `archive` | `label` | `remove_label` | `label_and_archive`, max 1,000 items); skips whitelisted/kept/protected/replied/already-staged items and returns `batch_id: null` if 0 items remain.
+  * `get_staged_batches(account_id, status)` — inspect batches (`"all"`, `"pending"`, `"executing"`, `"executed"`, `"undoing"`, `"undone"`, `"dismissed"`).
   * `purge_ephemeral_cache(account_id, mode)` — purge expired or all cached bodies on demand.
 
 ---
 
-## 5. Open Questions to Refine Next
+## 5. Verification Status & Future Enhancements
 
-1. **Utilitarian Visual Direction & Permanent Preview Placement (Round 2 Decision Board):**
-   * Round 1 structure archived at `explorations/ui-round-1/ui-round-1-decisions.json`.
-   * Round 2 exploration at `explorations/ui-round-2/decision-board.html` tests 3 non-generic utilitarian visual directions, permanent preview placement (**Bottom Reading Pane** vs. **Right 3rd Pane**) alongside the Compact Searchable Table, and the in-app **Connect Agent (MCP)** setup guide.
-2. **Gmail Workspace App Password Verification:** Confirm on Frank's actual Gmail & Google Workspace accounts that 2SV + App Passwords (`myaccount.google.com/apppasswords`) are enabled and permitted by Workspace admin policy.
-3. **WSL / Headless Linux Encrypted Vault UX:** Confirm whether an automatic machine-bound encrypted keyfile (`0600`) is preferred over an optional unlock passphrase on daemon start when no OS keyring daemon is available.
-4. **Proactive Workflow Ordering & "Inbox-Only" Filtering:** Confirm default scope (`INBOX` by default so proactively labeled & archived receipts/privacy updates leave the Inbox and are skipped on subsequent passes, with explicit opt-in to search `[Gmail]/All Mail` or specific labels).
+- **Live-Verified on Gmail (`2026-12-18`):** End-to-end verified on both test and personal Gmail accounts (31k+ message inbox): App Password TLS onboarding, `gemini-decision-2` Decisions API scoring, date-range & sender-filtered syncs, `trash`, `archive`, `label`, `remove_label`, `undo`, whitelist/unwhitelist auto-reconciliation, and 6,000+ message bulk staging.
+- **Automated Test Suite:** 24 tests across 5 test files covering SQLite/Janitor, IMAP engine & sanitizer, Decisions API & MCP stdio bridge, end-to-end daemon/UI/installers, and 3-round safety regressions (`bun run typecheck && bun test`).
+- **Future Optional Enhancements:** Outlook/Workspace `xoauth2` auth provider wiring, optional daemon startup passphrase for headless Linux vault keyfile.
