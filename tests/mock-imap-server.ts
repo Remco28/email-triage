@@ -628,6 +628,68 @@ export class MockImapServer {
         const idx = srcBox.messages.findIndex((x) => x.uid === uid);
         if (idx < 0) continue;
         const msg = srcBox.messages[idx]!;
+        const isGmailServer = this.capabilities.includes("X-GM-EXT-1");
+        const isGmailAllMailDest =
+          isGmailServer &&
+          (targetName === "[Gmail]/All Mail" ||
+            targetName === "[Google Mail]/All Mail");
+        const isGmailAllMailSrc =
+          isGmailServer &&
+          (folder === "[Gmail]/All Mail" ||
+            folder === "[Google Mail]/All Mail");
+
+        if (isGmailAllMailDest) {
+          // Real Gmail: UID MOVE from INBOX to [Gmail]/All Mail removes \Inbox while
+          // preserving all other labels and updating/reusing the All Mail entry.
+          const updatedLabels = (msg.gmLabels ?? []).filter((l) =>
+            folder && folder.toUpperCase() === "INBOX"
+              ? l.toLowerCase() !== "\\inbox"
+              : true
+          );
+          const existingAll = msg.gmMsgid
+            ? dstBox.messages.find((x) => x.gmMsgid === msg.gmMsgid)
+            : undefined;
+          if (existingAll) {
+            existingAll.gmLabels = [...updatedLabels];
+            dstUids.push(existingAll.uid);
+          } else {
+            const newUid = dstBox.nextUid++;
+            dstBox.messages.push({
+              ...msg,
+              uid: newUid,
+              flags: [...msg.flags],
+              gmLabels: [...updatedLabels],
+            });
+            dstUids.push(newUid);
+          }
+          continue;
+        }
+
+        if (isGmailAllMailSrc && !isMove && targetName.toUpperCase() === "INBOX") {
+          // Real Gmail: UID COPY from [Gmail]/All Mail to INBOX re-applies \Inbox without duplicating
+          msg.gmLabels = msg.gmLabels ?? [];
+          if (!msg.gmLabels.some((l) => l.toLowerCase() === "\\inbox")) {
+            msg.gmLabels.push("\\Inbox");
+          }
+          const existingInbox = msg.gmMsgid
+            ? dstBox.messages.find((x) => x.gmMsgid === msg.gmMsgid)
+            : undefined;
+          if (existingInbox) {
+            existingInbox.gmLabels = [...msg.gmLabels];
+            dstUids.push(existingInbox.uid);
+          } else {
+            const newUid = dstBox.nextUid++;
+            dstBox.messages.push({
+              ...msg,
+              uid: newUid,
+              flags: [...msg.flags],
+              gmLabels: [...msg.gmLabels],
+            });
+            dstUids.push(newUid);
+          }
+          continue;
+        }
+
         const newUid = dstBox.nextUid++;
         dstBox.messages.push({
           ...msg,
@@ -712,26 +774,19 @@ export class MockImapServer {
                   }
                 }
               } else {
+                if (
+                  lbl.toLowerCase() === "\\inbox" &&
+                  folder &&
+                  folder.toUpperCase() === "INBOX"
+                ) {
+                  // Match REAL Gmail IMAP: `-X-GM-LABELS (\Inbox)` while INBOX is selected
+                  // returns OK but is a silent no-op (does NOT remove the message from INBOX)!
+                  continue;
+                }
                 msg.gmLabels = msg.gmLabels.filter(
                   (l) => l.toLowerCase() !== lbl.toLowerCase()
                 );
-                if (lbl.toLowerCase() === "\\inbox" && folder === "INBOX") {
-                  // Archiving from Gmail INBOX moves/keeps it in [Gmail]/All Mail and removes from INBOX
-                  const allMail = this.ensureMailbox("[Gmail]/All Mail");
-                  const existingAll = allMail.messages.find(
-                    (x) => x.gmMsgid === msg.gmMsgid
-                  );
-                  if (existingAll) {
-                    existingAll.gmLabels = [...msg.gmLabels];
-                  } else {
-                    allMail.messages.push({
-                      ...msg,
-                      uid: allMail.nextUid++,
-                      gmLabels: [...msg.gmLabels],
-                    });
-                  }
-                  toRemoveFromBox.add(msg.uid);
-                } else if (lbl.toLowerCase() !== "\\inbox") {
+                if (lbl.toLowerCase() !== "\\inbox") {
                   const lblBox = this.mailboxes.get(lbl);
                   if (lblBox) {
                     lblBox.messages = lblBox.messages.filter(

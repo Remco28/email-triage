@@ -1079,6 +1079,42 @@ describe("Safety Regressions: IMAP Capabilities, Faults, Concurrency, Gmail Undo
     expect(allMail2?.gmLabels).not.toContain("Receipts");
     expect(allMail2?.gmLabels).toContain("\\Inbox");
 
+    // Plain Gmail archive (UID MOVE -> [Gmail]/All Mail, NOT no-op -X-GM-LABELS \Inbox) + Undo via UID COPY -> INBOX
+    await engine.syncHeadersBatch(acct.id, "INBOX");
+    const refreshed1 = repo
+      .listMessages(acct.id, { folder: "INBOX" })
+      .find((m) => m.gm_msgid === "900001")!;
+    const plainArchive = repo.stageActionBatch({
+      account_id: acct.id,
+      title: "Plain Gmail archive test",
+      action_type: "archive",
+      summary_reason: "Archive while preserving Receipts label",
+      items: [{ uid: refreshed1.uid, confidence: 0.99, reason: "Archive 1" }],
+    });
+    const execArch = await engine.executeActionBatch(plainArchive.batch.id);
+    expect(execArch.executed_count).toBe(1);
+    expect(
+      srv.mailboxes.get("INBOX")!.messages.some((m) => m.gmMsgid === "900001")
+    ).toBe(false);
+    const archivedAllMail = srv.mailboxes
+      .get("[Gmail]/All Mail")!
+      .messages.find((m) => m.gmMsgid === "900001");
+    expect(archivedAllMail?.gmLabels).not.toContain("\\Inbox");
+    expect(archivedAllMail?.gmLabels).toContain("Receipts");
+    const archItemDetail = repo.getActionBatchDetail(plainArchive.batch.id)!.items[0]!;
+    expect(archItemDetail.result_uid).toBe(archivedAllMail!.uid);
+
+    const undoArch = await engine.undoActionBatch(plainArchive.batch.id);
+    expect(undoArch.restored_count).toBe(1);
+    expect(
+      srv.mailboxes.get("INBOX")!.messages.some((m) => m.gmMsgid === "900001")
+    ).toBe(true);
+    expect(
+      srv.mailboxes
+        .get("[Gmail]/All Mail")!
+        .messages.find((m) => m.gmMsgid === "900001")?.gmLabels
+    ).toContain("\\Inbox");
+
     // Execute-time protection recheck (msg 3 whitelisted AFTER staging) + unsafe Undo (msg 4)
     const trashBatch = repo.stageActionBatch({
       account_id: acct.id,

@@ -189,6 +189,32 @@ const state: AppState = {
 
 let eventSource: EventSource | null = null;
 let sseReconnectTimer: number | null = null;
+let lastRenderedSelectedKey: string | null = null;
+
+function loadStoredPaneWidth(key: string): number | null {
+  const raw = localStorage.getItem(key);
+  if (!raw) return null;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 160 ? Math.round(n) : null;
+}
+
+function applyPaneWidths(): void {
+  const rootEl = document.documentElement;
+  const leftW = loadStoredPaneWidth("email-triage:left-pane-w");
+  const rightW = loadStoredPaneWidth("email-triage:right-pane-w");
+  if (leftW !== null) {
+    rootEl.style.setProperty("--left-pane-w", `${leftW}px`);
+  } else {
+    rootEl.style.removeProperty("--left-pane-w");
+  }
+  if (rightW !== null) {
+    rootEl.style.setProperty("--right-pane-w", `${rightW}px`);
+  } else {
+    rootEl.style.removeProperty("--right-pane-w");
+  }
+}
+
+applyPaneWidths();
 
 function itemSelectionKey(item: Pick<BatchItem, "folder" | "uid">): string {
   return `${item.folder}:${item.uid}`;
@@ -774,6 +800,8 @@ function renderQueueView(acct: AccountInfo | null): string {
         .join("")}
     </aside>
 
+    <div class="pane-resizer" data-resize="left" role="separator" aria-orientation="vertical" aria-label="Resize batches sidebar" title="Drag to resize · Double-click to reset"></div>
+
     <main class="center-pane">
       <section class="batch-header">
         <div class="batch-header-top">
@@ -874,6 +902,8 @@ function renderQueueView(acct: AccountInfo | null): string {
         </button>
       </div>
     </main>
+
+    <div class="pane-resizer" data-resize="right" role="separator" aria-orientation="vertical" aria-label="Resize email preview pane" title="Drag to resize · Double-click to reset"></div>
 
     ${renderPreviewPane(batch, selectedItem)}
   </div>`;
@@ -1178,8 +1208,13 @@ function render(opts?: { scrollSelected?: boolean }): void {
     root.querySelector<HTMLElement>(".table-wrap")?.scrollTop ?? 0;
   const prevRailScroll =
     root.querySelector<HTMLElement>(".chunk-rail")?.scrollTop ?? 0;
+  const prevPreviewScroll =
+    root.querySelector<HTMLElement>(".preview-pane")?.scrollTop ?? 0;
+  const selectionChanged = state.selectedItemKey !== lastRenderedSelectedKey;
+  lastRenderedSelectedKey = state.selectedItemKey;
 
   if (!state.sessionToken) {
+    root.classList.remove("queue-active");
     root.innerHTML = `
       <header class="topbar">
         <div class="brand-group">
@@ -1199,6 +1234,9 @@ function render(opts?: { scrollSelected?: boolean }): void {
 
   const acct = getSelectedAccount();
   const pendingCount = getPendingBatches().length;
+  const showThreePane =
+    state.tab === "queue" && state.accounts.length > 0 && pendingCount > 0;
+  root.classList.toggle("queue-active", showThreePane);
 
   let bodyHtml = "";
   if (state.tab === "queue") bodyHtml = renderQueueView(acct);
@@ -1258,11 +1296,15 @@ function render(opts?: { scrollSelected?: boolean }): void {
     }
   `;
 
-  if (prevWinScrollY > 0) window.scrollTo(0, prevWinScrollY);
+  if (!showThreePane && prevWinScrollY > 0) window.scrollTo(0, prevWinScrollY);
   const nextTable = root.querySelector<HTMLElement>(".table-wrap");
   if (nextTable) nextTable.scrollTop = prevTableScroll;
   const nextRail = root.querySelector<HTMLElement>(".chunk-rail");
   if (nextRail) nextRail.scrollTop = prevRailScroll;
+  const nextPreview = root.querySelector<HTMLElement>(".preview-pane");
+  if (nextPreview) {
+    nextPreview.scrollTop = selectionChanged ? 0 : prevPreviewScroll;
+  }
 
   if (opts?.scrollSelected) {
     const selRow = root.querySelector<HTMLElement>(".triage-table tr.selected");
@@ -1873,6 +1915,91 @@ function connectEvents(): void {
     // ignore if EventSource unavailable
   }
 }
+
+// Resizable 3-pane column dividers (persisted to localStorage; double-click to reset)
+document.addEventListener("pointerdown", (ev) => {
+  const handle = (ev.target as HTMLElement | null)?.closest<HTMLElement>(
+    "[data-resize]"
+  );
+  if (!handle) return;
+  const side = handle.getAttribute("data-resize");
+  if (side !== "left" && side !== "right") return;
+  const workspace = handle.closest<HTMLElement>(".workspace-3pane");
+  if (!workspace) return;
+
+  ev.preventDefault();
+  handle.classList.add("dragging");
+  document.body.classList.add("is-resizing");
+
+  const rect = workspace.getBoundingClientRect();
+  const minCenter = 280;
+  const dividerTotal = 12;
+
+  const onMove = (moveEv: PointerEvent) => {
+    const leftPane = workspace.querySelector<HTMLElement>(".chunk-rail");
+    const rightPane = workspace.querySelector<HTMLElement>(".preview-pane");
+    const curLeft = leftPane?.getBoundingClientRect().width ?? 240;
+    const curRight = rightPane?.getBoundingClientRect().width ?? 420;
+
+    if (side === "left") {
+      const maxLeft = Math.max(
+        180,
+        Math.min(440, rect.width - curRight - minCenter - dividerTotal)
+      );
+      const nextLeft = Math.round(
+        Math.min(maxLeft, Math.max(160, moveEv.clientX - rect.left))
+      );
+      document.documentElement.style.setProperty(
+        "--left-pane-w",
+        `${nextLeft}px`
+      );
+      localStorage.setItem("email-triage:left-pane-w", String(nextLeft));
+    } else {
+      const maxRight = Math.max(
+        300,
+        Math.min(
+          Math.floor(rect.width * 0.72),
+          rect.width - curLeft - minCenter - dividerTotal
+        )
+      );
+      const nextRight = Math.round(
+        Math.min(maxRight, Math.max(280, rect.right - moveEv.clientX))
+      );
+      document.documentElement.style.setProperty(
+        "--right-pane-w",
+        `${nextRight}px`
+      );
+      localStorage.setItem("email-triage:right-pane-w", String(nextRight));
+    }
+  };
+
+  const onUp = () => {
+    handle.classList.remove("dragging");
+    document.body.classList.remove("is-resizing");
+    window.removeEventListener("pointermove", onMove);
+    window.removeEventListener("pointerup", onUp);
+    window.removeEventListener("pointercancel", onUp);
+  };
+
+  window.addEventListener("pointermove", onMove);
+  window.addEventListener("pointerup", onUp);
+  window.addEventListener("pointercancel", onUp);
+});
+
+document.addEventListener("dblclick", (ev) => {
+  const handle = (ev.target as HTMLElement | null)?.closest<HTMLElement>(
+    "[data-resize]"
+  );
+  if (!handle) return;
+  const side = handle.getAttribute("data-resize");
+  if (side === "left") {
+    localStorage.removeItem("email-triage:left-pane-w");
+    document.documentElement.style.removeProperty("--left-pane-w");
+  } else if (side === "right") {
+    localStorage.removeItem("email-triage:right-pane-w");
+    document.documentElement.style.removeProperty("--right-pane-w");
+  }
+});
 
 async function boot(): Promise<void> {
   if (state.sessionToken) {

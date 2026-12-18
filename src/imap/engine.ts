@@ -1461,13 +1461,13 @@ export class ImapEngine implements ImapEngineInterface {
         }
 
         if (
-          batch.action_type === "archive" &&
-          !session.isGmail &&
+          (batch.action_type === "archive" ||
+            (batch.action_type === "label_and_archive" && session.isGmail)) &&
           !freshAccount.archive_folder
         ) {
           this.repo.releaseBatchClaim(batchId, "pending");
           throw new Error(
-            "Archive folder is not verified for this account; cannot execute Archive."
+            "Archive folder ([Gmail]/All Mail on Gmail, or Archive) is not verified for this account; cannot execute Archive."
           );
         }
 
@@ -1700,30 +1700,22 @@ export class ImapEngine implements ImapEngineInterface {
                     pushMappedMoveResult(it, moveRes, trashFolder);
                   }
                 } else if (batch.action_type === "archive") {
-                  if (session.isGmail && folder.toUpperCase() === "INBOX") {
-                    // Gmail archive: remove \Inbox label (preserves all other Gmail labels!)
-                    await this.safeGmailLabels(
-                      liveClient,
-                      session,
-                      uidSeq,
-                      ["\\Inbox"],
-                      "remove"
-                    );
-                    const allMail =
-                      freshAccount.archive_folder ?? "[Gmail]/All Mail";
+                  // On BOTH Gmail and standard IMAP, UID MOVE from INBOX to archive_folder
+                  // ("[Gmail]/All Mail" on Gmail) cleanly removes the message from INBOX while
+                  // keeping all other labels intact and returning COPYUID for exact Undo.
+                  // (Gmail silently ignores `-X-GM-LABELS (\Inbox)` while INBOX is selected!)
+                  const archiveFolder = freshAccount.archive_folder!;
+                  if (folder.toLowerCase() === archiveFolder.toLowerCase()) {
                     for (const it of validChunk) {
                       chunkResults.push({
                         folder,
                         uid: it.uid,
-                        state: "executed",
-                        result_uid: null,
-                        result_uidvalidity: null,
-                        dest_folder: allMail,
+                        state: "skipped",
+                        last_error: `Message is already in "${archiveFolder}".`,
                       });
-                      executedCount++;
+                      skippedCount++;
                     }
                   } else {
-                    const archiveFolder = freshAccount.archive_folder!;
                     const moveRes = await this.safeMove(
                       liveClient,
                       session,
@@ -1806,43 +1798,14 @@ export class ImapEngine implements ImapEngineInterface {
                         "add"
                       );
                     }
-                    // Step 2: Archive (remove \Inbox on INBOX; if already in target label folder skip removing it, R2-22)
+                    // Step 2: Archive via UID MOVE to [Gmail]/All Mail (which removes \Inbox on Gmail
+                    // while preserving the newly added target label & all other labels, and returns COPYUID).
+                    // If already executing from the target label folder itself, skip moving out of target
+                    // (which would drop the label) and instead archive any matching messages in INBOX.
                     const allMail =
                       freshAccount.archive_folder ?? "[Gmail]/All Mail";
                     try {
-                      if (folder.toUpperCase() === "INBOX") {
-                        await this.safeGmailLabels(
-                          liveClient,
-                          session,
-                          uidSeq,
-                          ["\\Inbox"],
-                          "remove"
-                        );
-                        for (const it of validChunk) {
-                          chunkResults.push({
-                            folder,
-                            uid: it.uid,
-                            state: "executed",
-                            result_uid: null,
-                            result_uidvalidity: null,
-                            dest_folder: allMail,
-                            had_target_label_before: Boolean(
-                              hadBeforeMap.get(it.uid)
-                            ),
-                          });
-                          executedCount++;
-                        }
-                      } else if (folder.toLowerCase() === target.toLowerCase()) {
-                        // R2-22 / R3-04: Already in the target label folder; archive by removing \Inbox
-                        // (without MOVE out of target, which would drop the label) and never store source
-                        // folder UID/UIDVALIDITY alongside dest_folder = All Mail!
-                        await this.safeGmailLabels(
-                          liveClient,
-                          session,
-                          uidSeq,
-                          ["\\Inbox"],
-                          "remove"
-                        );
+                      if (folder.toLowerCase() === target.toLowerCase()) {
                         for (const it of validChunk) {
                           chunkResults.push({
                             folder,
@@ -2383,15 +2346,15 @@ export class ImapEngine implements ImapEngineInterface {
                     }
                   } else if (
                     batch.action_type === "archive" &&
-                    session.isGmail &&
-                    it.original_folder.toUpperCase() === "INBOX"
+                    session.isGmail
                   ) {
-                    await this.safeGmailLabels(
+                    // On Gmail, UID COPY from [Gmail]/All Mail back to original_folder (e.g. INBOX)
+                    // natively re-applies the \Inbox label without creating duplicates or removing
+                    // the message from All Mail! (Never MOVE out of [Gmail]/All Mail.)
+                    await this.safeCopy(
                       liveClient,
-                      session,
                       String(uidToRestore),
-                      ["\\Inbox"],
-                      "add"
+                      it.original_folder
                     );
                   } else if (
                     batch.action_type === "label_and_archive" &&
@@ -2407,22 +2370,12 @@ export class ImapEngine implements ImapEngineInterface {
                         "remove"
                       );
                     }
-                    if (it.original_folder.toUpperCase() === "INBOX") {
-                      await this.safeGmailLabels(
-                        liveClient,
-                        session,
-                        String(uidToRestore),
-                        ["\\Inbox"],
-                        "add"
-                      );
-                    } else {
-                      await this.safeMove(
-                        liveClient,
-                        session,
-                        String(uidToRestore),
-                        it.original_folder
-                      );
-                    }
+                    // Restore to original folder via UID COPY from [Gmail]/All Mail
+                    await this.safeCopy(
+                      liveClient,
+                      String(uidToRestore),
+                      it.original_folder
+                    );
                   } else {
                     await this.safeMove(
                       liveClient,

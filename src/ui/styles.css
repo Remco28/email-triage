@@ -64,6 +64,23 @@ body {
   flex-direction: column;
 }
 
+@media (min-width: 961px) {
+  .app-shell.queue-active {
+    height: 100vh;
+    overflow: hidden;
+  }
+}
+
+body.is-resizing,
+body.is-resizing * {
+  user-select: none !important;
+  cursor: col-resize !important;
+}
+
+body.is-resizing .preview-iframe {
+  pointer-events: none;
+}
+
 .icon {
   width: 15px;
   height: 15px;
@@ -204,31 +221,64 @@ body {
 }
 
 /* =========================================================
-   Three-Pane Triage Layout (Generous Breathing Room)
+   Three-Pane Triage Layout (Viewport-Locked + Resizable)
    ========================================================= */
 .workspace-3pane {
   flex: 1;
+  min-height: 0;
+  overflow: hidden;
   display: grid;
-  grid-template-columns: 270px minmax(420px, 1fr) 410px;
-  min-height: calc(100vh - 96px);
+  grid-template-columns:
+    var(--left-pane-w, 240px)
+    6px
+    minmax(280px, 1fr)
+    6px
+    var(--right-pane-w, clamp(380px, 38vw, 560px));
 }
 
-@media (max-width: 1180px) {
-  .workspace-3pane {
-    grid-template-columns: 240px minmax(360px, 1fr) 340px;
-  }
+.pane-resizer {
+  position: relative;
+  cursor: col-resize;
+  background: transparent;
+  z-index: 4;
+  touch-action: none;
+}
+
+.pane-resizer::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 50%;
+  width: 1px;
+  transform: translateX(-50%);
+  background: var(--border);
+  transition: width 0.12s ease-out, background-color 0.12s ease-out;
+}
+
+.pane-resizer:hover::before,
+.pane-resizer.dragging::before {
+  width: 3px;
+  background: var(--fg);
 }
 
 @media (max-width: 960px) {
   .workspace-3pane {
     grid-template-columns: 1fr;
+    overflow: visible;
+    min-height: calc(100vh - 96px);
+  }
+  .pane-resizer {
+    display: none;
   }
 }
 
 /* Left Rail: Staged Batches */
 .chunk-rail {
   background: var(--pane);
-  border-right: 1px solid var(--border);
+  min-height: 0;
+  min-width: 0;
+  overflow-y: auto;
   display: flex;
   flex-direction: column;
 }
@@ -329,15 +379,18 @@ body {
   display: flex;
   flex-direction: column;
   min-width: 0;
+  min-height: 0;
+  overflow: hidden;
   background: var(--bg);
 }
 
 .batch-header {
-  padding: 20px 24px;
+  padding: 14px 20px;
   border-bottom: 1px solid var(--border);
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 10px;
+  flex-shrink: 0;
 }
 
 .batch-header-top {
@@ -442,6 +495,7 @@ body {
 
 .table-wrap {
   flex: 1;
+  min-height: 0;
   overflow: auto;
 }
 
@@ -649,11 +703,12 @@ body {
    ========================================================= */
 .preview-pane {
   background: var(--pane);
-  border-left: 1px solid var(--border);
-  padding: 20px 22px;
+  padding: 18px 20px;
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 14px;
+  min-width: 0;
+  min-height: 0;
   overflow-y: auto;
 }
 
