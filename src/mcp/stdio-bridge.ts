@@ -221,6 +221,9 @@ export function createBridgedMcpServer(
         rubric: z.object({
           name: z.string().min(1),
           goal: z.string().min(1),
+          intended_action: z
+            .enum(["trash", "archive", "label", "label_and_archive"])
+            .optional(),
           high_certainty_threshold: z.number().min(0.7).max(1).optional(),
           low_certainty_threshold: z.number().min(0).max(0.95).optional(),
           questions: z

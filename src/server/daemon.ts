@@ -1,5 +1,12 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { existsSync, readFileSync, unlinkSync } from "node:fs";
+import {
+  closeSync,
+  existsSync,
+  openSync,
+  readFileSync,
+  unlinkSync,
+  writeSync,
+} from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { EphemeralJanitor } from "../db/janitor.ts";
@@ -289,13 +296,84 @@ export async function startDaemon(opts?: DaemonOptions): Promise<RunningDaemon> 
     return bearer !== null && safeEqualString(bearer, mcpToken);
   };
 
-  // Late-initialized resources (populated strictly AFTER Bun.serve binds the port, R2-02)
+  // Late-initialized resources (populated strictly AFTER Bun.serve binds the port & acquires daemon.lock, R2-02, R3-06)
+  const lockPath = join(paths.configDir, "daemon.lock");
+  let lockOwned = false;
+  let inFlightRequests = 0;
   let db!: ReturnType<typeof openDatabase>;
   let repo!: TriageRepository;
   let secrets!: SecretStore;
   let imap!: ImapEngineInterface;
   let decisions!: DecisionsRunner;
   let janitor!: EphemeralJanitor;
+
+  const acquireDataDirLock = (port: number) => {
+    const payload = JSON.stringify({ pid: process.pid, port, started_at: new Date().toISOString() });
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const fd = openSync(lockPath, "wx", 0o600);
+        try {
+          writeSync(fd, payload, 0, "utf8");
+        } finally {
+          closeSync(fd);
+        }
+        lockOwned = true;
+        return;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code !== "EEXIST") throw err;
+        // Check whether the lock holder PID is still alive
+        let existingPid: number | null = null;
+        let existingPort: number | null = null;
+        try {
+          const parsed = JSON.parse(readFileSync(lockPath, "utf8")) as {
+            pid?: unknown;
+            port?: unknown;
+          };
+          if (typeof parsed.pid === "number" && parsed.pid > 0) {
+            existingPid = parsed.pid;
+          }
+          if (typeof parsed.port === "number") {
+            existingPort = parsed.port;
+          }
+        } catch {
+          // Malformed lock file — treat as live unless removed manually
+        }
+        let pidAlive = true;
+        if (existingPid !== null) {
+          try {
+            process.kill(existingPid, 0);
+            pidAlive = true;
+          } catch (killErr) {
+            if ((killErr as NodeJS.ErrnoException)?.code === "ESRCH") {
+              pidAlive = false;
+            }
+          }
+        }
+        if (!pidAlive && attempt === 0) {
+          try {
+            unlinkSync(lockPath);
+          } catch {
+            // ignore race
+          }
+          continue;
+        }
+        throw new Error(
+          `Another Email Triage daemon (pid=${existingPid ?? "unknown"}, port=${existingPort ?? "unknown"}) already owns data directory "${paths.dataDir}".`
+        );
+      }
+    }
+  };
+
+  const releaseDataDirLock = () => {
+    if (!lockOwned) return;
+    lockOwned = false;
+    try {
+      if (existsSync(lockPath)) unlinkSync(lockPath);
+    } catch {
+      // ignore
+    }
+  };
 
   const stopFn = async () => {
     if (stopping) return;
@@ -311,10 +389,16 @@ export async function startDaemon(opts?: DaemonOptions): Promise<RunningDaemon> 
     }
     sseClients.clear();
     humanSessions.clear();
-    // R2-09a: Drain all active IMAP operations BEFORE closing HTTP & DB so uninstallers
-    // see 503 draining until IMAP mutations have completely finished and persisted!
+    // R2-09a / R3-12b: Drain all active IMAP operations AND admitted in-flight HTTP handlers
+    // BEFORE closing HTTP & DB so no handler resumes after db.close()!
     try {
-      await imap?.closeAll();
+      const waitInFlight = async () => {
+        const deadline = Date.now() + 15_000;
+        while (inFlightRequests > 0 && Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 25));
+        }
+      };
+      await Promise.all([imap?.closeAll(), waitInFlight()]);
     } finally {
       server.stop(true);
       try {
@@ -327,6 +411,7 @@ export async function startDaemon(opts?: DaemonOptions): Promise<RunningDaemon> 
       } catch {
         // ignore
       }
+      releaseDataDirLock();
     }
   };
 
@@ -351,6 +436,17 @@ export async function startDaemon(opts?: DaemonOptions): Promise<RunningDaemon> 
         );
       }
 
+      const trackInFlight = path !== "/api/shutdown" && path !== "/api/events";
+      if (trackInFlight) inFlightRequests++;
+      try {
+        return await handleRequest(req, url, path);
+      } finally {
+        if (trackInFlight) inFlightRequests--;
+      }
+    },
+  });
+
+  async function handleRequest(req: Request, url: URL, path: string): Promise<Response> {
       // 1. Strict loopback Host validation on every request (F26a-1, F26a-2)
       if (!isLoopbackHost(req.headers.get("host"), actualPort)) {
         return errorResponse("Forbidden host header.", 403);
@@ -988,14 +1084,14 @@ export async function startDaemon(opts?: DaemonOptions): Promise<RunningDaemon> 
         const message = err instanceof Error ? err.message : String(err);
         return errorResponse(message, 500);
       }
-    },
-  });
+  }
 
   actualPort = server.port ?? requestedPort;
 
-  // R2-02: Initialize DB, run startup crash reconciliation, and write daemon.token
-  // STRICTLY AFTER the port is bound, so a second accidental `serve` never clobbers a live daemon!
+  // R2-02 / R3-06: Acquire exclusive dataDir lock & initialize DB/token STRICTLY AFTER port bind,
+  // preventing both same-port and different-port second instances from clobbering a live daemon!
   try {
+    acquireDataDirLock(actualPort);
     db = openDatabase(paths.dbPath);
     repo = new TriageRepository(db);
     repo.reconcileInterruptedBatchesOnStartup();
@@ -1025,6 +1121,7 @@ export async function startDaemon(opts?: DaemonOptions): Promise<RunningDaemon> 
     } catch {
       // ignore
     }
+    releaseDataDirLock();
     throw err;
   }
 

@@ -1718,6 +1718,131 @@ describe("Safety Regressions: Preview CSP, Sanitizer, Bounded Fetch, Vault & Ins
       expect(daemon.repo.getActionBatchDetail(uncBatch.batch.id)?.status).toBe(
         "undone"
       );
+
+      // R3-01: stdio-bridge schema advertises `intended_action`, and rubric without `intended_action` cannot earn Tier 1
+      const bridgeSource = readFileSync(
+        join(import.meta.dir, "..", "src", "mcp", "stdio-bridge.ts"),
+        "utf8"
+      );
+      expect(bridgeSource).toContain("intended_action:");
+      await decRunner.evaluateBatch({
+        account_id: acct.id,
+        folder: "INBOX",
+        uids: [2],
+        rubric: {
+          name: "Unspecified action rubric",
+          goal: "Classify newsletter",
+          questions: [
+            { id: "q1", type: "noul", instructions: "Newsletter?", act_on: ["yes"] },
+          ],
+          high_certainty_threshold: 0.85,
+        },
+      });
+      const noActionBatch = daemon.repo.stageActionBatch({
+        account_id: acct.id,
+        title: "No intended_action",
+        action_type: "trash",
+        summary_reason: "Test",
+        items: [{ uid: 2, confidence: 0.99, tier: "tier1_decisions", reason: "Try Tier 1" }],
+        require_sent_sync: true,
+      });
+      expect(noActionBatch.batch.items[0]!.tier).toBe("tier2_agent");
+      daemon.repo.markBatchDismissed(noActionBatch.batch.id);
+
+      // R3-02: Post-verification Sent cursor skip clears `verified` and does not advance `last_uid_synced` past the gap
+      for (let i = 4; i <= 6; i++) {
+        srv.addEmail("Sent", {
+          flags: ["\\Seen"],
+          from: "r2@example.com",
+          to: ["bob@example.com"],
+          subject: `Sent #${i}`,
+          date: "Thu, 11 Dec 2026 10:00:00 +0000",
+          messageId: `<sent-${i}@example.com>`,
+          textBody: "Later reply",
+        });
+      }
+      await daemon.imap.syncHeadersBatch(acct.id, "Sent", {
+        cursor_uid: 5,
+        batch_size: 500,
+      });
+      expect(daemon.repo.getSentSyncStatus(acct.id).verified).toBe(false);
+      expect(daemon.repo.getFolderState(acct.id, "Sent")?.last_uid_synced).toBe(3);
+
+      // R3-05b: Failed Undo of an `uncertain` item keeps `execution_state === "uncertain"`
+      const failUncBatch = daemon.repo.stageActionBatch({
+        account_id: acct.id,
+        title: "Fail undo uncertain",
+        action_type: "archive",
+        summary_reason: "Crash",
+        items: [{ uid: 2, confidence: 0.95, reason: "Archive" }],
+      });
+      expect(daemon.repo.claimBatchForExecution(failUncBatch.batch.id)).toBe(true);
+      daemon.repo.markItemsInFlight(failUncBatch.batch.id, [{ folder: "INBOX", uid: 2 }]);
+      daemon.repo.reconcileInterruptedBatchesOnStartup();
+      daemon.repo.recordUndoItemResults(failUncBatch.batch.id, [
+        { folder: "INBOX", uid: 2, restored: false, last_error: "Network error" },
+      ]);
+      expect(
+        daemon.repo.getActionBatchDetail(failUncBatch.batch.id)?.items[0]?.execution_state
+      ).toBe("uncertain");
+
+      // R3-06: Second daemon on a DIFFERENT port against the same dataDir is rejected without clobbering token
+      await expect(
+        startDaemon({
+          port: 0,
+          dataDir: join(tmpDir, "data"),
+          secrets: new MemorySecretStore(),
+        })
+      ).rejects.toThrow(/already owns data directory/i);
+      expect(readFileSync(daemon.paths.tokenPath, "utf8").trim()).toBe(
+        origTokenOnDisk
+      );
+
+      // R3-03a / R3-03b: Post-restart broken-keyring delete succeeds AND recovered keyring never resurrects deleted key
+      const tombPaths = resolveAppPaths(join(tmpDir, "tomb"));
+      const tombFile = join(tombPaths.configDir, "pending-keyring-deletes.json");
+      let primaryAvailable = false;
+      let primaryValue: string | null = "stale-keyring-key";
+      const flakyPrimary: SecretStore = {
+        backendName: "flaky-keyring",
+        async set(_k, v) {
+          if (!primaryAvailable) throw new Error("keyring down");
+          primaryValue = v;
+        },
+        async get() {
+          return primaryAvailable ? primaryValue : null;
+        },
+        async delete() {
+          if (!primaryAvailable) throw new Error("keyring clear failed");
+          primaryValue = null;
+        },
+        async has() {
+          return primaryAvailable && primaryValue !== null;
+        },
+      };
+      const localVault = new EncryptedVaultStore(tombPaths);
+      await localVault.set(GEMINI_API_KEY_SECRET, "vault-key");
+
+      // Fresh instance (simulating daemon restart where useFallback=false)
+      const afterRestart = new ResilientSecretStore(
+        flakyPrimary,
+        localVault,
+        tombFile,
+        tombPaths
+      );
+      await afterRestart.delete(GEMINI_API_KEY_SECRET); // Must NOT throw/deadlock!
+      expect(await localVault.get(GEMINI_API_KEY_SECRET)).toBeNull();
+
+      // Primary keyring later recovers with the old credential — get() must clear it and return null!
+      primaryAvailable = true;
+      const afterRecovery = new ResilientSecretStore(
+        flakyPrimary,
+        localVault,
+        tombFile,
+        tombPaths
+      );
+      expect(await afterRecovery.get(GEMINI_API_KEY_SECRET)).toBeNull();
+      expect(primaryValue).toBeNull();
     } finally {
       await daemon.stop();
       await srv.stop();

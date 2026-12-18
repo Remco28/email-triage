@@ -259,6 +259,7 @@ export class TriageRepository {
     unseen_messages?: number;
     last_uid_synced?: number;
     mark_full_sync_complete?: boolean;
+    clear_full_sync_complete?: boolean;
   }): { uidvalidityChanged: boolean; state: FolderStateRecord } {
     const existing = this.getFolderState(input.account_id, input.folder);
     const uidvalidityChanged =
@@ -271,12 +272,12 @@ export class TriageRepository {
 
     const fullSyncUv = input.mark_full_sync_complete
       ? input.uidvalidity
-      : uidvalidityChanged
+      : uidvalidityChanged || input.clear_full_sync_complete
         ? null
         : (existing?.full_sync_completed_uidvalidity ?? null);
     const fullSyncAt = input.mark_full_sync_complete
       ? updatedAt
-      : uidvalidityChanged
+      : uidvalidityChanged || input.clear_full_sync_complete
         ? null
         : (existing?.full_sync_completed_at ?? null);
 
@@ -1523,15 +1524,12 @@ export class TriageRepository {
         continue;
       }
 
-      // Provenance invariant (F16, R2-19): Tier 1 status & score ONLY come from daemon-recorded
-      // Decisions evaluations with bucket='high_certainty', score >= 0.7, and matching intended_action (if set).
-      // Also attach daemon rubric provenance so the human reviewer sees which rubric produced the score.
+      // Provenance invariant (F16, R2-19, R3-01): Tier 1 status & score ONLY come from daemon-recorded
+      // Decisions evaluations with bucket='high_certainty', score >= 0.7, AND explicit matching intended_action.
       let effectiveTier: DecisionTier = "tier2_agent";
       let effectiveConfidence = Math.max(0, Math.min(1, item.confidence));
       let effectiveReason = item.reason;
-      const actionMatches =
-        !msg.decision_action_type ||
-        msg.decision_action_type === input.action_type;
+      const actionMatches = msg.decision_action_type === input.action_type;
       if (
         msg.decision_tier === "tier1_decisions" &&
         msg.decision_bucket === "high_certainty" &&
@@ -1966,20 +1964,30 @@ export class TriageRepository {
     }>
   ): void {
     if (results.length === 0) return;
-    const stmt = this.db.query(
+    const stmtRestored = this.db.query(
       `UPDATE action_batch_items
-       SET execution_state = ?, last_error = ?
+       SET execution_state = 'undone', last_error = NULL
+       WHERE batch_id = ? AND folder = ? AND uid = ?`
+    );
+    // R3-05b: Preserve 'uncertain' on failed Undo so uncertain reconciliation & duplicate staging guard stay intact!
+    const stmtFailed = this.db.query(
+      `UPDATE action_batch_items
+       SET execution_state = CASE WHEN execution_state = 'uncertain' THEN 'uncertain' ELSE 'executed' END,
+           last_error = ?
        WHERE batch_id = ? AND folder = ? AND uid = ?`
     );
     const tx = this.db.transaction(() => {
       for (const r of results) {
-        stmt.run(
-          r.restored ? "undone" : "executed",
-          r.restored ? null : (r.last_error ?? "Undo failed"),
-          batchId,
-          r.folder,
-          r.uid
-        );
+        if (r.restored) {
+          stmtRestored.run(batchId, r.folder, r.uid);
+        } else {
+          stmtFailed.run(
+            r.last_error ?? "Undo failed",
+            batchId,
+            r.folder,
+            r.uid
+          );
+        }
       }
     });
     tx();

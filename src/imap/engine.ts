@@ -1069,14 +1069,38 @@ export class ImapEngine implements ImapEngineInterface {
           allUids
         );
       }
-      const maxUid = pageUids[pageUids.length - 1] ?? 0;
+
+      // R3-02: Only advance `last_uid_synced` along actually fetched contiguous UIDs,
+      // and clear stale full-sync completeness if a skipped cursor or omitted server UID leaves gaps!
+      const fetchedUidSet = new Set(records.map((r) => r.uid));
+      let contiguousMaxUid = fsResult.state.last_uid_synced;
+      const cursorSkippedGap =
+        isUnfiltered &&
+        effectiveCursor !== null &&
+        effectiveCursor > fsResult.state.last_uid_synced &&
+        allUids.some(
+          (u) => u > fsResult.state.last_uid_synced && u <= effectiveCursor!
+        );
+      const serverOmittedUid = pageUids.some((u) => !fetchedUidSet.has(u));
+      if (isUnfiltered && !cursorSkippedGap) {
+        for (const u of pageUids) {
+          if (!fetchedUidSet.has(u)) break;
+          if (u > contiguousMaxUid) contiguousMaxUid = u;
+        }
+      }
+      const clearFullSync =
+        isUnfiltered &&
+        !completesFullSync &&
+        (cursorSkippedGap || serverOmittedUid);
+
       this.repo.upsertFolderState({
         account_id: account.id,
         folder,
         uidvalidity,
         total_messages: totalInFolder,
-        last_uid_synced: isUnfiltered ? maxUid : undefined,
+        last_uid_synced: isUnfiltered ? contiguousMaxUid : undefined,
         mark_full_sync_complete: completesFullSync,
+        clear_full_sync_complete: clearFullSync,
       });
 
       const metrics = this.repo.getTodayMetrics(account.id);
@@ -1409,6 +1433,7 @@ export class ImapEngine implements ImapEngineInterface {
             freshAccount.sent_folder
           );
           let topUpCursor: number | null = sentFs ? sentFs.last_uid_synced : null;
+          let topUpCompleted = false;
           for (let page = 0; page < 200; page++) {
             const topUp = await this.syncHeadersOnClient(
               client,
@@ -1420,11 +1445,14 @@ export class ImapEngine implements ImapEngineInterface {
                 batch_size: 500,
               }
             );
-            if (topUp.next_cursor_uid === null) break;
+            if (topUp.next_cursor_uid === null) {
+              topUpCompleted = true;
+              break;
+            }
             topUpCursor = topUp.next_cursor_uid;
           }
           const sentStatusAfter = this.repo.getSentSyncStatus(freshAccount.id);
-          if (!sentStatusAfter.verified) {
+          if (!topUpCompleted || !sentStatusAfter.verified) {
             this.repo.releaseBatchClaim(batchId, "pending");
             throw new ConflictError(
               `Sent folder ("${freshAccount.sent_folder}") did not complete full synchronization (e.g. UIDVALIDITY changed or >100k new messages); re-sync Sent before executing Trash.`
@@ -1564,27 +1592,23 @@ export class ImapEngine implements ImapEngineInterface {
               }
               if (validChunk.length === 0) continue;
 
-              // R2-07: For Trash, fetch live IMAP flags on the chunk inside the mailbox lock
-              // so any message answered since the last sync (\Answered) is skipped!
+              // R2-07 / R3-05a: For Trash, fetch live IMAP flags on the chunk inside the mailbox lock
+              // and fail CLOSED if the flag check fails so replied messages are never trashed blindly!
               if (batch.action_type === "trash") {
                 const liveAnswered = new Set<number>();
-                try {
-                  for await (const fMsg of liveClient.fetch(
-                    validChunk.map((i) => i.uid).join(","),
-                    { uid: true, flags: true },
-                    { uid: true }
-                  )) {
-                    if (
-                      fMsg.flags &&
-                      Array.from(fMsg.flags).some(
-                        (f) => f.toLowerCase() === "\\answered"
-                      )
-                    ) {
-                      liveAnswered.add(fMsg.uid);
-                    }
+                for await (const fMsg of liveClient.fetch(
+                  validChunk.map((i) => i.uid).join(","),
+                  { uid: true, flags: true },
+                  { uid: true }
+                )) {
+                  if (
+                    fMsg.flags &&
+                    Array.from(fMsg.flags).some(
+                      (f) => f.toLowerCase() === "\\answered"
+                    )
+                  ) {
+                    liveAnswered.add(fMsg.uid);
                   }
-                } catch {
-                  // If live flag probe fails, fall through to mutation / error handling
                 }
                 if (liveAnswered.size > 0) {
                   const ansSkipped: Array<{
@@ -1809,14 +1833,23 @@ export class ImapEngine implements ImapEngineInterface {
                           executedCount++;
                         }
                       } else if (folder.toLowerCase() === target.toLowerCase()) {
-                        // R2-22: Already in the target label folder; do not MOVE out (which removes the label in Gmail)
+                        // R2-22 / R3-04: Already in the target label folder; archive by removing \Inbox
+                        // (without MOVE out of target, which would drop the label) and never store source
+                        // folder UID/UIDVALIDITY alongside dest_folder = All Mail!
+                        await this.safeGmailLabels(
+                          liveClient,
+                          session,
+                          uidSeq,
+                          ["\\Inbox"],
+                          "remove"
+                        );
                         for (const it of validChunk) {
                           chunkResults.push({
                             folder,
                             uid: it.uid,
                             state: "executed",
-                            result_uid: it.uid,
-                            result_uidvalidity: liveUidValidity,
+                            result_uid: null,
+                            result_uidvalidity: null,
                             dest_folder: allMail,
                             had_target_label_before: Boolean(
                               hadBeforeMap.get(it.uid)
@@ -1917,17 +1950,15 @@ export class ImapEngine implements ImapEngineInterface {
                   continue;
                 }
 
-                // B2 / R2-20 / R2-11b: For move-based operations, reconcile source folder via UID SEARCH.
-                // UIDs still present failed cleanly; UIDs absent from source are marked `uncertain`
-                // (never blindly assumed executed without destination verification) with dest_folder
-                // and had_target_label_before preserved so Undo can safely reconcile them!
+                // B2 / R2-20 / R2-11b / R3-05c: For move-based operations, reconcile source folder via UID SEARCH,
+                // UNLESS a compound Gmail label rollback already failed (which leaves the added label uncertain!).
                 const isMoveAction =
                   batch.action_type === "trash" ||
                   batch.action_type === "archive" ||
                   batch.action_type === "label_and_archive";
 
                 let reconciledBySearch = false;
-                if (isMoveAction) {
+                if (isMoveAction && !/state uncertain/i.test(msg)) {
                   try {
                     lock.release();
                   } catch {
