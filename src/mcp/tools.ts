@@ -45,6 +45,7 @@ export const MCP_TOOL_NAMES = [
   "fetch_ephemeral_snippets",
   "manage_sender_rule",
   "stage_action_batch",
+  "stage_label_rename",
   "get_staged_batches",
   "purge_ephemeral_cache",
 ] as const;
@@ -285,7 +286,7 @@ export async function invokeMcpTool(
           name: z.string().min(1),
           goal: z.string().min(1),
           intended_action: z
-            .enum(["trash", "archive", "label", "remove_label", "label_and_archive"])
+            .enum(["trash", "archive", "label", "remove_label", "relabel", "label_and_archive"])
             .optional(),
           high_certainty_threshold: z.number().min(0.7).max(1).optional(),
           low_certainty_threshold: z.number().min(0).max(0.95).optional(),
@@ -479,8 +480,9 @@ export async function invokeMcpTool(
         account_id: z.string().min(1),
         title: z.string().min(1),
         action_type: z
-          .enum(["trash", "archive", "label", "remove_label", "label_and_archive"])
+          .enum(["trash", "archive", "label", "remove_label", "relabel", "label_and_archive"])
           .default("trash"),
+        source_label: z.string().nullable().optional(),
         target_label: z.string().nullable().optional(),
         summary_reason: z.string().min(1),
         folder: z.string().default("INBOX"),
@@ -588,6 +590,7 @@ export async function invokeMcpTool(
         account_id: args.account_id,
         title: args.title,
         action_type: args.action_type as ActionType,
+        source_label: args.source_label ?? null,
         target_label: args.target_label ?? null,
         summary_reason: args.summary_reason,
         folder: args.folder,
@@ -633,6 +636,8 @@ export async function invokeMcpTool(
         batch_id: res.batch.id,
         title: res.batch.title,
         action_type: res.batch.action_type,
+        source_label: res.batch.source_label,
+        target_label: res.batch.target_label,
         staged_count: res.staged_count,
         skipped_whitelisted_count: res.skipped_whitelisted_count,
         skipped_replied_trash_count: res.skipped_replied_trash_count,
@@ -643,6 +648,43 @@ export async function invokeMcpTool(
         ...(remainingEligible !== undefined
           ? { remaining_matching_count: remainingEligible }
           : {}),
+        awaiting_ui_approval: true,
+      };
+    }
+
+    case "stage_label_rename": {
+      const schema = z.object({
+        account_id: z.string().min(1),
+        source_label: z.string().min(1),
+        target_label: z.string().min(1),
+        title: z.string().min(1).optional(),
+        summary_reason: z.string().min(1).optional(),
+      });
+      const args = schema.parse(rawArgs);
+      const batch = deps.repo.stageLabelRename({
+        account_id: args.account_id,
+        source_label: args.source_label,
+        target_label: args.target_label,
+        title: args.title,
+        summary_reason: args.summary_reason,
+        created_by: "agent",
+      });
+      deps.repo.logMcpActivity({
+        client_name: clientName,
+        tool_name: toolName,
+        account_id: args.account_id,
+        summary: `Staged label rename "${batch.source_label}" -> "${batch.target_label}"`,
+      });
+      deps.onEvent?.("batch_staged", {
+        batch_id: batch.id,
+        account_id: args.account_id,
+      });
+      return {
+        batch_id: batch.id,
+        title: batch.title,
+        action_type: batch.action_type,
+        source_label: batch.source_label,
+        target_label: batch.target_label,
         awaiting_ui_approval: true,
       };
     }
@@ -678,6 +720,7 @@ export async function invokeMcpTool(
           account_id: b.account_id,
           title: b.title,
           action_type: b.action_type,
+          source_label: b.source_label,
           target_label: b.target_label,
           status: b.status,
           active_count: b.active_count,

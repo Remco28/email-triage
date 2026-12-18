@@ -4,7 +4,7 @@ Local-first, agent-operated, human-approved email cleanup utility for Gmail, Goo
 
 ## Core Principles
 
-- **Agent-Operated, Human-Approved:** AI agents (T3 Code, Claude Code, Codex, Antigravity) discover, cluster, evaluate, and stage named action batches over MCP. **Direct IMAP deletion is omitted from the MCP surface** — only your click in the local Review UI executes `trash`, `archive`, `label`, `remove_label`, `label_and_archive`, or `undo`. Permanent deletion (`expunge`) is disabled; Trash always moves to the verified Trash folder.
+- **Agent-Operated, Human-Approved:** AI agents (T3 Code, Claude Code, Codex, Antigravity) discover, cluster, evaluate, and stage named action batches over MCP. **Direct IMAP deletion is omitted from the MCP surface** — only your click in the local Review UI executes `trash`, `archive`, `label`, `remove_label`, `relabel`, `rename_label`, `label_and_archive`, or `undo`. Nested Gmail sub-labels (e.g. `Kids/Nico`) are supported with automatic parent creation and path validation. Permanent deletion (`expunge`) is disabled; Trash always moves to the verified Trash folder.
 - **Token-Efficient 3-Tier Funnel:**
   1. **Tier 0 (Header-Only):** Server-side IMAP `SEARCH` (sender, date range, folder, Gmail raw query) + header-only sync (`X-GM-THRID` + RFC 5322 threading headers) across Inbox and Sent. Full Sent sync is enforced before staging or executing Trash so replied threads are never trashed.
   2. **Tier 1 (Daemon-Run Google Decisions API):** Agent authors custom rubrics for your goal; the local daemon fetches bounded bodies into `ephemeral_bodies` (with TTL), deduplicates identical-context messages in-batch, retries `429`/`503` rate limits automatically, and scores them via `gemini-decision-2` (`$0.10 / 1M` input tokens, `$0` output) without spending agent context.
@@ -16,7 +16,7 @@ Local-first, agent-operated, human-approved email cleanup utility for Gmail, Goo
 
 - **Discovery & Cache:** `list_accounts`, `list_folders`, `imap_count_messages`, `sync_headers_batch`, `cluster_senders`, `list_cached_messages`, `inspect_thread_history`
 - **Verification & Previews:** `evaluate_with_decisions`, `fetch_ephemeral_snippets` (supports `warm_ui_only: true`)
-- **Rules & Staging:** `manage_sender_rule`, `stage_action_batch` (supports `items`, compact `uids`, or SQLite `query`; actions: `trash`, `archive`, `label`, `remove_label`, `label_and_archive`), `get_staged_batches` (`status: "all"` or specific status), `purge_ephemeral_cache`
+- **Rules & Staging:** `manage_sender_rule`, `stage_action_batch` (supports `items`, compact `uids`, or SQLite `query`; actions: `trash`, `archive`, `label`, `remove_label`, `relabel`, `label_and_archive`), `stage_label_rename` (whole-label rename/re-parent via IMAP `RENAME`, e.g. `Nico` → `Kids/Nico`, with one-click Undo), `get_staged_batches` (`status: "all"` or specific status), `purge_ephemeral_cache`
 
 ## Quickstart
 

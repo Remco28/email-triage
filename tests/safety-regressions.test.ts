@@ -2376,4 +2376,276 @@ describe("Safety Regressions: Preview CSP, Sanitizer, Bounded Fetch, Vault & Ins
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  test("Nested sub-labels, whole-label rename (Nico -> Kids/Nico) + Undo, and per-message relabel (own-folder, cross-folder, generic IMAP) + Undo", async () => {
+    const tmpDir = makeTempDir("email-triage-sublabels-");
+    const db = openDatabase(join(tmpDir, "test.db"));
+    const repo = new TriageRepository(db);
+    const secrets = new MemorySecretStore();
+    const srv = new MockImapServer("u@gmail.com", "pw", {
+      capabilities: ["IMAP4rev1", "UIDPLUS", "MOVE", "SPECIAL-USE", "X-GM-EXT-1"],
+      createDefaultGmailFolders: true,
+    });
+    srv.ensureMailbox("Nico");
+    // Message 1: in INBOX + Nico + All Mail
+    srv.addEmail("INBOX", {
+      flags: [],
+      gmLabels: ["\\Inbox", "Nico"],
+      gmMsgid: "gm-nico-1",
+      from: "school@example.com",
+      to: ["u@gmail.com"],
+      subject: "Nico soccer schedule",
+      date: "Thu, 18 Dec 2026 08:00:00 +0000",
+      messageId: "<nico-1@example.com>",
+      textBody: "Soccer at 9am",
+    });
+    srv.addEmail("Nico", {
+      flags: [],
+      gmLabels: ["\\Inbox", "Nico"],
+      gmMsgid: "gm-nico-1",
+      from: "school@example.com",
+      to: ["u@gmail.com"],
+      subject: "Nico soccer schedule",
+      date: "Thu, 18 Dec 2026 08:00:00 +0000",
+      messageId: "<nico-1@example.com>",
+      textBody: "Soccer at 9am",
+    });
+    // Message 2: in INBOX + Nico (excluded during selective relabel)
+    srv.addEmail("Nico", {
+      flags: [],
+      gmLabels: ["\\Inbox", "Nico"],
+      gmMsgid: "gm-nico-2",
+      from: "school@example.com",
+      to: ["u@gmail.com"],
+      subject: "Nico art show",
+      date: "Thu, 18 Dec 2026 09:00:00 +0000",
+      messageId: "<nico-2@example.com>",
+      textBody: "Art show Friday",
+    });
+    // Message 3: in INBOX only (no Nico label)
+    srv.addEmail("INBOX", {
+      flags: [],
+      gmLabels: ["\\Inbox"],
+      gmMsgid: "gm-other-3",
+      from: "other@example.com",
+      to: ["u@gmail.com"],
+      subject: "Unrelated email",
+      date: "Thu, 18 Dec 2026 10:00:00 +0000",
+      messageId: "<other-3@example.com>",
+      textBody: "Hello",
+    });
+    await srv.start();
+
+    const engine = new ImapEngine(repo, secrets, {
+      rejectUnauthorized: false,
+      allowInsecureLocalTest: true,
+    });
+    const deps = { repo, imap: engine, decisions: new DecisionsRunner(repo, secrets) };
+
+    try {
+      const acct = repo.createAccount({
+        id: "acct-sublabels",
+        label: "SublabelGmail",
+        provider_kind: "gmail",
+        username: "u@gmail.com",
+        imap_host: "127.0.0.1",
+        imap_port: srv.port,
+        use_tls: false,
+        auth_type: "app_password",
+        secret_ref: accountSecretKey("acct-sublabels"),
+        trash_folder: "[Gmail]/Trash",
+        sent_folder: "[Gmail]/Sent Mail",
+        archive_folder: "[Gmail]/All Mail",
+      });
+      await secrets.set(acct.secret_ref, "pw");
+      await engine.syncHeadersBatch(acct.id, "INBOX");
+      await engine.syncHeadersBatch(acct.id, "Nico");
+
+      // 1. Sub-label validation rejects reserved prefixes & malformed slashes
+      for (const bad of ["INBOX/Nico", "Trash/Old", "[Gmail]/Custom", "/Kids/Nico", "Kids/Nico/", "Kids//Nico", "Kids/ /Nico"]) {
+        await expect(
+          invokeMcpTool(deps, "stage_label_rename", {
+            account_id: acct.id,
+            source_label: "Nico",
+            target_label: bad,
+          })
+        ).rejects.toThrow(/Forbidden target_label/i);
+      }
+      // Reject renaming into descendant
+      await expect(
+        invokeMcpTool(deps, "stage_label_rename", {
+          account_id: acct.id,
+          source_label: "Nico",
+          target_label: "Nico/Sub",
+        })
+      ).rejects.toThrow(/own sub-label/i);
+      // Reject relabel from INBOX without source_label
+      await expect(
+        invokeMcpTool(deps, "stage_action_batch", {
+          account_id: acct.id,
+          title: "Bad relabel from INBOX",
+          action_type: "relabel",
+          target_label: "Kids/Nico",
+          summary_reason: "Missing source_label",
+          folder: "INBOX",
+          uids: [1],
+        })
+      ).rejects.toThrow(/Forbidden source_label/i);
+
+      // 2. Whole-label rename: Nico -> Kids/Nico (auto-creates parent "Kids") + Undo
+      const renameStaged = (await invokeMcpTool(deps, "stage_label_rename", {
+        account_id: acct.id,
+        source_label: "Nico",
+        target_label: "Kids/Nico",
+      })) as { batch_id: string; action_type: string; source_label: string; target_label: string };
+      expect(renameStaged.action_type).toBe("rename_label");
+      expect(renameStaged.source_label).toBe("Nico");
+      expect(renameStaged.target_label).toBe("Kids/Nico");
+
+      const renameExec = await engine.executeActionBatch(renameStaged.batch_id);
+      expect(renameExec.executed_count).toBe(1);
+      expect(srv.mailboxes.has("Kids")).toBe(true);
+      expect(srv.mailboxes.has("Kids/Nico")).toBe(true);
+      expect(srv.mailboxes.has("Nico")).toBe(false);
+      expect(srv.mailboxes.get("Kids/Nico")!.messages.length).toBe(2);
+      expect(srv.mailboxes.get("INBOX")!.messages[0]!.gmLabels).toContain("Kids/Nico");
+      expect(srv.mailboxes.get("INBOX")!.messages[0]!.gmLabels).not.toContain("Nico");
+
+      const renameUndo = await engine.undoActionBatch(renameStaged.batch_id);
+      expect(renameUndo.restored_count).toBe(1);
+      expect(renameUndo.failed_count).toBe(0);
+      expect(repo.getActionBatchDetail(renameStaged.batch_id)?.status).toBe("undone");
+      expect(srv.mailboxes.has("Nico")).toBe(true);
+      expect(srv.mailboxes.has("Kids/Nico")).toBe(false);
+      expect(srv.mailboxes.get("Nico")!.messages.length).toBe(2);
+      expect(srv.mailboxes.get("INBOX")!.messages[0]!.gmLabels).toContain("Nico");
+
+      // 3. Per-message relabel (own-folder): move ONLY UID 1 from Nico -> Kids/Nico2 + Undo
+      await engine.syncHeadersBatch(acct.id, "Nico");
+      const relabelOwn = (await invokeMcpTool(deps, "stage_action_batch", {
+        account_id: acct.id,
+        title: "Relabel 1 msg Nico -> Kids/Soccer",
+        action_type: "relabel",
+        target_label: "Kids/Soccer",
+        summary_reason: "Move soccer email to nested sub-label",
+        folder: "Nico",
+        uids: [1],
+      })) as { batch_id: string; staged_count: number; source_label: string };
+      expect(relabelOwn.staged_count).toBe(1);
+      expect(relabelOwn.source_label).toBe("Nico");
+
+      const relabelOwnExec = await engine.executeActionBatch(relabelOwn.batch_id);
+      expect(relabelOwnExec.executed_count).toBe(1);
+      expect(srv.mailboxes.has("Kids/Soccer")).toBe(true);
+      expect(srv.mailboxes.get("Nico")!.messages.length).toBe(1); // UID 2 stayed!
+      expect(srv.mailboxes.get("Kids/Soccer")!.messages.length).toBe(1);
+
+      const relabelOwnUndo = await engine.undoActionBatch(relabelOwn.batch_id);
+      expect(relabelOwnUndo.restored_count).toBe(1);
+      expect(relabelOwnUndo.failed_count).toBe(0);
+      expect(repo.getActionBatchDetail(relabelOwn.batch_id)?.status).toBe("undone");
+      expect(srv.mailboxes.get("Nico")!.messages.length).toBe(2);
+      expect(srv.mailboxes.get("Kids/Soccer")!.messages.length).toBe(0);
+
+      // 4. Per-message relabel (cross-folder from INBOX with explicit source_label: Nico -> Kids/Archive) + Undo
+      const relabelCross = (await invokeMcpTool(deps, "stage_action_batch", {
+        account_id: acct.id,
+        title: "Cross-folder relabel Nico -> Kids/Archive from INBOX",
+        action_type: "relabel",
+        source_label: "Nico",
+        target_label: "Kids/Archive",
+        summary_reason: "Replace Nico label in-place from INBOX",
+        folder: "INBOX",
+        uids: [1, 2], // UID 1 has Nico; UID 2 (other-3) does NOT have Nico -> skipped!
+      })) as { batch_id: string; staged_count: number };
+      expect(relabelCross.staged_count).toBe(2);
+
+      const crossExec = await engine.executeActionBatch(relabelCross.batch_id);
+      expect(crossExec.executed_count).toBe(1);
+      expect(crossExec.skipped_count).toBe(1);
+      expect(srv.mailboxes.get("INBOX")!.messages[0]!.gmLabels).toContain("Kids/Archive");
+      expect(srv.mailboxes.get("INBOX")!.messages[0]!.gmLabels).not.toContain("Nico");
+      expect(srv.mailboxes.get("INBOX")!.messages[1]!.gmLabels).not.toContain("Kids/Archive");
+
+      const crossUndo = await engine.undoActionBatch(relabelCross.batch_id);
+      expect(crossUndo.restored_count).toBe(1);
+      expect(crossUndo.failed_count).toBe(0);
+      expect(repo.getActionBatchDetail(relabelCross.batch_id)?.status).toBe("undone");
+      expect(srv.mailboxes.get("INBOX")!.messages[0]!.gmLabels).toContain("Nico");
+      expect(srv.mailboxes.get("INBOX")!.messages[0]!.gmLabels).not.toContain("Kids/Archive");
+
+      // 5. Overwrite protection: rename_label into an already-existing label fails cleanly without clobbering
+      const overwriteBatch = (await invokeMcpTool(deps, "stage_label_rename", {
+        account_id: acct.id,
+        source_label: "Nico",
+        target_label: "Kids/Soccer",
+      })) as { batch_id: string };
+      await expect(engine.executeActionBatch(overwriteBatch.batch_id)).rejects.toThrow(
+        /already exists/i
+      );
+      expect(repo.getActionBatchDetail(overwriteBatch.batch_id)?.status).toBe("pending");
+      expect(srv.mailboxes.has("Nico")).toBe(true);
+
+      // 6. Generic IMAP per-message relabel (Nico -> Kids/Nico) + Undo
+      const genSrv = new MockImapServer("g@example.com", "pw", {
+        capabilities: ["IMAP4rev1", "UIDPLUS", "MOVE", "SPECIAL-USE"],
+        createDefaultGmailFolders: false,
+      });
+      genSrv.ensureMailbox("Trash", "\\Trash");
+      genSrv.ensureMailbox("Sent", "\\Sent");
+      genSrv.ensureMailbox("Nico");
+      genSrv.addEmail("Nico", {
+        flags: [],
+        from: "school@example.com",
+        to: ["g@example.com"],
+        subject: "Generic Nico msg",
+        date: "Thu, 18 Dec 2026 08:00:00 +0000",
+        messageId: "<gen-nico-1@example.com>",
+        textBody: "Body",
+      });
+      await genSrv.start();
+      try {
+        const genAcct = repo.createAccount({
+          id: "acct-gen-relabel",
+          label: "GenericRelabel",
+          provider_kind: "generic",
+          username: "g@example.com",
+          imap_host: "127.0.0.1",
+          imap_port: genSrv.port,
+          use_tls: false,
+          auth_type: "app_password",
+          secret_ref: accountSecretKey("acct-gen-relabel"),
+          trash_folder: "Trash",
+          sent_folder: "Sent",
+        });
+        await secrets.set(genAcct.secret_ref, "pw");
+        await engine.syncHeadersBatch(genAcct.id, "Nico");
+        const genStage = (await invokeMcpTool(deps, "stage_action_batch", {
+          account_id: genAcct.id,
+          title: "Generic relabel Nico -> Kids/Nico",
+          action_type: "relabel",
+          target_label: "Kids/Nico",
+          summary_reason: "Move to nested folder",
+          folder: "Nico",
+          uids: [1],
+        })) as { batch_id: string; staged_count: number };
+        expect(genStage.staged_count).toBe(1);
+        const genExec = await engine.executeActionBatch(genStage.batch_id);
+        expect(genExec.executed_count).toBe(1);
+        expect(genSrv.mailboxes.get("Nico")!.messages.length).toBe(0);
+        expect(genSrv.mailboxes.get("Kids/Nico")!.messages.length).toBe(1);
+        const genUndo = await engine.undoActionBatch(genStage.batch_id);
+        expect(genUndo.restored_count).toBe(1);
+        expect(genSrv.mailboxes.get("Nico")!.messages.length).toBe(1);
+        expect(genSrv.mailboxes.get("Kids/Nico")!.messages.length).toBe(0);
+      } finally {
+        await genSrv.stop();
+      }
+    } finally {
+      await engine.closeAll();
+      await srv.stop();
+      db.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

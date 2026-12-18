@@ -2,6 +2,7 @@ import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import {
   collectProtectionReasons,
+  isDescendantLabel,
   isReservedSystemLabel,
 } from "../shared/protection.ts";
 import {
@@ -1521,6 +1522,7 @@ export class TriageRepository {
     account_id: string;
     title: string;
     action_type: ActionType;
+    source_label?: string | null;
     target_label?: string | null;
     summary_reason: string;
     folder?: string;
@@ -1544,6 +1546,11 @@ export class TriageRepository {
     skipped_already_staged_count: number;
     skipped_missing_count: number;
   } {
+    if (input.action_type === "rename_label") {
+      throw new Error(
+        "Use stage_label_rename (stageLabelRename) to stage a whole-label rename."
+      );
+    }
     if (input.items.length > MAX_BATCH_STAGE_ITEMS) {
       throw new Error(
         `Batch exceeds maximum chunk size (${MAX_BATCH_STAGE_ITEMS} items). Split into smaller review chunks.`
@@ -1555,19 +1562,43 @@ export class TriageRepository {
       throw new Error(`Account not found: ${input.account_id}`);
     }
 
-    // Validate target_label for label / remove_label / label_and_archive (F10)
+    const defaultFolder = input.folder ?? "INBOX";
+    let normalizedSourceLabel: string | null = input.source_label
+      ? input.source_label.trim()
+      : null;
+
+    // Validate target_label for label / remove_label / relabel / label_and_archive (F10)
     if (
       input.action_type === "label" ||
       input.action_type === "remove_label" ||
+      input.action_type === "relabel" ||
       input.action_type === "label_and_archive"
     ) {
       const label = (
-        input.target_label ?? (input.action_type === "remove_label" ? "" : "Triaged")
+        input.target_label ??
+        (input.action_type === "remove_label" || input.action_type === "relabel"
+          ? ""
+          : "Triaged")
       ).trim();
       if (isReservedSystemLabel(label, account)) {
         throw new Error(
-          `Forbidden target_label "${label}": cannot target INBOX or a system/special-use folder as a label.`
+          `Forbidden target_label "${label}": cannot target INBOX, a system/special-use folder, or a malformed nested path as a label.`
         );
+      }
+
+      if (input.action_type === "relabel") {
+        const effectiveSource = normalizedSourceLabel || defaultFolder.trim();
+        if (isReservedSystemLabel(effectiveSource, account)) {
+          throw new Error(
+            `Forbidden source_label "${effectiveSource}" for relabel: pass a custom source_label when relabeling from INBOX, or use label_and_archive to label and remove from INBOX.`
+          );
+        }
+        if (effectiveSource.toLowerCase() === label.toLowerCase()) {
+          throw new Error(
+            `source_label and target_label cannot be the same ("${label}").`
+          );
+        }
+        normalizedSourceLabel = effectiveSource;
       }
     }
 
@@ -1590,7 +1621,6 @@ export class TriageRepository {
 
     const batchId = randomUUID();
     const createdAt = nowIso();
-    const defaultFolder = input.folder ?? "INBOX";
 
     let stagedCount = 0;
     let skippedWhitelisted = 0;
@@ -1778,15 +1808,16 @@ export class TriageRepository {
       this.db
         .query(
           `INSERT INTO action_batches (
-            id, account_id, title, action_type, target_label, summary_reason, status, created_by, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)`
+            id, account_id, title, action_type, source_label, target_label, summary_reason, status, created_by, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`
         )
         .run(
           batchId,
           input.account_id,
           input.title,
           input.action_type,
-          input.target_label ?? null,
+          normalizedSourceLabel,
+          input.target_label ? input.target_label.trim() : null,
           input.summary_reason,
           input.created_by ?? "agent",
           createdAt
@@ -1847,6 +1878,115 @@ export class TriageRepository {
     };
   }
 
+  stageLabelRename(input: {
+    account_id: string;
+    source_label: string;
+    target_label: string;
+    title?: string;
+    summary_reason?: string;
+    created_by?: "user" | "agent";
+  }): ActionBatchDetail {
+    const account = this.getAccount(input.account_id);
+    if (!account) {
+      throw new Error(`Account not found: ${input.account_id}`);
+    }
+
+    const source = input.source_label.trim();
+    const target = input.target_label.trim();
+    if (isReservedSystemLabel(source, account)) {
+      throw new Error(
+        `Forbidden source_label "${source}": cannot rename INBOX, a system/special-use folder, or a malformed nested path.`
+      );
+    }
+    if (isReservedSystemLabel(target, account)) {
+      throw new Error(
+        `Forbidden target_label "${target}": cannot rename to INBOX, a system/special-use folder, or a malformed nested path.`
+      );
+    }
+    if (source.toLowerCase() === target.toLowerCase()) {
+      throw new Error(
+        `source_label and target_label must differ ("${source}").`
+      );
+    }
+    if (isDescendantLabel(target, source)) {
+      throw new Error(
+        `Cannot rename "${source}" into its own sub-label "${target}".`
+      );
+    }
+
+    // Prevent duplicate pending/executing rename for the same source or target label
+    const existing = this.db
+      .query(
+        `SELECT id, source_label, target_label FROM action_batches
+         WHERE account_id = ?
+           AND action_type = 'rename_label'
+           AND status IN ('pending', 'executing')
+           AND (LOWER(source_label) = LOWER(?) OR LOWER(target_label) = LOWER(?))`
+      )
+      .get(input.account_id, source, target) as {
+      id: string;
+      source_label: string;
+      target_label: string;
+    } | null;
+    if (existing) {
+      throw new Error(
+        `A pending label rename already targets "${existing.source_label}" -> "${existing.target_label}" (batch ${existing.id}). Approve or dismiss it first.`
+      );
+    }
+
+    const batchId = randomUUID();
+    const createdAt = nowIso();
+    const title =
+      input.title?.trim() || `Rename label "${source}" → "${target}"`;
+    const summaryReason =
+      input.summary_reason?.trim() ||
+      `Move/rename entire label "${source}" to "${target}" via server-side IMAP RENAME (instant & reversible with Undo).`;
+
+    this.db
+      .query(
+        `INSERT INTO action_batches (
+          id, account_id, title, action_type, source_label, target_label, summary_reason, status, created_by, created_at
+        ) VALUES (?, ?, ?, 'rename_label', ?, ?, ?, 'pending', ?, ?)`
+      )
+      .run(
+        batchId,
+        input.account_id,
+        title,
+        source,
+        target,
+        summaryReason,
+        input.created_by ?? "agent",
+        createdAt
+      );
+
+    return this.getActionBatchDetail(batchId)!;
+  }
+
+  renameCachedFolderState(
+    accountId: string,
+    oldFolder: string,
+    newFolder: string
+  ): void {
+    const tx = this.db.transaction(() => {
+      // Remove stale cached folder_state for oldFolder (and its exact sub-folders) so next list_folders/sync reads fresh IMAP state
+      this.db
+        .query(
+          `DELETE FROM folder_state
+           WHERE account_id = ?
+             AND (LOWER(folder) = LOWER(?) OR LOWER(folder) LIKE LOWER(?))`
+        )
+        .run(accountId, oldFolder, `${oldFolder}/%`);
+      this.db
+        .query(
+          `DELETE FROM folder_state
+           WHERE account_id = ?
+             AND (LOWER(folder) = LOWER(?) OR LOWER(folder) LIKE LOWER(?))`
+        )
+        .run(accountId, newFolder, `${newFolder}/%`);
+    });
+    tx();
+  }
+
   listActionBatches(
     accountId?: string | null,
     status?: BatchStatus
@@ -1884,6 +2024,7 @@ export class TriageRepository {
       account_id: String(bRow["account_id"]),
       title: String(bRow["title"]),
       action_type: String(bRow["action_type"]) as ActionType,
+      source_label: (bRow["source_label"] as string | null) ?? null,
       target_label: (bRow["target_label"] as string | null) ?? null,
       summary_reason: String(bRow["summary_reason"]),
       status: String(bRow["status"]) as BatchStatus,
@@ -2020,7 +2161,10 @@ export class TriageRepository {
       };
     });
 
-    let primarySender = "multiple senders";
+    let primarySender =
+      batch.action_type === "rename_label"
+        ? `${batch.source_label ?? "?"} → ${batch.target_label ?? "?"}`
+        : "multiple senders";
     if (senderCounts.size === 1) {
       primarySender = Array.from(senderCounts.keys())[0]!;
     } else if (senderCounts.size > 1) {
@@ -2329,13 +2473,21 @@ export class TriageRepository {
     let reconciled = 0;
     const stuck = this.db
       .query(
-        "SELECT id, status FROM action_batches WHERE status IN ('executing', 'undoing')"
+        "SELECT id, status, action_type FROM action_batches WHERE status IN ('executing', 'undoing')"
       )
-      .all() as Array<{ id: string; status: BatchStatus }>;
+      .all() as Array<{ id: string; status: BatchStatus; action_type: ActionType }>;
 
     const tx = this.db.transaction(() => {
       for (const b of stuck) {
         reconciled++;
+        if (b.action_type === "rename_label") {
+          // Folder-level rename has 0 item rows; never falsely mark undone on crash during undo,
+          // and return interrupted execution to pending (re-execution verifies source exists before RENAME).
+          this.db
+            .query("UPDATE action_batches SET status = ? WHERE id = ?")
+            .run(b.status === "undoing" ? "executed" : "pending", b.id);
+          continue;
+        }
         if (b.status === "undoing") {
           // Any items already persisted as 'undone' stay 'undone'; remaining stay retryable
           this.finalizeBatchUndo(b.id);

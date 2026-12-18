@@ -33,7 +33,8 @@ const RESERVED_SYSTEM_NAMES = new Set([
 ]);
 
 /**
- * Advisory + static guard against using system or special-use folders as a custom label target.
+ * Advisory + static guard against using system, special-use, or malformed nested
+ * folder/label paths as a custom label target or source.
  * Must be paired with live IMAP LIST `specialUse` verification at execution time.
  */
 export function isReservedSystemLabel(
@@ -45,12 +46,31 @@ export function isReservedSystemLabel(
 ): boolean {
   const trimmed = label.trim();
   if (!trimmed) return true;
-  const lower = trimmed.toLowerCase();
-  if (lower.startsWith("\\")) return true;
-  if (lower.startsWith("[gmail]") || lower.startsWith("[google mail]")) {
+  if (/[\r\n\0]/.test(trimmed)) return true;
+  if (trimmed.startsWith("/") || trimmed.endsWith("/") || trimmed.includes("//")) {
     return true;
   }
-  if (RESERVED_SYSTEM_NAMES.has(lower)) return true;
+
+  const segments = trimmed.split("/").map((s) => s.trim());
+  if (segments.some((s) => s.length === 0)) return true;
+
+  const lower = trimmed.toLowerCase();
+  const rootLower = segments[0]!.toLowerCase();
+
+  if (lower.startsWith("\\") || segments.some((s) => s.startsWith("\\"))) {
+    return true;
+  }
+  if (
+    lower.startsWith("[gmail]") ||
+    lower.startsWith("[google mail]") ||
+    rootLower === "[gmail]" ||
+    rootLower === "[google mail]"
+  ) {
+    return true;
+  }
+  if (RESERVED_SYSTEM_NAMES.has(lower) || RESERVED_SYSTEM_NAMES.has(rootLower)) {
+    return true;
+  }
 
   if (account) {
     const known = [
@@ -60,9 +80,35 @@ export function isReservedSystemLabel(
     ]
       .filter((x): x is string => Boolean(x))
       .map((x) => x.trim().toLowerCase());
-    if (known.includes(lower)) return true;
+    if (known.includes(lower) || known.includes(rootLower)) return true;
   }
   return false;
+}
+
+/**
+ * Returns ancestor label prefixes for a nested sub-label path (e.g. "Kids/Nico" -> ["Kids"]).
+ */
+export function getLabelParentPrefixes(label: string): string[] {
+  const segments = label
+    .trim()
+    .split("/")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const prefixes: string[] = [];
+  for (let i = 1; i < segments.length; i++) {
+    prefixes.push(segments.slice(0, i).join("/"));
+  }
+  return prefixes;
+}
+
+/**
+ * True if `candidate` is strictly inside `ancestor` (e.g. "Nico/Sub" is a descendant of "Nico").
+ */
+export function isDescendantLabel(candidate: string, ancestor: string): boolean {
+  const cand = candidate.trim().toLowerCase();
+  const anc = ancestor.trim().toLowerCase();
+  if (!cand || !anc) return false;
+  return cand.startsWith(`${anc}/`);
 }
 
 export function matchCriticalProtectPattern(

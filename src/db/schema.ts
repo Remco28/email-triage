@@ -233,4 +233,14 @@ export function runMigrations(db: Database): void {
     });
     tx();
   }
+
+  if (currentVersion < 4) {
+    const tx = db.transaction(() => {
+      db.exec(`
+        ALTER TABLE action_batches ADD COLUMN source_label TEXT;
+        INSERT INTO schema_migrations (version, applied_at) VALUES (4, datetime('now'));
+      `);
+    });
+    tx();
+  }
 }

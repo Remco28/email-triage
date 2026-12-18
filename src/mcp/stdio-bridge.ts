@@ -251,7 +251,7 @@ export function createBridgedMcpServer(
     "evaluate_with_decisions",
     {
       description:
-        "Tier-1 bulk verification via Google Decisions API (gemini-decision-2) executed locally by the daemon. Declare `act_on` on gating questions to specify which answers support the action.",
+        'Tier-1 bulk verification via Google Decisions API (gemini-decision-2) executed locally by the daemon. Declare `act_on` on gating questions to specify which answers support the action (for `noul` questions, answers are `"yes"`/`"no"`).',
       inputSchema: {
         account_id: z.string().min(1),
         folder: z.string().default("INBOX"),
@@ -263,7 +263,7 @@ export function createBridgedMcpServer(
           name: z.string().min(1),
           goal: z.string().min(1),
           intended_action: z
-            .enum(["trash", "archive", "label", "remove_label", "label_and_archive"])
+            .enum(["trash", "archive", "label", "remove_label", "relabel", "label_and_archive"])
             .optional(),
           high_certainty_threshold: z.number().min(0.7).max(1).optional(),
           low_certainty_threshold: z.number().min(0).max(0.95).optional(),
@@ -329,13 +329,14 @@ export function createBridgedMcpServer(
     "stage_action_batch",
     {
       description:
-        "Stage a named Review Batch (trash, archive, label, remove_label, or label_and_archive; max 1000 items) for human approval in the local Review UI. Supply either explicit `items`, compact `uids`, or a SQLite `query` filter (e.g. `{ sender, exclude_uids, limit: 1000 }`) to stage large chunks in ~50 tokens. Never mutates directly; enforces Sent sync and skips whitelisted/kept/protected/replied threads.",
+        "Stage a named Review Batch (trash, archive, label, remove_label, relabel, or label_and_archive; max 1000 items) for human approval in the local Review UI. Supports nested Gmail sub-labels (e.g. 'Kids/Nico', auto-creating missing parent labels). For `relabel`, pass `target_label` and optional `source_label` (defaults to `folder` when synced from a custom label). Supply either explicit `items`, compact `uids`, or a SQLite `query` filter. Never mutates directly; enforces Sent sync and skips whitelisted/kept/protected/replied threads.",
       inputSchema: {
         account_id: z.string().min(1),
         title: z.string().min(1),
         action_type: z
-          .enum(["trash", "archive", "label", "remove_label", "label_and_archive"])
+          .enum(["trash", "archive", "label", "remove_label", "relabel", "label_and_archive"])
           .default("trash"),
+        source_label: z.string().nullable().optional(),
         target_label: z.string().nullable().optional(),
         summary_reason: z.string().min(1),
         folder: z.string().default("INBOX"),
@@ -378,6 +379,22 @@ export function createBridgedMcpServer(
       },
     },
     async (args) => callDaemon("stage_action_batch", args)
+  );
+
+  server.registerTool(
+    "stage_label_rename",
+    {
+      description:
+        "Stage a whole-label rename or re-parent (e.g. 'Nico' -> 'Kids/Nico') for human approval in the local Review UI. Executes via server-side IMAP RENAME (auto-creating missing parent labels like 'Kids'), moves the entire label and all its messages instantaneously with no leftover empty label, and supports one-click Undo. Never mutates directly.",
+      inputSchema: {
+        account_id: z.string().min(1),
+        source_label: z.string().min(1),
+        target_label: z.string().min(1),
+        title: z.string().min(1).optional(),
+        summary_reason: z.string().min(1).optional(),
+      },
+    },
+    async (args) => callDaemon("stage_label_rename", args)
   );
 
   server.registerTool(

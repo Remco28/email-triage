@@ -68,7 +68,10 @@ interface BatchDetail {
     | "archive"
     | "label"
     | "remove_label"
+    | "relabel"
+    | "rename_label"
     | "label_and_archive";
+  source_label: string | null;
   target_label: string | null;
   summary_reason: string;
   status:
@@ -323,6 +326,10 @@ function actionLabel(batch: BatchDetail): string {
       return `Label: ${batch.target_label || "Triaged"}`;
     case "remove_label":
       return `Remove label: ${batch.target_label || ""}`;
+    case "relabel":
+      return `Relabel: ${batch.source_label || "?"} → ${batch.target_label || "?"}`;
+    case "rename_label":
+      return `Rename label: ${batch.source_label || "?"} → ${batch.target_label || "?"}`;
     case "label_and_archive":
       return `Label: ${batch.target_label || "Triaged"} + Archive`;
   }
@@ -340,6 +347,10 @@ function actionVerb(batch: BatchDetail, acct: AccountInfo | null): string {
       return `Apply label '${batch.target_label || "Triaged"}' to ${n}`;
     case "remove_label":
       return `Remove label '${batch.target_label || ""}' from ${n}`;
+    case "relabel":
+      return `Relabel ${n} (${batch.source_label || "?"} → ${batch.target_label || "?"})`;
+    case "rename_label":
+      return `Rename label '${batch.source_label || "?"}' → '${batch.target_label || "?"}'`;
     case "label_and_archive":
       return `Label '${batch.target_label || "Triaged"}' and Archive ${n}`;
   }
@@ -664,6 +675,15 @@ function renderPreviewPane(
   item: BatchItem | null
 ): string {
   if (!item) {
+    if (batch.action_type === "rename_label") {
+      return `<aside class="preview-pane">
+        <div class="empty-state">
+          <h3>Whole-Label Rename</h3>
+          <p><code>${esc(batch.source_label || "?")}</code> → <code>${esc(batch.target_label || "?")}</code></p>
+          <p class="status-muted">All messages and sub-labels under this label move atomically via IMAP RENAME.</p>
+        </div>
+      </aside>`;
+    }
     return `<aside class="preview-pane">
       <div class="empty-state">
         <h3>No message selected</h3>
@@ -795,14 +815,15 @@ function renderQueueView(acct: AccountInfo | null): string {
             b.total_count > 0
               ? Math.round((b.high_certainty_count / b.total_count) * 100)
               : 100;
+          const isRename = b.action_type === "rename_label";
           return `<button class="chunk-item${b.id === batch.id ? " active" : ""}" data-select-batch="${esc(b.id)}" type="button">
             <div class="chunk-item-top">
               <span class="chunk-title">${esc(b.title)}</span>
-              <span class="chunk-count">${b.active_count.toLocaleString()}</span>
+              <span class="chunk-count">${isRename ? "Label" : b.active_count.toLocaleString()}</span>
             </div>
             <div class="chunk-meta">
               <span class="${actionClass(b.action_type)}">${esc(actionLabel(b))}</span>
-              <span>${bHigh}% high</span>
+              <span>${isRename ? "IMAP RENAME" : `${bHigh}% high`}</span>
             </div>
           </button>`;
         })
@@ -816,14 +837,24 @@ function renderQueueView(acct: AccountInfo | null): string {
         <div class="batch-header-top">
           <div>
             <h2 class="batch-h2">${esc(batch.title)}</h2>
-            <div class="batch-sub">${esc(batch.primary_sender)} | ${batch.active_count.toLocaleString()} active${batch.excluded_count > 0 ? ` (${batch.excluded_count} excluded)` : ""}</div>
+            <div class="batch-sub">${
+              batch.action_type === "rename_label"
+                ? `Whole-label rename: ${esc(batch.source_label || "?")} → ${esc(batch.target_label || "?")}`
+                : `${esc(batch.primary_sender)} | ${batch.active_count.toLocaleString()} active${batch.excluded_count > 0 ? ` (${batch.excluded_count} excluded)` : ""}`
+            }</div>
           </div>
           <span class="${actionClass(batch.action_type)}" style="font-size:13px;">${esc(actionLabel(batch))}</span>
         </div>
 
         <div class="invariants-row">
-          <span>Safety checks: <strong class="${batch.uidvalidity_verified ? "" : "warn-strong"}">${batch.uidvalidity_verified ? "UIDVALIDITY verified" : "UIDVALIDITY mismatch detected"}</strong></span>
-          <span>${replyBadge}</span>
+          <span>Safety checks: <strong class="${batch.uidvalidity_verified ? "" : "warn-strong"}">${
+            batch.action_type === "rename_label"
+              ? "Server-side IMAP RENAME (no overwrite)"
+              : batch.uidvalidity_verified
+                ? "UIDVALIDITY verified"
+                : "UIDVALIDITY mismatch detected"
+          }</strong></span>
+          ${batch.action_type === "rename_label" ? "" : `<span>${replyBadge}</span>`}
           <span><strong>Reversible via Undo</strong></span>
         </div>
 
@@ -831,17 +862,31 @@ function renderQueueView(acct: AccountInfo | null): string {
           <strong>Agent assessment:</strong> ${esc(batch.summary_reason)}
         </div>
 
-        <div class="certainty-row">
+        ${
+          batch.action_type === "rename_label"
+            ? ""
+            : `<div class="certainty-row">
           <span>Certainty split</span>
           <div class="certainty-track">
             <div class="certainty-hi" style="width:${highPct}%;"></div>
             <div class="certainty-mid" style="width:${midPct}%;"></div>
           </div>
           <span><strong>${highPct}%</strong> Tier 1 | <strong>${midPct}%</strong> Tier 2</span>
-        </div>
+        </div>`
+        }
       </section>
 
-      <div class="table-toolbar">
+      ${
+        batch.action_type === "rename_label"
+          ? `<div class="table-wrap" style="padding:24px;">
+        <div class="assessment-block" style="margin:0;">
+          <div style="font-weight:600;margin-bottom:8px;">Label Reorganization Details</div>
+          <div style="margin-bottom:6px;"><strong>From:</strong> <code>${esc(batch.source_label || "")}</code></div>
+          <div style="margin-bottom:6px;"><strong>To:</strong> <code>${esc(batch.target_label || "")}</code></div>
+          <div class="status-muted" style="margin-top:10px;">Executes a single atomic server-side IMAP <code>RENAME</code> (auto-creating any missing parent label such as <code>${esc((batch.target_label || "").includes("/") ? (batch.target_label || "").split("/").slice(0, -1).join("/") : "parent")}</code>). All messages under the source label move immediately with zero message duplication and one-click Undo.</div>
+        </div>
+      </div>`
+          : `<div class="table-toolbar">
         <input class="input-field search-input" id="tableSearch" type="search" value="${esc(state.searchQuery)}" placeholder="Filter subject, sender, or tier (J/K move, X exclude, / search)..." />
         <span class="status-muted">Sorted: lowest certainty first (${rows.length.toLocaleString()} shown)</span>
       </div>
@@ -894,11 +939,16 @@ function renderQueueView(acct: AccountInfo | null): string {
               .join("")}
           </tbody>
         </table>
-      </div>
+      </div>`
+      }
 
       <div class="exec-bar">
         <div style="display:flex;gap:10px;flex-wrap:wrap;">
-          <button class="btn btn-sm" data-whitelist-sender="${esc(batch.primary_sender.split(" (")[0])}" type="button" title="Whitelist exact sender ${esc(batch.primary_sender.split(" (")[0])}">Whitelist ${esc(batch.primary_sender.split(" (")[0])}</button>
+          ${
+            batch.action_type === "rename_label"
+              ? ""
+              : `<button class="btn btn-sm" data-whitelist-sender="${esc(batch.primary_sender.split(" (")[0])}" type="button" title="Whitelist exact sender ${esc(batch.primary_sender.split(" (")[0])}">Whitelist ${esc(batch.primary_sender.split(" (")[0])}</button>`
+          }
           ${
             batch.excluded_count > 0
               ? `<button class="btn btn-sm" data-restore-all-batch="${esc(batch.id)}" ${isBusy ? "disabled" : ""} type="button">Restore all excluded (${batch.excluded_count})</button>`
@@ -906,7 +956,7 @@ function renderQueueView(acct: AccountInfo | null): string {
           }
           <button class="btn btn-sm" data-dismiss-batch="${esc(batch.id)}" ${isBusy ? "disabled" : ""} type="button">Dismiss batch</button>
         </div>
-        <button class="btn ${batch.action_type === "trash" ? "btn-trash" : "btn-solid"}" data-execute-batch="${esc(batch.id)}" ${isBusy || batch.active_count === 0 ? "disabled" : ""} type="button">
+        <button class="btn ${batch.action_type === "trash" ? "btn-trash" : "btn-solid"}" data-execute-batch="${esc(batch.id)}" ${isBusy || (batch.action_type !== "rename_label" && batch.active_count === 0) ? "disabled" : ""} type="button">
           ${isBusy ? "Executing on IMAP..." : esc(actionVerb(batch, acct))}
         </button>
       </div>
@@ -1183,12 +1233,17 @@ function renderHistoryView(): string {
                           .join(", ");
                   const canUndo =
                     b.status === "executed" &&
-                    b.executed_count + b.uncertain_count > 0;
+                    (b.action_type === "rename_label" ||
+                      b.executed_count + b.uncertain_count > 0);
+                  const renameSummary =
+                    b.action_type === "rename_label"
+                      ? `${b.source_label || "?"} → ${b.target_label || "?"}`
+                      : "";
                   return `<tr>
                     <td style="white-space:nowrap;">${esc(b.executed_at ? formatRelative(b.executed_at) : formatRelative(b.created_at))}</td>
                     <td style="font-weight:600;">${esc(b.title)}</td>
                     <td class="${actionClass(b.action_type)}">${esc(actionLabel(b))}</td>
-                    <td>${esc(summary || `${b.total_count} total`)}</td>
+                    <td>${esc(renameSummary || summary || `${b.total_count} total`)}</td>
                     <td>${esc(b.status)}</td>
                     <td>
                       ${
@@ -1484,6 +1539,7 @@ document.addEventListener("click", async (ev) => {
   const execBtn = target.closest<HTMLElement>("[data-execute-batch]");
   if (execBtn) {
     const batchId = execBtn.dataset["executeBatch"]!;
+    const targetBatch = state.batches.find((b) => b.id === batchId) ?? null;
     state.busyBatchId = batchId;
     render();
     const res = await api<{
@@ -1502,6 +1558,11 @@ document.addEventListener("click", async (ev) => {
     state.busyBatchId = null;
     if (!res.ok) {
       showToast(`Execution error: ${res.error}`);
+    } else if (targetBatch?.action_type === "rename_label") {
+      showToast(
+        `Renamed label "${targetBatch.source_label}" → "${targetBatch.target_label}".`,
+        batchId
+      );
     } else {
       const r = res.result;
       const parts = [

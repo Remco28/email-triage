@@ -17,6 +17,8 @@ export type ActionType =
   | "archive"
   | "label"
   | "remove_label"
+  | "relabel"
+  | "rename_label"
   | "label_and_archive";
 export type BatchStatus =
   | "pending"
@@ -127,6 +129,7 @@ export interface ActionBatchRecord {
   account_id: string;
   title: string;
   action_type: ActionType;
+  source_label: string | null;
   target_label: string | null;
   summary_reason: string;
   status: BatchStatus;

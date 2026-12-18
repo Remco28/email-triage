@@ -74,7 +74,7 @@ Tier 3: Human Approval in Local Browser UI (Minimal Manual Effort)
 
 ---
 
-## 4. Shipped MCP Tool Surface (13 Stage-Only Tools)
+## 4. Shipped MCP Tool Surface (14 Stage-Only Tools)
 
 * **Account, Folder & Cache Discovery**
   * `list_accounts()` — configured accounts, provider capabilities, connection status, `sent_sync_verified`, folder states, and rolling 24h bandwidth & Decisions API metrics.
@@ -89,7 +89,8 @@ Tier 3: Human Approval in Local Browser UI (Minimal Manual Effort)
   * `fetch_ephemeral_snippets(account_id, folder, uids, max_chars, ttl_minutes, warm_ui_only)` — Tier-2 escalation tool for reading ambiguous snippets, or `warm_ui_only: true` (~99% token savings) to pre-warm Review UI previews in SQLite.
 * **Rules & Staging (No Direct Mutation!)**
   * `manage_sender_rule(account_id, action, pattern, rule_type, note)` — add/list/remove agent-created rules (cannot remove user-created rules).
-  * `stage_action_batch(account_id, title, action_type, target_label, summary_reason, folder, items | uids | query)` — stages a named chunk (`trash` | `archive` | `label` | `remove_label` | `label_and_archive`, max 1,000 items); skips whitelisted/kept/protected/replied/already-staged items and returns `batch_id: null` if 0 items remain.
+  * `stage_action_batch(account_id, title, action_type, source_label, target_label, summary_reason, folder, items | uids | query)` — stages a named chunk (`trash` | `archive` | `label` | `remove_label` | `relabel` | `label_and_archive`, max 1,000 items) with nested sub-label support (`Kids/Nico`); skips whitelisted/kept/protected/replied/already-staged items and returns `batch_id: null` if 0 items remain.
+  * `stage_label_rename(account_id, source_label, target_label, title, summary_reason)` — stages a whole-label rename or re-parent (e.g. `Nico` → `Kids/Nico`) executed via atomic server-side IMAP `RENAME` (auto-creating missing parent labels, refusing overwrites/descendants) with one-click Undo.
   * `get_staged_batches(account_id, status)` — inspect batches (`"all"`, `"pending"`, `"executing"`, `"executed"`, `"undoing"`, `"undone"`, `"dismissed"`).
   * `purge_ephemeral_cache(account_id, mode)` — purge expired or all cached bodies on demand.
 

@@ -5,6 +5,8 @@ import { computeThreadKey } from "../db/repository.ts";
 import { accountSecretKey, type SecretStore } from "../platform/secrets.ts";
 import {
   collectProtectionReasons,
+  getLabelParentPrefixes,
+  isDescendantLabel,
   isReservedSystemLabel,
 } from "../shared/protection.ts";
 import {
@@ -413,13 +415,13 @@ export class ImapEngine implements ImapEngineInterface {
   ): Promise<void> {
     if (isReservedSystemLabel(label, account)) {
       throw new Error(
-        `Forbidden label target "${label}": cannot target INBOX or a system/special-use folder.`
+        `Forbidden label target "${label}": cannot target INBOX, a system/special-use folder, or a malformed nested path.`
       );
     }
     const boxes = await client.list();
-    const match = boxes.find(
-      (b) => b.path.toLowerCase() === label.trim().toLowerCase()
-    );
+    const byLower = new Map(boxes.map((b) => [b.path.toLowerCase(), b]));
+    const trimmed = label.trim();
+    const match = byLower.get(trimmed.toLowerCase());
     if (match) {
       if (match.specialUse) {
         throw new Error(
@@ -430,6 +432,55 @@ export class ImapEngine implements ImapEngineInterface {
         throw new Error(
           `Forbidden label target "${label}": folder is non-selectable.`
         );
+      }
+    }
+    for (const parent of getLabelParentPrefixes(trimmed)) {
+      const parentBox = byLower.get(parent.toLowerCase());
+      if (parentBox?.specialUse) {
+        throw new Error(
+          `Forbidden label target "${label}": parent "${parent}" is a special-use folder (${parentBox.specialUse}).`
+        );
+      }
+    }
+  }
+
+  /**
+   * Ensures missing ancestor parent labels (e.g. "Kids" for "Kids/Nico") exist so Gmail
+   * and standard IMAP servers create a true nested sub-label hierarchy.
+   */
+  private async ensureNestedLabelHierarchy(
+    client: ImapFlow,
+    session: AccountSession,
+    targetLabel: string,
+    createLeaf = true
+  ): Promise<void> {
+    const trimmed = targetLabel.trim();
+    const parents = getLabelParentPrefixes(trimmed);
+    const shouldCreateLeaf =
+      createLeaf && (!session.isGmail || parents.length > 0);
+    if (parents.length === 0 && !shouldCreateLeaf) {
+      return;
+    }
+
+    const boxes = await client.list();
+    const existingLower = new Set(boxes.map((b) => b.path.toLowerCase()));
+
+    for (const parent of parents) {
+      if (!existingLower.has(parent.toLowerCase())) {
+        try {
+          await client.mailboxCreate(parent);
+          existingLower.add(parent.toLowerCase());
+        } catch {
+          // Ignore if concurrently created or server auto-provisions parent
+        }
+      }
+    }
+
+    if (shouldCreateLeaf && !existingLower.has(trimmed.toLowerCase())) {
+      try {
+        await client.mailboxCreate(trimmed);
+      } catch {
+        // Ignore if already exists
       }
     }
   }
@@ -1527,6 +1578,62 @@ export class ImapEngine implements ImapEngineInterface {
         const batch = this.repo.getActionBatchDetail(batchId)!;
         const freshAccount = this.requireAccount(batch.account_id);
 
+        // Whole-label rename / re-parent (e.g. "Nico" -> "Kids/Nico") via IMAP RENAME
+        if (batch.action_type === "rename_label") {
+          const sourceLabel = (batch.source_label || "").trim();
+          const targetLabel = (batch.target_label || "").trim();
+          const client = await this.ensureConnected(session, freshAccount);
+          try {
+            await this.assertSafeLabelTarget(client, freshAccount, sourceLabel);
+            await this.assertSafeLabelTarget(client, freshAccount, targetLabel);
+            if (sourceLabel.toLowerCase() === targetLabel.toLowerCase()) {
+              throw new Error(
+                `source_label and target_label must differ ("${sourceLabel}").`
+              );
+            }
+            if (isDescendantLabel(targetLabel, sourceLabel)) {
+              throw new Error(
+                `Cannot rename "${sourceLabel}" into its own sub-label "${targetLabel}".`
+              );
+            }
+            const boxes = await client.list();
+            const sourceBox = boxes.find(
+              (b) => b.path.toLowerCase() === sourceLabel.toLowerCase()
+            );
+            if (!sourceBox) {
+              throw new Error(
+                `Source label "${sourceLabel}" was not found on the IMAP server.`
+              );
+            }
+            const targetExists = boxes.some(
+              (b) => b.path.toLowerCase() === targetLabel.toLowerCase()
+            );
+            if (targetExists) {
+              throw new Error(
+                `Destination label "${targetLabel}" already exists on the IMAP server; refusing to overwrite or merge.`
+              );
+            }
+            await this.ensureNestedLabelHierarchy(
+              client,
+              session,
+              targetLabel,
+              false
+            );
+            await client.mailboxRename(sourceBox.path, targetLabel);
+            this.repo.renameCachedFolderState(
+              freshAccount.id,
+              sourceBox.path,
+              targetLabel
+            );
+            executedCount = 1;
+            this.repo.finalizeBatchExecution(batchId);
+            return;
+          } catch (renameErr) {
+            this.repo.releaseBatchClaim(batchId, "pending");
+            throw renameErr;
+          }
+        }
+
         const activeItems = batch.items.filter(
           (it) => !it.excluded && it.execution_state === "pending"
         );
@@ -1622,10 +1729,15 @@ export class ImapEngine implements ImapEngineInterface {
         if (
           batch.action_type === "label" ||
           batch.action_type === "remove_label" ||
+          batch.action_type === "relabel" ||
           batch.action_type === "label_and_archive"
         ) {
           const targetLabel = (
-            batch.target_label || (batch.action_type === "remove_label" ? "" : "Triaged")
+            batch.target_label ||
+            (batch.action_type === "remove_label" ||
+            batch.action_type === "relabel"
+              ? ""
+              : "Triaged")
           ).trim();
           await this.assertSafeLabelTarget(client, freshAccount, targetLabel);
           if (batch.action_type === "remove_label") {
@@ -1644,12 +1756,58 @@ export class ImapEngine implements ImapEngineInterface {
                 "Archive folder ([Gmail]/All Mail) must be verified to safely remove a label from messages synced from that label's folder."
               );
             }
-          } else if (!session.isGmail) {
-            try {
-              await client.mailboxCreate(targetLabel);
-            } catch {
-              // Folder already exists
+          } else if (batch.action_type === "relabel") {
+            const explicitSource = (batch.source_label || "").trim();
+            const sourceLabelsToCheck = new Set<string>(
+              explicitSource
+                ? [explicitSource]
+                : activeItems.map((it) => it.folder.trim())
+            );
+            for (const srcLabel of sourceLabelsToCheck) {
+              await this.assertSafeLabelTarget(client, freshAccount, srcLabel);
+              if (srcLabel.toLowerCase() === targetLabel.toLowerCase()) {
+                this.repo.releaseBatchClaim(batchId, "pending");
+                throw new Error(
+                  `source_label and target_label cannot be the same ("${targetLabel}").`
+                );
+              }
             }
+            if (session.isGmail) {
+              const removingFromSelfFolder = activeItems.some((it) => {
+                const effSrc = (explicitSource || it.folder).trim();
+                return it.folder.toLowerCase() === effSrc.toLowerCase();
+              });
+              if (removingFromSelfFolder && !freshAccount.archive_folder) {
+                this.repo.releaseBatchClaim(batchId, "pending");
+                throw new Error(
+                  "Archive folder ([Gmail]/All Mail) must be verified to safely relabel messages synced from their source label folder."
+                );
+              }
+            } else {
+              const crossFolder = activeItems.some((it) => {
+                const effSrc = (explicitSource || it.folder).trim();
+                return it.folder.toLowerCase() !== effSrc.toLowerCase();
+              });
+              if (crossFolder) {
+                this.repo.releaseBatchClaim(batchId, "pending");
+                throw new Error(
+                  "Cross-folder relabel is only supported on Gmail; on standard IMAP sync messages directly from the source folder."
+                );
+              }
+            }
+            await this.ensureNestedLabelHierarchy(
+              client,
+              session,
+              targetLabel,
+              true
+            );
+          } else {
+            await this.ensureNestedLabelHierarchy(
+              client,
+              session,
+              targetLabel,
+              true
+            );
           }
         }
 
@@ -2017,6 +2175,174 @@ export class ImapEngine implements ImapEngineInterface {
                       executedCount++;
                     }
                   }
+                } else if (batch.action_type === "relabel") {
+                  const target = (batch.target_label || "").trim();
+                  const sourceLabel = (batch.source_label || folder).trim();
+                  if (session.isGmail) {
+                    const hadBeforeMap = await this.fetchLiveLabelPresence(
+                      liveClient,
+                      uidSeq,
+                      target
+                    );
+                    chunkHadBeforeMap = hadBeforeMap;
+                    const removingFromOwnFolder =
+                      folder.toLowerCase() === sourceLabel.toLowerCase();
+
+                    if (removingFromOwnFolder) {
+                      const toAdd = validChunk
+                        .filter((it) => !hadBeforeMap.get(it.uid))
+                        .map((it) => it.uid);
+                      if (toAdd.length > 0) {
+                        await this.safeGmailLabels(
+                          liveClient,
+                          session,
+                          toAdd.join(","),
+                          [target],
+                          "add"
+                        );
+                      }
+                      const allMail =
+                        freshAccount.archive_folder ?? "[Gmail]/All Mail";
+                      try {
+                        const archRes = await this.safeArchive(
+                          liveClient,
+                          session,
+                          uids,
+                          allMail
+                        );
+                        for (const it of validChunk) {
+                          if (archRes.stuckUids.has(it.uid)) {
+                            failedCount++;
+                            chunkResults.push({
+                              folder,
+                              uid: it.uid,
+                              state: "failed",
+                              last_error: `Message UID ${it.uid} remained in source label folder "${folder}" after relabel attempt.`,
+                            });
+                          } else {
+                            pushMappedMoveResult(
+                              it,
+                              archRes,
+                              allMail,
+                              Boolean(hadBeforeMap.get(it.uid))
+                            );
+                          }
+                        }
+                      } catch (step2Err) {
+                        if (toAdd.length > 0) {
+                          try {
+                            await this.safeGmailLabels(
+                              liveClient,
+                              session,
+                              toAdd.join(","),
+                              [target],
+                              "remove"
+                            );
+                          } catch {
+                            const s2msg =
+                              step2Err instanceof Error
+                                ? step2Err.message
+                                : String(step2Err);
+                            throw new Error(
+                              `Connection/partial failure after adding Gmail label "${target}" (${s2msg}); state uncertain.`
+                            );
+                          }
+                        }
+                        throw step2Err;
+                      }
+                    } else {
+                      // Cross-folder relabel on Gmail (e.g. synced from INBOX, replacing sourceLabel -> target)
+                      const hadSourceMap = await this.fetchLiveLabelPresence(
+                        liveClient,
+                        uidSeq,
+                        sourceLabel
+                      );
+                      const eligible = validChunk.filter((it) =>
+                        Boolean(hadSourceMap.get(it.uid))
+                      );
+                      const missingSource = validChunk.filter(
+                        (it) => !hadSourceMap.get(it.uid)
+                      );
+                      for (const it of missingSource) {
+                        skippedCount++;
+                        chunkResults.push({
+                          folder,
+                          uid: it.uid,
+                          state: "skipped",
+                          last_error: `Message does not have source label "${sourceLabel}".`,
+                        });
+                      }
+                      if (eligible.length > 0) {
+                        const toAdd = eligible
+                          .filter((it) => !hadBeforeMap.get(it.uid))
+                          .map((it) => it.uid);
+                        if (toAdd.length > 0) {
+                          await this.safeGmailLabels(
+                            liveClient,
+                            session,
+                            toAdd.join(","),
+                            [target],
+                            "add"
+                          );
+                        }
+                        try {
+                          await this.safeGmailLabels(
+                            liveClient,
+                            session,
+                            eligible.map((it) => it.uid).join(","),
+                            [sourceLabel],
+                            "remove"
+                          );
+                        } catch (step2Err) {
+                          if (toAdd.length > 0) {
+                            try {
+                              await this.safeGmailLabels(
+                                liveClient,
+                                session,
+                                toAdd.join(","),
+                                [target],
+                                "remove"
+                              );
+                            } catch {
+                              const s2msg =
+                                step2Err instanceof Error
+                                  ? step2Err.message
+                                  : String(step2Err);
+                              throw new Error(
+                                `Connection/partial failure after adding Gmail label "${target}" (${s2msg}); state uncertain.`
+                              );
+                            }
+                          }
+                          throw step2Err;
+                        }
+                        for (const it of eligible) {
+                          chunkResults.push({
+                            folder,
+                            uid: it.uid,
+                            state: "executed",
+                            result_uid: it.uid,
+                            result_uidvalidity: liveUidValidity,
+                            dest_folder: folder,
+                            had_target_label_before: Boolean(
+                              hadBeforeMap.get(it.uid)
+                            ),
+                          });
+                          executedCount++;
+                        }
+                      }
+                    }
+                  } else {
+                    // Generic IMAP: moving from source folder to target folder IS relabel
+                    const moveRes = await this.safeMove(
+                      liveClient,
+                      session,
+                      uidSeq,
+                      target
+                    );
+                    for (const it of validChunk) {
+                      pushMappedMoveResult(it, moveRes, target, false);
+                    }
+                  }
                 } else if (batch.action_type === "label_and_archive") {
                   const target = (batch.target_label || "Triaged").trim();
                   if (session.isGmail) {
@@ -2169,11 +2495,17 @@ export class ImapEngine implements ImapEngineInterface {
                   batch.action_type === "remove_label" &&
                   folder.toLowerCase() ===
                     (batch.target_label || "").trim().toLowerCase();
+                const relabelMovesFolder =
+                  batch.action_type === "relabel" &&
+                  (!session.isGmail ||
+                    folder.toLowerCase() ===
+                      (batch.source_label || folder).trim().toLowerCase());
                 const isMoveAction =
                   batch.action_type === "trash" ||
                   batch.action_type === "archive" ||
                   batch.action_type === "label_and_archive" ||
-                  removingOwnLabelFolder;
+                  removingOwnLabelFolder ||
+                  relabelMovesFolder;
 
                 let reconciledBySearch = false;
                 if (isMoveAction && !/state uncertain/i.test(msg)) {
@@ -2261,9 +2593,17 @@ export class ImapEngine implements ImapEngineInterface {
                             ? removingOwnLabelFolder
                               ? freshAccount.archive_folder ?? "[Gmail]/All Mail"
                               : folder
-                            : session.isGmail
-                              ? freshAccount.archive_folder ?? "[Gmail]/All Mail"
-                              : (batch.target_label || "Triaged").trim();
+                            : batch.action_type === "relabel"
+                              ? session.isGmail
+                                ? relabelMovesFolder
+                                  ? freshAccount.archive_folder ??
+                                    "[Gmail]/All Mail"
+                                  : folder
+                                : (batch.target_label || "").trim()
+                              : session.isGmail
+                                ? freshAccount.archive_folder ??
+                                  "[Gmail]/All Mail"
+                                : (batch.target_label || "Triaged").trim();
                   const isUncertain =
                     isRetryableImapError(err) || /uncertain/i.test(msg);
                   for (const it of validChunk) {
@@ -2382,6 +2722,58 @@ export class ImapEngine implements ImapEngineInterface {
       await this.enqueue(account.id, async (session) => {
         const batch = this.repo.getActionBatchDetail(batchId)!;
         const freshAccount = this.requireAccount(batch.account_id);
+
+        // Undo whole-label rename via reverse IMAP RENAME (target -> source)
+        if (batch.action_type === "rename_label") {
+          const sourceLabel = (batch.source_label || "").trim();
+          const targetLabel = (batch.target_label || "").trim();
+          const client = await this.ensureConnected(session, freshAccount);
+          try {
+            const boxes = await client.list();
+            const targetBox = boxes.find(
+              (b) => b.path.toLowerCase() === targetLabel.toLowerCase()
+            );
+            if (!targetBox) {
+              throw new Error(
+                `Label "${targetLabel}" was not found on the IMAP server; cannot undo rename.`
+              );
+            }
+            const sourceExists = boxes.some(
+              (b) => b.path.toLowerCase() === sourceLabel.toLowerCase()
+            );
+            if (sourceExists) {
+              throw new Error(
+                `Original label "${sourceLabel}" already exists on the IMAP server; refusing to overwrite during undo.`
+              );
+            }
+            await this.ensureNestedLabelHierarchy(
+              client,
+              session,
+              sourceLabel,
+              false
+            );
+            await client.mailboxRename(targetBox.path, sourceLabel);
+            this.repo.renameCachedFolderState(
+              freshAccount.id,
+              targetBox.path,
+              sourceLabel
+            );
+            restoredCount = 1;
+            finalState = this.repo.finalizeBatchUndo(batchId);
+            return;
+          } catch (undoRenameErr) {
+            const msg =
+              undoRenameErr instanceof Error
+                ? undoRenameErr.message
+                : String(undoRenameErr);
+            failedCount = 1;
+            errors.push(msg);
+            this.repo.releaseBatchClaim(batchId, "executed");
+            finalState = { fullyUndone: false, remainingExecuted: 1 };
+            return;
+          }
+        }
+
         // R2-06: Include both `executed` and `uncertain` items so crash/drop victims can be reconciled & undone!
         const executedItems = batch.items.filter(
           (it) =>
@@ -2399,9 +2791,13 @@ export class ImapEngine implements ImapEngineInterface {
         // (b) generic IMAP label items (R2-10: verify original copy still exists before expunging label copy!)
         const originalPresentSet = new Set<string>();
         const isSameFolderRemoveLabel = (it: ActionBatchItemView) =>
-          batch.action_type === "remove_label" &&
-          it.original_folder.toLowerCase() !==
-            (batch.target_label || "").trim().toLowerCase();
+          (batch.action_type === "remove_label" &&
+            it.original_folder.toLowerCase() !==
+              (batch.target_label || "").trim().toLowerCase()) ||
+          (batch.action_type === "relabel" &&
+            session.isGmail &&
+            it.original_folder.toLowerCase() !==
+              (batch.source_label || it.original_folder).trim().toLowerCase());
         const needOrigCheck = executedItems.filter(
           (it) =>
             (it.execution_state === "uncertain" &&
@@ -2475,7 +2871,16 @@ export class ImapEngine implements ImapEngineInterface {
               ? freshAccount.trash_folder
               : batch.action_type === "label"
                 ? batch.target_label || "Triaged"
-                : freshAccount.archive_folder);
+                : batch.action_type === "relabel"
+                  ? session.isGmail
+                    ? it.original_folder.toLowerCase() ===
+                      (batch.source_label || it.original_folder)
+                        .trim()
+                        .toLowerCase()
+                      ? freshAccount.archive_folder
+                      : it.original_folder
+                    : batch.target_label
+                  : freshAccount.archive_folder);
           if (!dest) {
             failedCount++;
             const errMsg = `No recorded destination folder for UID ${it.uid}; cannot undo safely.`;
@@ -2681,6 +3086,108 @@ export class ImapEngine implements ImapEngineInterface {
                               [targetLabel],
                               "add"
                             );
+                          } finally {
+                            amLock.release();
+                          }
+                        } finally {
+                          lock = await liveClient.getMailboxLock(sourceFolder);
+                        }
+                      }
+                    }
+                  } else if (
+                    batch.action_type === "relabel" &&
+                    session.isGmail
+                  ) {
+                    const targetLabel = (batch.target_label || "").trim();
+                    const sourceLabel = (
+                      batch.source_label || it.original_folder
+                    ).trim();
+                    if (
+                      it.original_folder.toLowerCase() ===
+                      sourceLabel.toLowerCase()
+                    ) {
+                      // Relabeled from source label folder -> dest_folder is All Mail.
+                      // Restore original label first via UID COPY from All Mail, then strip targetLabel if newly added.
+                      await this.safeCopy(
+                        liveClient,
+                        String(uidToRestore),
+                        sourceLabel
+                      );
+                      if (!it.had_target_label_before) {
+                        await this.safeGmailLabels(
+                          liveClient,
+                          session,
+                          String(uidToRestore),
+                          [targetLabel],
+                          "remove"
+                        );
+                      }
+                    } else {
+                      // Cross-folder relabel (e.g. from INBOX): re-add sourceLabel, then remove targetLabel if newly added.
+                      const presentHere = await liveClient.search(
+                        { uid: String(uidToRestore) },
+                        { uid: true }
+                      );
+                      if (
+                        Array.isArray(presentHere) &&
+                        presentHere.includes(uidToRestore)
+                      ) {
+                        await this.safeGmailLabels(
+                          liveClient,
+                          session,
+                          String(uidToRestore),
+                          [sourceLabel],
+                          "add"
+                        );
+                        if (!it.had_target_label_before) {
+                          await this.safeGmailLabels(
+                            liveClient,
+                            session,
+                            String(uidToRestore),
+                            [targetLabel],
+                            "remove"
+                          );
+                        }
+                      } else {
+                        const allMail =
+                          freshAccount.archive_folder ?? "[Gmail]/All Mail";
+                        if (
+                          !it.gm_msgid ||
+                          allMail.toLowerCase() === sourceFolder.toLowerCase()
+                        ) {
+                          throw new Error(
+                            `Gmail UID ${uidToRestore} is no longer in "${sourceFolder}" and cannot be located for relabel undo.`
+                          );
+                        }
+                        lock.release();
+                        try {
+                          const amLock = await liveClient.getMailboxLock(allMail);
+                          try {
+                            const foundAm = await liveClient.search(
+                              { emailId: it.gm_msgid },
+                              { uid: true }
+                            );
+                            if (!Array.isArray(foundAm) || foundAm.length !== 1) {
+                              throw new Error(
+                                `Gmail message ${it.gm_msgid} not uniquely found in "${allMail}" for relabel undo.`
+                              );
+                            }
+                            await this.safeGmailLabels(
+                              liveClient,
+                              session,
+                              String(foundAm[0]!),
+                              [sourceLabel],
+                              "add"
+                            );
+                            if (!it.had_target_label_before) {
+                              await this.safeGmailLabels(
+                                liveClient,
+                                session,
+                                String(foundAm[0]!),
+                                [targetLabel],
+                                "remove"
+                              );
+                            }
                           } finally {
                             amLock.release();
                           }

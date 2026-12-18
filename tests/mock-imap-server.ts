@@ -398,6 +398,54 @@ export class MockImapServer {
       return;
     }
 
+    if (upper.startsWith("RENAME ")) {
+      const m = rest.match(/^RENAME\s+("([^"]*)"|\S+)\s+("([^"]*)"|\S+)$/i);
+      if (!m) {
+        send(`${tag} BAD Invalid RENAME`);
+        return;
+      }
+      const oldName = unquote(m[1]!);
+      const newName = unquote(m[3]!);
+      const oldBox = this.mailboxes.get(oldName);
+      if (!oldBox) {
+        send(`${tag} NO Mailbox does not exist`);
+        return;
+      }
+      if (this.mailboxes.has(newName)) {
+        send(`${tag} NO Target mailbox already exists`);
+        return;
+      }
+      // Move mailbox and any sub-mailboxes
+      const toMove: Array<[string, MockMailbox]> = [];
+      for (const [k, v] of this.mailboxes.entries()) {
+        if (k === oldName || k.startsWith(`${oldName}/`)) {
+          toMove.push([k, v]);
+        }
+      }
+      for (const [k, v] of toMove) {
+        this.mailboxes.delete(k);
+        const renamed =
+          k === oldName ? newName : `${newName}${k.slice(oldName.length)}`;
+        v.name = renamed;
+        this.mailboxes.set(renamed, v);
+      }
+      // Update Gmail X-GM-LABELS on all messages referencing oldName (or its sub-labels)
+      for (const box of this.mailboxes.values()) {
+        for (const msg of box.messages) {
+          if (!msg.gmLabels) continue;
+          msg.gmLabels = msg.gmLabels.map((lbl) => {
+            if (lbl === oldName) return newName;
+            if (lbl.startsWith(`${oldName}/`)) {
+              return `${newName}${lbl.slice(oldName.length)}`;
+            }
+            return lbl;
+          });
+        }
+      }
+      send(`${tag} OK RENAME completed`);
+      return;
+    }
+
     if (upper.startsWith("STATUS ")) {
       const m = rest.match(/^STATUS\s+("([^"]*)"|\S+)\s+\(([^)]+)\)/i);
       if (!m) {
