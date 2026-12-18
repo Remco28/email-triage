@@ -1,0 +1,173 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#10103b">
+  <meta name="description" content="Watch Chip Sterling take on a lifetime of junk mail. Try Email Triage with a fictional inbox, see how AI scoring works, and calculate the cost.">
+  <meta property="og:title" content="Email Triage Tonight!">
+  <meta property="og:description" content="Your AI assistant sorts the mail. You make the final call. Watch the infomercial or try Pat’s inbox.">
+  <meta property="og:image" content="https://remco28.github.io/email-triage/media/email-triage-poster.jpg">
+  <title>Email Triage Tonight! · Watch the show and try the demo</title>
+  <link rel="icon" href="studio/mark.svg">
+  <link rel="preload" href="studio/dm-sans.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="studio/site.css">
+  <script src="studio/site.js" defer></script>
+</head>
+<body>
+  <a href="#demo" class="skip">Skip to inbox demo</a>
+  <svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <symbol id="arrow" viewBox="0 0 24 24"><path d="M3 12h17m-7-7 7 7-7 7"/></symbol>
+    <symbol id="play" viewBox="0 0 24 24"><path d="M6 3v18l15-9Z" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="close" viewBox="0 0 24 24"><path d="M5 5l14 14M5 19 19 5"/></symbol>
+    <symbol id="reset-icon" viewBox="0 0 24 24"><path d="M4 4v6h6M4 10a8.5 8.5 0 1 1 1.6 7"/></symbol>
+  </svg>
+  <header id="top">
+    <div class="wrap bar">
+      <a class="brand" href="#top"><img alt="" src="studio/mark.svg" width="35" height="35">Email Triage</a>
+      <nav aria-label="Main" id="nav">
+        <a href="media/email-triage.mp4" data-start="0">Watch</a>
+        <a href="#demo">Live demo</a>
+        <a href="#cost">Cost calculator</a>
+        <a href="#faq">FAQ</a>
+      </nav>
+      <a class="github" href="https://github.com/Remco28/email-triage">View on GitHub <svg aria-hidden="true"><use href="#arrow"/></svg></a>
+      <button id="menu" aria-controls="nav" aria-expanded="false" aria-label="Toggle navigation"><span></span><span></span></button>
+    </div>
+  </header>
+  <main>
+    <section class="stage" aria-label="Email Triage Tonight">
+      <div class="wrap show">
+        <div class="billing">
+          <h1><img src="studio/title.webp" width="1100" height="818" alt="Email Triage Tonight!" fetchpriority="high"></h1>
+          <p>Your AI assistant sorts the mail.<br><strong>You make the final call.</strong></p>
+          <a href="#demo" class="button gold">Try the demo <svg aria-hidden="true"><use href="#arrow"/></svg></a>
+        </div>
+        <a class="tv" href="media/email-triage.mp4" data-start="0" aria-label="Watch the infomercial, 2 minutes 41 seconds">
+          <img class="set" src="studio/tv.webp" alt="" width="922" height="656" fetchpriority="high">
+          <span class="screen">
+            <img src="studio/chip.webp" alt="Host Chip Sterling holding a golden envelope" width="960" height="540">
+            <span class="watch"><span><svg aria-hidden="true"><use href="#play"/></svg></span>Watch the show <small>2:41</small></span>
+          </span>
+          <span class="burst" aria-hidden="true"><span><b>$0</b>app fee!</span></span>
+        </a>
+      </div>
+    </section>
+    <nav class="guide" aria-label="Video chapters">
+      <div class="wrap chapters">
+        <h2>Jump to<br> a scene</h2>
+        <a href="media/email-triage.mp4#t=0" data-start="0"><img src="studio/paper.webp" alt=""><span><time datetime="PT0S">0:00</time>Inbox overload</span></a>
+        <a href="media/email-triage.mp4#t=36" data-start="36"><img src="studio/sort.webp" alt=""><span><time datetime="PT36S">0:36</time>How it sorts</span></a>
+        <a href="media/email-triage.mp4#t=69" data-start="69"><img src="studio/hosts.webp" alt=""><span><time datetime="PT69S">1:09</time>The big reveal</span></a>
+        <a href="media/email-triage.mp4#t=119" data-start="119"><img src="studio/murray.webp" alt=""><span><time datetime="PT119S">1:59</time>Murray does math</span></a>
+      </div>
+    </nav>
+    <dialog id="theater" aria-labelledby="now-playing">
+      <div class="player-bar"><strong id="now-playing">Email Triage Tonight!</strong><button id="exit" aria-label="Close video" autofocus><svg aria-hidden="true"><use href="#close"/></svg></button></div>
+      <video controls playsinline preload="none" poster="media/email-triage-poster.jpg" src="media/email-triage.mp4">
+        <track kind="captions" label="English" srclang="en" src="studio/captions.vtt">
+      </video>
+      <div class="player-bar"><span>Fictional cast and mailbox. Actual app footage.</span><a href="media/email-triage.mp4" download>Download MP4</a></div>
+    </dialog>
+
+    <section id="demo" class="section">
+      <div class="wrap">
+        <h2>Take Pat’s inbox for a spin.</h2>
+        <p class="lead">Pat bought one pair of pants in 2014. Help sort the fallout. This simulation uses fictional mail and preset scores, entirely in your browser.</p>
+        <noscript>Enable JavaScript to use the demo and calculator. You can still watch the show and read the setup guide.</noscript>
+        <div class="workspace">
+          <div class="toolbar">
+            <strong><img src="studio/mark.svg" width="28" height="28" alt="">Review Queue</strong>
+            <span>pat@example.test</span>
+            <button id="reset"><svg aria-hidden="true"><use href="#reset-icon"/></svg>Reset demo</button>
+          </div>
+          <div class="work">
+            <fieldset id="rules">
+              <legend>What goes to Trash?</legend>
+              <label for="category">Type of mail</label>
+              <select id="category">
+                <option value="promo">Promotions</option>
+                <option value="digest">Newsletters</option>
+                <option value="both">Promotions and newsletters</option>
+              </select>
+              <label for="confidence">Minimum confidence <output id="percent" for="confidence">90%</output></label>
+              <input type="range" id="confidence" value="90" min="70" max="100">
+              <label class="check"><input type="checkbox" id="older" checked> Only mail over 6 months old</label>
+              <label class="check"><input type="checkbox" id="keepStar" checked> Keep starred messages</label>
+              <p>Pat’s receipts and replied threads stay out. Click a subject to see the checks behind its score.</p>
+            </fieldset>
+            <div class="queue">
+              <div class="summary"><strong id="count" role="status"></strong><span id="inbox"></span></div>
+              <div id="messages"></div>
+              <div class="review"><span id="result" role="status"></span><button id="approve" class="button"></button></div>
+            </div>
+          </div>
+        </div>
+        <p class="context">The real app can evaluate custom questions with Google’s optional Decisions API. It uses the lowest confidence among the required answers. You review batches of up to 1,000 messages and can exclude anything you want to keep.</p>
+      </div>
+    </section>
+
+    <section id="cost" class="section night">
+      <div class="wrap calculator">
+        <div>
+          <h2>Murray’s cost calculator</h2>
+          <p>Email Triage has no subscription fee. Here’s an estimate for Google Decisions scoring alone, separate from any charges for your AI assistant.</p>
+          <div class="portrait">
+            <img src="studio/murray.webp" alt="Murray holding up a comically long receipt" loading="lazy">
+            <blockquote><span id="quip">“I spent more than that printing the receipt!”</span><cite>Murray, fictional accountant</cite></blockquote>
+          </div>
+        </div>
+        <div class="receipt">
+          <div class="inputs">
+            <label>Emails to score<input type="number" id="quantity" min="1" max="10000000" value="10000" required></label>
+            <label>Input tokens per email<input type="number" id="tokens" min="1" max="100000" value="300" required></label>
+          </div>
+          <p>Include your questions, headers, thread context and any message snippets in the token count.</p>
+          <div class="bill"><span>Total input tokens</span><strong id="total"></strong></div>
+          <div class="bill"><span>Price per million</span><strong>$0.10</strong></div>
+          <div class="bill sum"><strong>Estimated cost</strong><output id="dollars" for="quantity tokens"></output></div>
+          <a href="https://aistudio.google.com/docs/pricing#gemini-decision-2">Check Gemini Decision 2 pricing ↗</a>
+        </div>
+      </div>
+    </section>
+    <section class="section viewers">
+      <div class="wrap">
+        <h2>But wait, there’s mail!</h2>
+        <p class="lead">From our entirely fictional viewers.</p>
+        <div class="quotes">
+          <figure><img src="studio/doris.webp" loading="lazy" alt="Doris in her living room"><figcaption><q>I found an email from my son. Apparently, he’s married.</q><cite>Doris, 67 · Recovering newsletter subscriber</cite></figcaption></figure>
+          <figure><img src="studio/gary.webp" loading="lazy" alt="An illustrious pair of khakis"><figcaption><q>I finally bought a second pair.</q><cite>Gary, 48 · Former Pants Warehouse subscriber</cite></figcaption></figure>
+        </div>
+      </div>
+    </section>
+    <section class="section faq" id="faq">
+      <div class="wrap">
+        <h2>Before you install</h2>
+        <details open><summary>Can my assistant delete my mail?</summary>
+          <p>Email Triage’s MCP tools let your assistant read mail and propose batches. Only you can approve mailbox changes in the unlocked local review screen. Trash moves messages to your provider’s Trash folder. Email Triage has no permanent-delete command.</p>
+          <p>Use History &amp; Undo to reverse a batch while the messages are still available. Your provider may empty Trash. Start small and check what’s selected.</p>
+        </details>
+        <details><summary>What leaves my computer?</summary>
+          <p>The app connects to your IMAP server and stores headers, history, rules and temporary previews locally. Previews expire after 24 hours by default. Remote images start blocked.</p>
+          <p>Connected assistants can request metadata, threads and snippets before any approval. Your assistant’s provider may receive that data. Optional Google Decisions scoring sends instructions, message metadata, thread context and, by default, a short snippet to Google. Ask for header-only scoring to omit snippets.</p>
+        </details>
+        <details><summary>Which mailboxes and assistants work?</summary>
+          <p>Use Gmail, Google Workspace or another IMAP account that accepts password sign-in over TLS. Google accounts need an app password, which some organizations restrict. The app includes MCP setup instructions for Codex, Claude Code, T3 Code and Antigravity.</p>
+        </details>
+        <details><summary>How do I get started?</summary>
+          <p>Install Git and Bun, then follow the setup guide. Run Email Triage yourself and enter your unlock code and credentials only in its local interface. Connect your assistant and ask for a header-only count of your top senders before requesting a batch.</p>
+          <a href="https://github.com/Remco28/email-triage#get-started">Read the setup guide ↗</a>
+        </details>
+      </div>
+    </section>
+    <section class="signoff night">
+      <div class="wrap">
+        <h2>Take back your inbox.</h2>
+        <a class="button gold" href="https://github.com/Remco28/email-triage#get-started">Get Email Triage <svg aria-hidden="true"><use href="#arrow"/></svg></a>
+        <p>Operators are not standing by. They’re trying on pants.</p>
+      </div>
+    </section>
+  </main>
+  <footer class="wrap"><a href="#top">Email Triage Tonight! ↑</a><a href="https://github.com/Remco28/email-triage">Source on GitHub ↗</a></footer>
+</body>
+</html>
