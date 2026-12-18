@@ -152,7 +152,7 @@ describe("Milestone 2: Guardrailed IMAP Engine & HTML Sanitizer", () => {
       expect(staged.staged_count).toBe(3);
 
       // Execute Trash move
-      const execRes = await engine.executeActionBatch(staged.batch);
+      const execRes = await engine.executeActionBatch(staged.batch!);
       expect(execRes.executed_count).toBe(3);
       expect(execRes.purged_body_rows).toBe(3);
       expect(execRes.uidvalidity_mismatch).toBe(false);
@@ -163,7 +163,7 @@ describe("Milestone 2: Guardrailed IMAP Engine & HTML Sanitizer", () => {
       expect(repo.getEphemeralBody(acct.id, "INBOX", 11)).toBeNull();
 
       // Execute Undo and verify all 3 messages return to INBOX!
-      const executedDetail = repo.getActionBatchDetail(staged.batch.id)!;
+      const executedDetail = repo.getActionBatchDetail(staged.batch!.id)!;
       const undoRes = await engine.undoActionBatch(executedDetail);
       expect(undoRes.restored_count).toBe(3);
       expect(mockImap.mailboxes.get("INBOX")!.messages.length).toBe(1000);
@@ -181,7 +181,7 @@ describe("Milestone 2: Guardrailed IMAP Engine & HTML Sanitizer", () => {
           { uid: 2, confidence: 0.99, reason: "Order receipt #2" },
         ],
       });
-      const labelExec = await engine.executeActionBatch(receiptBatch.batch);
+      const labelExec = await engine.executeActionBatch(receiptBatch.batch!);
       expect(labelExec.executed_count).toBe(2);
       expect(mockImap.mailboxes.get("Receipts")!.messages.length).toBe(2);
       expect(mockImap.mailboxes.get("[Gmail]/All Mail")!.messages.length).toBe(2);
@@ -196,7 +196,7 @@ describe("Milestone 2: Guardrailed IMAP Engine & HTML Sanitizer", () => {
       });
       await engine.closeAccount(acct.id);
       mockImap.mailboxes.get("INBOX")!.uidValidity = 9999;
-      const staleExec = await engine.executeActionBatch(staged2.batch);
+      const staleExec = await engine.executeActionBatch(staged2.batch!);
       expect(staleExec.uidvalidity_mismatch).toBe(true);
       expect(staleExec.executed_count).toBe(0);
       expect(staleExec.skipped_count).toBe(1);

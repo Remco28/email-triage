@@ -30,6 +30,7 @@ import type {
   ImapBatchUndoResult,
   ImapCountResult,
   ImapEngineInterface,
+  ImapFolderInfo,
   ImapHeaderSyncResult,
   ImapVerifyResult,
 } from "./types.ts";
@@ -782,6 +783,56 @@ export class ImapEngine implements ImapEngineInterface {
     );
   }
 
+  async listFolders(accountId: string): Promise<{
+    account_id: string;
+    provider_kind: ProviderKind;
+    folders: ImapFolderInfo[];
+  }> {
+    const account = this.requireAccount(accountId);
+    const cachedStates = new Map(
+      this.repo.listFolderStates(accountId).map((fs) => [fs.folder.toLowerCase(), fs])
+    );
+
+    return this.withRetry(accountId, account, async (client, session) => {
+      const mailboxes = await client.list();
+      const folders: ImapFolderInfo[] = [];
+
+      for (const box of mailboxes) {
+        if (box.flags?.has("\\Noselect")) continue;
+        const specialUse = box.specialUse ?? null;
+        const lowerPath = box.path.toLowerCase();
+        const isSystem =
+          lowerPath === "inbox" ||
+          Boolean(specialUse) ||
+          lowerPath.startsWith("[gmail]/") ||
+          lowerPath.startsWith("[google mail]/");
+        const cached = cachedStates.get(lowerPath);
+        folders.push({
+          path: box.path,
+          name: box.name || box.path,
+          special_use: specialUse,
+          is_system: isSystem,
+          cached_total_messages: cached ? cached.total_messages : null,
+          last_synced_at: cached ? cached.updated_at : null,
+        });
+      }
+
+      // Sort: INBOX first, then custom labels/folders alphabetically, then system folders
+      folders.sort((a, b) => {
+        const rank = (f: ImapFolderInfo) =>
+          f.path.toLowerCase() === "inbox" ? 0 : f.is_system ? 2 : 1;
+        const diff = rank(a) - rank(b);
+        return diff !== 0 ? diff : a.path.localeCompare(b.path);
+      });
+
+      return {
+        account_id: accountId,
+        provider_kind: session.isGmail ? "gmail" : account.provider_kind,
+        folders,
+      };
+    });
+  }
+
   async countMessages(
     accountId: string,
     folder = "INBOX",
@@ -1516,11 +1567,30 @@ export class ImapEngine implements ImapEngineInterface {
 
         if (
           batch.action_type === "label" ||
+          batch.action_type === "remove_label" ||
           batch.action_type === "label_and_archive"
         ) {
-          const targetLabel = (batch.target_label || "Triaged").trim();
+          const targetLabel = (
+            batch.target_label || (batch.action_type === "remove_label" ? "" : "Triaged")
+          ).trim();
           await this.assertSafeLabelTarget(client, freshAccount, targetLabel);
-          if (!session.isGmail) {
+          if (batch.action_type === "remove_label") {
+            if (!session.isGmail) {
+              this.repo.releaseBatchClaim(batchId, "pending");
+              throw new Error(
+                "remove_label is only supported on Gmail accounts (X-GM-EXT-1); on standard IMAP folders are physical copies."
+              );
+            }
+            const removingFromSelfFolder = activeItems.some(
+              (it) => it.folder.toLowerCase() === targetLabel.toLowerCase()
+            );
+            if (removingFromSelfFolder && !freshAccount.archive_folder) {
+              this.repo.releaseBatchClaim(batchId, "pending");
+              throw new Error(
+                "Archive folder ([Gmail]/All Mail) must be verified to safely remove a label from messages synced from that label's folder."
+              );
+            }
+          } else if (!session.isGmail) {
             try {
               await client.mailboxCreate(targetLabel);
             } catch {
@@ -1826,6 +1896,66 @@ export class ImapEngine implements ImapEngineInterface {
                       pushMappedMoveResult(it, copyRes, target, false);
                     }
                   }
+                } else if (batch.action_type === "remove_label") {
+                  const target = (batch.target_label || "").trim();
+                  if (folder.toLowerCase() === target.toLowerCase()) {
+                    // Removing label X while locked on folder X: on Gmail, `-X-GM-LABELS (X)`
+                    // on the selected folder can be ignored, whereas verified COPYUID in All Mail
+                    // + UID EXPUNGE on folder X cleanly strips label X (keeping INBOX & All Mail intact).
+                    const allMail = freshAccount.archive_folder!;
+                    const archRes = await this.safeArchive(
+                      liveClient,
+                      session,
+                      uids,
+                      allMail
+                    );
+                    for (const it of validChunk) {
+                      if (archRes.stuckUids.has(it.uid)) {
+                        failedCount++;
+                        chunkResults.push({
+                          folder,
+                          uid: it.uid,
+                          state: "failed",
+                          last_error: `Message UID ${it.uid} remained in label folder "${folder}" after remove_label attempt.`,
+                        });
+                      } else {
+                        pushMappedMoveResult(it, archRes, allMail, true);
+                      }
+                    }
+                  } else {
+                    const hadBeforeMap = await this.fetchLiveLabelPresence(
+                      liveClient,
+                      uidSeq,
+                      target
+                    );
+                    chunkHadBeforeMap = hadBeforeMap;
+                    const toRemove = validChunk
+                      .filter((it) => Boolean(hadBeforeMap.get(it.uid)))
+                      .map((it) => it.uid);
+                    if (toRemove.length > 0) {
+                      await this.safeGmailLabels(
+                        liveClient,
+                        session,
+                        toRemove.join(","),
+                        [target],
+                        "remove"
+                      );
+                    }
+                    for (const it of validChunk) {
+                      chunkResults.push({
+                        folder,
+                        uid: it.uid,
+                        state: "executed",
+                        result_uid: it.uid,
+                        result_uidvalidity: liveUidValidity,
+                        dest_folder: folder,
+                        had_target_label_before: Boolean(
+                          hadBeforeMap.get(it.uid)
+                        ),
+                      });
+                      executedCount++;
+                    }
+                  }
                 } else if (batch.action_type === "label_and_archive") {
                   const target = (batch.target_label || "Triaged").trim();
                   if (session.isGmail) {
@@ -1974,10 +2104,15 @@ export class ImapEngine implements ImapEngineInterface {
 
                 // B2 / R2-20 / R2-11b / R3-05c: For move-based operations, reconcile source folder via UID SEARCH,
                 // UNLESS a compound Gmail label rollback already failed (which leaves the added label uncertain!).
+                const removingOwnLabelFolder =
+                  batch.action_type === "remove_label" &&
+                  folder.toLowerCase() ===
+                    (batch.target_label || "").trim().toLowerCase();
                 const isMoveAction =
                   batch.action_type === "trash" ||
                   batch.action_type === "archive" ||
-                  batch.action_type === "label_and_archive";
+                  batch.action_type === "label_and_archive" ||
+                  removingOwnLabelFolder;
 
                 let reconciledBySearch = false;
                 if (isMoveAction && !/state uncertain/i.test(msg)) {
@@ -2061,9 +2196,13 @@ export class ImapEngine implements ImapEngineInterface {
                           ? session.isGmail
                             ? folder
                             : (batch.target_label || "Triaged").trim()
-                          : session.isGmail
-                            ? freshAccount.archive_folder ?? "[Gmail]/All Mail"
-                            : (batch.target_label || "Triaged").trim();
+                          : batch.action_type === "remove_label"
+                            ? removingOwnLabelFolder
+                              ? freshAccount.archive_folder ?? "[Gmail]/All Mail"
+                              : folder
+                            : session.isGmail
+                              ? freshAccount.archive_folder ?? "[Gmail]/All Mail"
+                              : (batch.target_label || "Triaged").trim();
                   const isUncertain =
                     isRetryableImapError(err) || /uncertain/i.test(msg);
                   for (const it of validChunk) {
@@ -2309,11 +2448,13 @@ export class ImapEngine implements ImapEngineInterface {
 
               for (const it of chunk) {
                 try {
-                  // Gmail label-only where message already had the label before our batch:
-                  // nothing was added, so restore is a safe no-op!
+                  // Gmail label-only where message already had the label before our batch
+                  // (or remove_label where message did NOT have the label): safe no-op!
                   if (
-                    batch.action_type === "label" &&
-                    it.had_target_label_before
+                    (batch.action_type === "label" &&
+                      it.had_target_label_before) ||
+                    (batch.action_type === "remove_label" &&
+                      !it.had_target_label_before)
                   ) {
                     restoredCount++;
                     this.repo.recordUndoItemResults(batchId, [
@@ -2402,6 +2543,77 @@ export class ImapEngine implements ImapEngineInterface {
                         String(uidToRestore),
                         it.original_folder
                       );
+                    }
+                  } else if (
+                    batch.action_type === "remove_label" &&
+                    session.isGmail
+                  ) {
+                    const targetLabel = (batch.target_label || "").trim();
+                    if (
+                      it.original_folder.toLowerCase() ===
+                      targetLabel.toLowerCase()
+                    ) {
+                      // Was removed by expunging from label folder -> dest_folder is All Mail.
+                      // UID COPY from All Mail back to targetLabel re-applies the label cleanly!
+                      await this.safeCopy(
+                        liveClient,
+                        String(uidToRestore),
+                        targetLabel
+                      );
+                    } else {
+                      const presentHere = await liveClient.search(
+                        { uid: String(uidToRestore) },
+                        { uid: true }
+                      );
+                      if (
+                        Array.isArray(presentHere) &&
+                        presentHere.includes(uidToRestore)
+                      ) {
+                        await this.safeGmailLabels(
+                          liveClient,
+                          session,
+                          String(uidToRestore),
+                          [targetLabel],
+                          "add"
+                        );
+                      } else {
+                        const allMail =
+                          freshAccount.archive_folder ?? "[Gmail]/All Mail";
+                        if (
+                          !it.gm_msgid ||
+                          allMail.toLowerCase() === sourceFolder.toLowerCase()
+                        ) {
+                          throw new Error(
+                            `Gmail UID ${uidToRestore} is no longer in "${sourceFolder}" and cannot be located for remove_label undo.`
+                          );
+                        }
+                        lock.release();
+                        try {
+                          const amLock = await liveClient.getMailboxLock(allMail);
+                          try {
+                            const foundAm = await liveClient.search(
+                              { emailId: it.gm_msgid },
+                              { uid: true }
+                            );
+                            if (!Array.isArray(foundAm) || foundAm.length !== 1) {
+                              throw new Error(
+                                `Gmail message ${it.gm_msgid} not uniquely found in "${allMail}" for remove_label undo.`
+                              );
+                            }
+                            await this.safeGmailLabels(
+                              liveClient,
+                              session,
+                              String(foundAm[0]!),
+                              [targetLabel],
+                              "add"
+                            );
+                          } finally {
+                            amLock.release();
+                          }
+                        } finally {
+                          lock = await liveClient.getMailboxLock(sourceFolder);
+                        }
+                      }
                     }
                   } else if (
                     batch.action_type === "archive" &&

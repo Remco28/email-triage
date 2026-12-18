@@ -7,6 +7,15 @@ import type {
   SearchCriteria,
 } from "../shared/types.ts";
 
+export interface ImapFolderInfo {
+  path: string;
+  name: string;
+  special_use: string | null;
+  is_system: boolean;
+  cached_total_messages: number | null;
+  last_synced_at: string | null;
+}
+
 export interface ImapVerifyResult {
   ok: boolean;
   provider_kind: ProviderKind;
@@ -74,6 +83,12 @@ export interface ImapEngineInterface {
     account: AccountRecord,
     secretOverride?: string
   ): Promise<ImapVerifyResult>;
+
+  listFolders(accountId: string): Promise<{
+    account_id: string;
+    provider_kind: ProviderKind;
+    folders: ImapFolderInfo[];
+  }>;
 
   countMessages(
     accountId: string,

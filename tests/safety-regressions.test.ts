@@ -681,7 +681,7 @@ describe("Safety Regressions: MCP Guardrails, Decisions & Protection", () => {
     });
     expect(staged.staged_count).toBe(1);
     const toggleRes = repo.toggleBatchItemExcluded(
-      staged.batch.id,
+      staged.batch!.id,
       "INBOX",
       8,
       true
@@ -761,7 +761,7 @@ describe("Safety Regressions: IMAP Capabilities, Faults, Concurrency, Gmail Undo
       items: [{ uid: 1, confidence: 0.99, reason: "Ad" }],
       require_sent_sync: true,
     });
-    const exec1 = await engine.executeActionBatch(b1.batch.id);
+    const exec1 = await engine.executeActionBatch(b1.batch!.id);
     expect(exec1.executed_count).toBe(0);
     expect(exec1.failed_count).toBe(1);
     expect(srv1.mailboxes.get("INBOX")!.messages.length).toBe(1);
@@ -810,7 +810,7 @@ describe("Safety Regressions: IMAP Capabilities, Faults, Concurrency, Gmail Undo
       items: [{ uid: 1, confidence: 0.99, reason: "Ad" }],
       require_sent_sync: true,
     });
-    const exec2 = await engine.executeActionBatch(b2.batch.id);
+    const exec2 = await engine.executeActionBatch(b2.batch!.id);
     expect(exec2.executed_count).toBe(0);
     expect(exec2.failed_count).toBe(1);
     expect(srv2.mailboxes.get("INBOX")!.messages.length).toBe(1);
@@ -858,7 +858,7 @@ describe("Safety Regressions: IMAP Capabilities, Faults, Concurrency, Gmail Undo
       items: [{ uid: 1, confidence: 0.99, reason: "Ad" }],
       require_sent_sync: true,
     });
-    const exec3 = await engine.executeActionBatch(b3.batch.id);
+    const exec3 = await engine.executeActionBatch(b3.batch!.id);
     expect(exec3.executed_count).toBe(0);
     expect(exec3.failed_count).toBe(1);
     expect(srv3.mailboxes.get("INBOX")!.messages.length).toBe(1);
@@ -1056,15 +1056,15 @@ describe("Safety Regressions: IMAP Capabilities, Faults, Concurrency, Gmail Undo
         { uid: 2, confidence: 0.99, reason: "Receipt 2" },
       ],
     });
-    const execLabel = await engine.executeActionBatch(labelBatch.batch.id);
+    const execLabel = await engine.executeActionBatch(labelBatch.batch!.id);
     expect(execLabel.executed_count).toBe(2);
     expect(srv.mailboxes.get("INBOX")!.messages.map((m) => m.uid)).toEqual([
       3, 4,
     ]);
 
-    const undoLabel = await engine.undoActionBatch(labelBatch.batch.id);
+    const undoLabel = await engine.undoActionBatch(labelBatch.batch!.id);
     expect(undoLabel.restored_count).toBe(2);
-    expect(repo.getActionBatchDetail(labelBatch.batch.id)?.status).toBe(
+    expect(repo.getActionBatchDetail(labelBatch.batch!.id)?.status).toBe(
       "undone"
     );
 
@@ -1091,7 +1091,7 @@ describe("Safety Regressions: IMAP Capabilities, Faults, Concurrency, Gmail Undo
       summary_reason: "Archive while preserving Receipts label",
       items: [{ uid: refreshed1.uid, confidence: 0.99, reason: "Archive 1" }],
     });
-    const execArch = await engine.executeActionBatch(plainArchive.batch.id);
+    const execArch = await engine.executeActionBatch(plainArchive.batch!.id);
     expect(execArch.executed_count).toBe(1);
     expect(
       srv.mailboxes.get("INBOX")!.messages.some((m) => m.gmMsgid === "900001")
@@ -1101,10 +1101,10 @@ describe("Safety Regressions: IMAP Capabilities, Faults, Concurrency, Gmail Undo
       .messages.find((m) => m.gmMsgid === "900001");
     expect(archivedAllMail?.gmLabels).not.toContain("\\Inbox");
     expect(archivedAllMail?.gmLabels).toContain("Receipts");
-    const archItemDetail = repo.getActionBatchDetail(plainArchive.batch.id)!.items[0]!;
+    const archItemDetail = repo.getActionBatchDetail(plainArchive.batch!.id)!.items[0]!;
     expect(archItemDetail.result_uid).toBe(archivedAllMail!.uid);
 
-    const undoArch = await engine.undoActionBatch(plainArchive.batch.id);
+    const undoArch = await engine.undoActionBatch(plainArchive.batch!.id);
     expect(undoArch.restored_count).toBe(1);
     expect(
       srv.mailboxes.get("INBOX")!.messages.some((m) => m.gmMsgid === "900001")
@@ -1133,7 +1133,7 @@ describe("Safety Regressions: IMAP Capabilities, Faults, Concurrency, Gmail Undo
       created_by: "user",
     });
 
-    const execTrash = await engine.executeActionBatch(trashBatch.batch.id);
+    const execTrash = await engine.executeActionBatch(trashBatch.batch!.id);
     expect(execTrash.skipped_count).toBe(1);
     expect(execTrash.executed_count).toBe(1);
     expect(
@@ -1146,7 +1146,7 @@ describe("Safety Regressions: IMAP Capabilities, Faults, Concurrency, Gmail Undo
     // (on standard IMAP without X-GM-MSGID, fallback Message-ID search must refuse ambiguous >1 matches)
     db.query(
       "UPDATE action_batch_items SET gm_msgid = NULL WHERE batch_id = ?"
-    ).run(trashBatch.batch.id);
+    ).run(trashBatch.batch!.id);
     const trashBox = srv.mailboxes.get("[Gmail]/Trash")!;
     trashBox.uidValidity += 99;
     srv.addEmail("[Gmail]/Trash", {
@@ -1159,11 +1159,11 @@ describe("Safety Regressions: IMAP Capabilities, Faults, Concurrency, Gmail Undo
       textBody: "Different message with same Message-ID",
     });
 
-    const unsafeUndo = await engine.undoActionBatch(trashBatch.batch.id);
+    const unsafeUndo = await engine.undoActionBatch(trashBatch.batch!.id);
     expect(unsafeUndo.restored_count).toBe(0);
     expect(unsafeUndo.failed_count).toBe(1);
     // Partial/failed undo keeps batch status "executed" so user can retry!
-    expect(repo.getActionBatchDetail(trashBatch.batch.id)?.status).toBe(
+    expect(repo.getActionBatchDetail(trashBatch.batch!.id)?.status).toBe(
       "executed"
     );
 
@@ -1189,12 +1189,12 @@ describe("Safety Regressions: IMAP Capabilities, Faults, Concurrency, Gmail Undo
       items: [{ uid: 5, confidence: 0.99, reason: "Archive" }],
     });
     expect(crashBatch.staged_count).toBe(1);
-    expect(repo.claimBatchForExecution(crashBatch.batch.id)).toBe(true);
-    repo.markItemsInFlight(crashBatch.batch.id, [{ folder: "INBOX", uid: 5 }]);
+    expect(repo.claimBatchForExecution(crashBatch.batch!.id)).toBe(true);
+    repo.markItemsInFlight(crashBatch.batch!.id, [{ folder: "INBOX", uid: 5 }]);
 
     const recovered = repo.reconcileInterruptedBatchesOnStartup();
     expect(recovered).toBeGreaterThanOrEqual(1);
-    const updatedCrash = repo.getActionBatchDetail(crashBatch.batch.id)!;
+    const updatedCrash = repo.getActionBatchDetail(crashBatch.batch!.id)!;
     expect(updatedCrash.status).toBe("executed");
     expect(updatedCrash.items[0]!.execution_state).toBe("uncertain");
 
@@ -1263,12 +1263,12 @@ describe("Safety Regressions: IMAP Capabilities, Faults, Concurrency, Gmail Undo
       });
 
       // Claim batch so it is actively `executing`
-      expect(daemon.repo.claimBatchForExecution(staged.batch.id)).toBe(true);
+      expect(daemon.repo.claimBatchForExecution(staged.batch!.id)).toBe(true);
 
       // Second execute -> 409
       expect(
         (
-          await fetch(`${daemon.url}/api/batches/${staged.batch.id}/execute`, {
+          await fetch(`${daemon.url}/api/batches/${staged.batch!.id}/execute`, {
             method: "POST",
             headers,
           })
@@ -1279,7 +1279,7 @@ describe("Safety Regressions: IMAP Capabilities, Faults, Concurrency, Gmail Undo
       expect(
         (
           await fetch(
-            `${daemon.url}/api/batches/${staged.batch.id}/items/exclude`,
+            `${daemon.url}/api/batches/${staged.batch!.id}/items/exclude`,
             {
               method: "POST",
               headers,
@@ -1292,7 +1292,7 @@ describe("Safety Regressions: IMAP Capabilities, Faults, Concurrency, Gmail Undo
       // Dismiss while executing -> 409
       expect(
         (
-          await fetch(`${daemon.url}/api/batches/${staged.batch.id}/dismiss`, {
+          await fetch(`${daemon.url}/api/batches/${staged.batch!.id}/dismiss`, {
             method: "POST",
             headers,
           })
@@ -1696,8 +1696,8 @@ describe("Safety Regressions: Preview CSP, Sanitizer, Bounded Fetch, Vault & Ins
         items: [{ uid: 2, confidence: 0.99, tier: "tier1_decisions", reason: "Try spoof" }],
         require_sent_sync: true,
       });
-      expect(mismatchBatch.batch.items[0]!.tier).toBe("tier2_agent");
-      daemon.repo.markBatchDismissed(mismatchBatch.batch.id);
+      expect(mismatchBatch.batch!.items[0]!.tier).toBe("tier2_agent");
+      daemon.repo.markBatchDismissed(mismatchBatch.batch!.id);
 
       // R2-07: Live IMAP \Answered flag added AFTER staging skips UID 1 at Trash execute time
       const ansBatch = daemon.repo.stageActionBatch({
@@ -1709,7 +1709,7 @@ describe("Safety Regressions: Preview CSP, Sanitizer, Bounded Fetch, Vault & Ins
         require_sent_sync: true,
       });
       srv.mailboxes.get("INBOX")!.messages.find((m) => m.uid === 1)!.flags.push("\\Answered");
-      const ansExec = await daemon.imap.executeActionBatch(ansBatch.batch.id);
+      const ansExec = await daemon.imap.executeActionBatch(ansBatch.batch!.id);
       expect(ansExec.skipped_count).toBe(1);
       expect(ansExec.executed_count).toBe(0);
       expect(srv.mailboxes.get("INBOX")!.messages.some((m) => m.uid === 1)).toBe(true);
@@ -1723,13 +1723,13 @@ describe("Safety Regressions: Preview CSP, Sanitizer, Bounded Fetch, Vault & Ins
         summary_reason: "Label",
         items: [{ uid: 2, confidence: 0.95, reason: "Receipt" }],
       });
-      const lblExec = await daemon.imap.executeActionBatch(lblBatch.batch.id);
+      const lblExec = await daemon.imap.executeActionBatch(lblBatch.batch!.id);
       expect(lblExec.executed_count).toBe(1);
       // Externally delete original from INBOX
       srv.mailboxes.get("INBOX")!.messages = srv.mailboxes
         .get("INBOX")!
         .messages.filter((m) => m.uid !== 2);
-      const lblUndo = await daemon.imap.undoActionBatch(lblBatch.batch.id);
+      const lblUndo = await daemon.imap.undoActionBatch(lblBatch.batch!.id);
       expect(lblUndo.restored_count).toBe(1);
       // Original message was rescued back to INBOX instead of permanently expunged!
       expect(
@@ -1747,8 +1747,8 @@ describe("Safety Regressions: Preview CSP, Sanitizer, Bounded Fetch, Vault & Ins
         items: [{ uid: 1, confidence: 0.95, reason: "Test" }],
         require_sent_sync: true,
       });
-      expect(daemon.repo.claimBatchForExecution(uncBatch.batch.id)).toBe(true);
-      daemon.repo.markItemsInFlight(uncBatch.batch.id, [{ folder: "INBOX", uid: 1 }]);
+      expect(daemon.repo.claimBatchForExecution(uncBatch.batch!.id)).toBe(true);
+      daemon.repo.markItemsInFlight(uncBatch.batch!.id, [{ folder: "INBOX", uid: 1 }]);
       daemon.repo.reconcileInterruptedBatchesOnStartup();
       // Cannot re-stage uncertain UID 1!
       const dupUnc = daemon.repo.stageActionBatch({
@@ -1762,9 +1762,9 @@ describe("Safety Regressions: Preview CSP, Sanitizer, Bounded Fetch, Vault & Ins
       expect(dupUnc.staged_count).toBe(0);
       expect(dupUnc.skipped_already_staged_count).toBe(1);
       // Undo reconciles uncertain UID 1 (still in INBOX) cleanly to `undone`!
-      const uncUndo = await daemon.imap.undoActionBatch(uncBatch.batch.id);
+      const uncUndo = await daemon.imap.undoActionBatch(uncBatch.batch!.id);
       expect(uncUndo.restored_count).toBe(1);
-      expect(daemon.repo.getActionBatchDetail(uncBatch.batch.id)?.status).toBe(
+      expect(daemon.repo.getActionBatchDetail(uncBatch.batch!.id)?.status).toBe(
         "undone"
       );
 
@@ -1795,8 +1795,8 @@ describe("Safety Regressions: Preview CSP, Sanitizer, Bounded Fetch, Vault & Ins
         items: [{ uid: 2, confidence: 0.99, tier: "tier1_decisions", reason: "Try Tier 1" }],
         require_sent_sync: true,
       });
-      expect(noActionBatch.batch.items[0]!.tier).toBe("tier2_agent");
-      daemon.repo.markBatchDismissed(noActionBatch.batch.id);
+      expect(noActionBatch.batch!.items[0]!.tier).toBe("tier2_agent");
+      daemon.repo.markBatchDismissed(noActionBatch.batch!.id);
 
       // R3-02: Post-verification Sent cursor skip clears `verified` and does not advance `last_uid_synced` past the gap
       for (let i = 4; i <= 6; i++) {
@@ -1825,14 +1825,14 @@ describe("Safety Regressions: Preview CSP, Sanitizer, Bounded Fetch, Vault & Ins
         summary_reason: "Crash",
         items: [{ uid: 2, confidence: 0.95, reason: "Archive" }],
       });
-      expect(daemon.repo.claimBatchForExecution(failUncBatch.batch.id)).toBe(true);
-      daemon.repo.markItemsInFlight(failUncBatch.batch.id, [{ folder: "INBOX", uid: 2 }]);
+      expect(daemon.repo.claimBatchForExecution(failUncBatch.batch!.id)).toBe(true);
+      daemon.repo.markItemsInFlight(failUncBatch.batch!.id, [{ folder: "INBOX", uid: 2 }]);
       daemon.repo.reconcileInterruptedBatchesOnStartup();
-      daemon.repo.recordUndoItemResults(failUncBatch.batch.id, [
+      daemon.repo.recordUndoItemResults(failUncBatch.batch!.id, [
         { folder: "INBOX", uid: 2, restored: false, last_error: "Network error" },
       ]);
       expect(
-        daemon.repo.getActionBatchDetail(failUncBatch.batch.id)?.items[0]?.execution_state
+        daemon.repo.getActionBatchDetail(failUncBatch.batch!.id)?.items[0]?.execution_state
       ).toBe("uncertain");
 
       // R3-06: Second daemon on a DIFFERENT port against the same dataDir is rejected without clobbering token
@@ -1994,7 +1994,7 @@ describe("Safety Regressions: Preview CSP, Sanitizer, Bounded Fetch, Vault & Ins
 
     // Manually Keep UID 1 before whitelisting
     expect(
-      repo.toggleBatchItemExcluded(staged.batch.id, "INBOX", 1, true).ok
+      repo.toggleBatchItemExcluded(staged.batch!.id, "INBOX", 1, true).ok
     ).toBe(true);
     expect(repo.getMessage(acct.id, "INBOX", 1)?.triage_status).toBe("kept");
 
@@ -2005,7 +2005,7 @@ describe("Safety Regressions: Preview CSP, Sanitizer, Bounded Fetch, Vault & Ins
       rule_type: "whitelist",
       created_by: "user",
     });
-    let detail = repo.getActionBatchDetail(staged.batch.id)!;
+    let detail = repo.getActionBatchDetail(staged.batch!.id)!;
     expect(detail.excluded_count).toBe(2);
     expect(detail.active_count).toBe(1);
     expect(repo.getMessage(acct.id, "INBOX", 1)?.triage_status).toBe("kept");
@@ -2013,24 +2013,214 @@ describe("Safety Regressions: Preview CSP, Sanitizer, Bounded Fetch, Vault & Ins
 
     // Unwhitelist -> automatically un-excludes UID 2, while preserving manual Keep on UID 1!
     expect(repo.removeSenderRule(rule.id, { actor: "user" })).toBe(true);
-    detail = repo.getActionBatchDetail(staged.batch.id)!;
+    detail = repo.getActionBatchDetail(staged.batch!.id)!;
     expect(detail.excluded_count).toBe(1);
     expect(detail.active_count).toBe(2);
     expect(detail.items.find((i) => i.uid === 2)?.excluded).toBe(false);
     expect(detail.items.find((i) => i.uid === 1)?.excluded).toBe(true);
 
     // Bulk restore-all restores UID 1 back to active
-    const bulk = repo.restoreAllExcludedInBatch(staged.batch.id);
+    const bulk = repo.restoreAllExcludedInBatch(staged.batch!.id);
     expect(bulk.ok).toBe(true);
     expect(bulk.restored_count).toBe(1);
     expect(bulk.blocked_count).toBe(0);
-    expect(repo.getActionBatchDetail(staged.batch.id)!.active_count).toBe(3);
+    expect(repo.getActionBatchDetail(staged.batch!.id)!.active_count).toBe(3);
 
     // Dismissing resets staged triage_status so messages aren't stuck as 'staged'
-    expect(repo.markBatchDismissed(staged.batch.id)).toBe(true);
+    expect(repo.markBatchDismissed(staged.batch!.id)).toBe(true);
     expect(repo.getMessage(acct.id, "INBOX", 2)?.triage_status).toBe("unprocessed");
 
     db.close();
     rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  test("Agent ergonomics & label workflows: list_folders, warm_ui_only snippets, zero-item batch skip, remove_label + Undo, and status=all", async () => {
+    const tmpDir = makeTempDir("email-triage-ergonomics-");
+    const db = openDatabase(join(tmpDir, "ergo.db"));
+    const repo = new TriageRepository(db);
+    const secrets = new MemorySecretStore();
+    const srv = new MockImapServer("u@gmail.com", "pw");
+    srv.ensureMailbox("Receipts");
+    srv.ensureMailbox("test");
+    srv.addEmail("INBOX", {
+      gmThrid: "t1",
+      gmMsgid: "500001",
+      gmLabels: ["\\Inbox", "test"],
+      flags: [],
+      from: "news@example.com",
+      to: ["u@gmail.com"],
+      subject: "Tagged message 1",
+      date: "Thu, 11 Dec 2026 08:00:00 +0000",
+      messageId: "<m1@example.com>",
+      textBody: "A long body snippet ".repeat(40),
+    });
+    srv.addEmail("INBOX", {
+      gmThrid: "t2",
+      gmMsgid: "500002",
+      gmLabels: ["\\Inbox"],
+      flags: [],
+      from: "news@example.com",
+      to: ["u@gmail.com"],
+      subject: "Untagged message 2",
+      date: "Thu, 11 Dec 2026 08:05:00 +0000",
+      messageId: "<m2@example.com>",
+      textBody: "Another message body",
+    });
+    srv.addEmail("test", {
+      gmThrid: "t1",
+      gmMsgid: "500001",
+      gmLabels: ["\\Inbox", "test"],
+      flags: [],
+      from: "news@example.com",
+      to: ["u@gmail.com"],
+      subject: "Tagged message 1",
+      date: "Thu, 11 Dec 2026 08:00:00 +0000",
+      messageId: "<m1@example.com>",
+      textBody: "A long body snippet ".repeat(40),
+    });
+    srv.addEmail("[Gmail]/All Mail", {
+      gmThrid: "t1",
+      gmMsgid: "500001",
+      gmLabels: ["\\Inbox", "test"],
+      flags: [],
+      from: "news@example.com",
+      to: ["u@gmail.com"],
+      subject: "Tagged message 1",
+      date: "Thu, 11 Dec 2026 08:00:00 +0000",
+      messageId: "<m1@example.com>",
+      textBody: "A long body snippet ".repeat(40),
+    });
+    await srv.start();
+
+    const engine = new ImapEngine(repo, secrets, {
+      rejectUnauthorized: false,
+      allowInsecureLocalTest: true,
+    });
+    const decisions = new DecisionsRunner(repo, secrets);
+    const deps = { repo, imap: engine, decisions };
+
+    try {
+      const acct = repo.createAccount({
+        id: "acct-ergo",
+        label: "Gmail Ergo",
+        provider_kind: "gmail",
+        username: "u@gmail.com",
+        imap_host: "127.0.0.1",
+        imap_port: srv.port,
+        use_tls: false,
+        auth_type: "app_password",
+        secret_ref: accountSecretKey("acct-ergo"),
+        trash_folder: "[Gmail]/Trash",
+        sent_folder: "[Gmail]/Sent Mail",
+        archive_folder: "[Gmail]/All Mail",
+      });
+      await secrets.set(acct.secret_ref, "pw");
+      await engine.syncHeadersBatch(acct.id, "INBOX");
+      await engine.syncHeadersBatch(acct.id, "test");
+
+      // 1. list_folders lists INBOX first, custom labels ("Receipts", "test"), then system folders
+      const listed = (await invokeMcpTool(deps, "list_folders", {
+        account_id: acct.id,
+      })) as {
+        folders: Array<{ path: string; is_system: boolean }>;
+      };
+      expect(listed.folders[0]?.path).toBe("INBOX");
+      const customPaths = listed.folders
+        .filter((f) => !f.is_system)
+        .map((f) => f.path);
+      expect(customPaths).toEqual(["Receipts", "test"]);
+
+      // 2. fetch_ephemeral_snippets(warm_ui_only: true) caches in SQLite without dumping snippet text
+      const warmed = (await invokeMcpTool(deps, "fetch_ephemeral_snippets", {
+        account_id: acct.id,
+        folder: "INBOX",
+        uids: [1, 2],
+        warm_ui_only: true,
+      })) as { cached_count: number; cached_uids: number[]; snippets?: unknown };
+      expect(warmed.cached_count).toBe(2);
+      expect(warmed.cached_uids).toEqual([1, 2]);
+      expect(warmed.snippets).toBeUndefined();
+      expect(repo.getEphemeralBody(acct.id, "INBOX", 1)?.plain_snippet).toContain(
+        "A long body snippet"
+      );
+
+      // 3. remove_label from INBOX removes "test" from msg 1, leaves msg 2 untouched, and Undo restores "test" ONLY on msg 1
+      const rmInbox = (await invokeMcpTool(deps, "stage_action_batch", {
+        account_id: acct.id,
+        title: "Remove test from INBOX",
+        action_type: "remove_label",
+        target_label: "test",
+        summary_reason: "Clean test label",
+        folder: "INBOX",
+        items: [
+          { uid: 1, confidence: 0.99, reason: "Has test" },
+          { uid: 2, confidence: 0.99, reason: "No test" },
+        ],
+      })) as { batch_id: string; staged_count: number };
+      expect(rmInbox.staged_count).toBe(2);
+
+      // 4. Staging duplicate active items returns batch_id: null and persists ZERO empty batches!
+      const dupAttempt = (await invokeMcpTool(deps, "stage_action_batch", {
+        account_id: acct.id,
+        title: "Duplicate batch should not persist",
+        action_type: "archive",
+        summary_reason: "Dup",
+        folder: "INBOX",
+        items: [{ uid: 1, confidence: 0.99, reason: "Dup" }],
+      })) as {
+        batch_id: string | null;
+        staged_count: number;
+        skipped_already_staged_count: number;
+        awaiting_ui_approval: boolean;
+      };
+      expect(dupAttempt.batch_id).toBeNull();
+      expect(dupAttempt.staged_count).toBe(0);
+      expect(dupAttempt.skipped_already_staged_count).toBe(1);
+      expect(dupAttempt.awaiting_ui_approval).toBe(false);
+      expect(repo.listActionBatches(acct.id).length).toBe(1);
+
+      const execRm = await engine.executeActionBatch(rmInbox.batch_id);
+      expect(execRm.executed_count).toBe(2);
+      expect(srv.mailboxes.get("test")!.messages.length).toBe(0);
+
+      const undoRm = await engine.undoActionBatch(rmInbox.batch_id);
+      expect(undoRm.restored_count).toBe(2);
+      expect(srv.mailboxes.get("test")!.messages.map((m) => m.gmMsgid)).toEqual([
+        "500001",
+      ]);
+
+      // 5. remove_label from the target label's own folder ("test") strips "test" cleanly & Undo re-applies it
+      await engine.syncHeadersBatch(acct.id, "test");
+      const testMsgs = repo.listMessages(acct.id, { folder: "test" });
+      expect(testMsgs.length).toBe(1);
+      const rmSelf = (await invokeMcpTool(deps, "stage_action_batch", {
+        account_id: acct.id,
+        title: "Remove test from folder test",
+        action_type: "remove_label",
+        target_label: "test",
+        summary_reason: "Remove self label",
+        folder: "test",
+        items: [{ uid: testMsgs[0]!.uid, confidence: 0.99, reason: "Remove test" }],
+      })) as { batch_id: string; staged_count: number };
+      expect(rmSelf.staged_count).toBe(1);
+      const execSelf = await engine.executeActionBatch(rmSelf.batch_id);
+      expect(execSelf.executed_count).toBe(1);
+      expect(srv.mailboxes.get("test")!.messages.length).toBe(0);
+      const undoSelf = await engine.undoActionBatch(rmSelf.batch_id);
+      expect(undoSelf.restored_count).toBe(1);
+      expect(srv.mailboxes.get("test")!.messages.length).toBe(1);
+
+      // 6. get_staged_batches accepts status: "all"
+      const allBatches = (await invokeMcpTool(deps, "get_staged_batches", {
+        account_id: acct.id,
+        status: "all",
+      })) as { total_batches: number };
+      expect(allBatches.total_batches).toBe(2);
+    } finally {
+      await engine.closeAll();
+      await srv.stop();
+      db.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

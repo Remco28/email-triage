@@ -63,7 +63,12 @@ interface BatchDetail {
   id: string;
   account_id: string;
   title: string;
-  action_type: "trash" | "archive" | "label" | "label_and_archive";
+  action_type:
+    | "trash"
+    | "archive"
+    | "label"
+    | "remove_label"
+    | "label_and_archive";
   target_label: string | null;
   summary_reason: string;
   status:
@@ -316,6 +321,8 @@ function actionLabel(batch: BatchDetail): string {
       return "Archive";
     case "label":
       return `Label: ${batch.target_label || "Triaged"}`;
+    case "remove_label":
+      return `Remove label: ${batch.target_label || ""}`;
     case "label_and_archive":
       return `Label: ${batch.target_label || "Triaged"} + Archive`;
   }
@@ -331,6 +338,8 @@ function actionVerb(batch: BatchDetail, acct: AccountInfo | null): string {
       return `Archive ${n} message${batch.active_count === 1 ? "" : "s"}`;
     case "label":
       return `Apply label '${batch.target_label || "Triaged"}' to ${n}`;
+    case "remove_label":
+      return `Remove label '${batch.target_label || ""}' from ${n}`;
     case "label_and_archive":
       return `Label '${batch.target_label || "Triaged"}' and Archive ${n}`;
   }
@@ -338,7 +347,7 @@ function actionVerb(batch: BatchDetail, acct: AccountInfo | null): string {
 
 function actionClass(type: BatchDetail["action_type"]): string {
   if (type === "trash") return "op-trash";
-  if (type === "archive") return "op-archive";
+  if (type === "archive" || type === "remove_label") return "op-archive";
   return "op-label";
 }
 

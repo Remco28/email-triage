@@ -1473,7 +1473,7 @@ export class TriageRepository {
       reason: string;
     }>;
   }): {
-    batch: ActionBatchDetail;
+    batch: ActionBatchDetail | null;
     staged_count: number;
     skipped_whitelisted_count: number;
     skipped_replied_trash_count: number;
@@ -1493,12 +1493,15 @@ export class TriageRepository {
       throw new Error(`Account not found: ${input.account_id}`);
     }
 
-    // Validate target_label for label / label_and_archive (F10)
+    // Validate target_label for label / remove_label / label_and_archive (F10)
     if (
       input.action_type === "label" ||
+      input.action_type === "remove_label" ||
       input.action_type === "label_and_archive"
     ) {
-      const label = (input.target_label ?? "Triaged").trim();
+      const label = (
+        input.target_label ?? (input.action_type === "remove_label" ? "" : "Triaged")
+      ).trim();
       if (isReservedSystemLabel(label, account)) {
         throw new Error(
           `Forbidden target_label "${label}": cannot target INBOX or a system/special-use folder as a label.`
@@ -1694,6 +1697,19 @@ export class TriageRepository {
         category: item.category ?? "",
         reason: effectiveReason,
       });
+    }
+
+    if (toInsert.length === 0) {
+      return {
+        batch: null,
+        staged_count: 0,
+        skipped_whitelisted_count: skippedWhitelisted,
+        skipped_replied_trash_count: skippedRepliedTrash,
+        skipped_protected_count: skippedProtected,
+        skipped_kept_count: skippedKept,
+        skipped_already_staged_count: skippedAlreadyStaged,
+        skipped_missing_count: skippedMissing,
+      };
     }
 
     const tx = this.db.transaction(() => {

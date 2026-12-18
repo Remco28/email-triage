@@ -12,7 +12,12 @@ export type TriageStatus =
 export type DecisionTier = "tier1_decisions" | "tier2_agent" | "rule";
 export type DecisionBucket = "high_certainty" | "escalate_tier2" | "protect";
 export type SenderRuleType = "whitelist" | "auto_stage_marketing" | "note";
-export type ActionType = "trash" | "archive" | "label" | "label_and_archive";
+export type ActionType =
+  | "trash"
+  | "archive"
+  | "label"
+  | "remove_label"
+  | "label_and_archive";
 export type BatchStatus =
   | "pending"
   | "executing"

@@ -35,6 +35,7 @@ export const SearchCriteriaSchema = z
 
 export const MCP_TOOL_NAMES = [
   "list_accounts",
+  "list_folders",
   "imap_count_messages",
   "sync_headers_batch",
   "cluster_senders",
@@ -87,6 +88,22 @@ export async function invokeMcpTool(
       });
       deps.onEvent?.("mcp_activity", { toolName, clientName });
       return { accounts };
+    }
+
+    case "list_folders": {
+      const schema = z.object({
+        account_id: z.string().min(1),
+      });
+      const args = schema.parse(rawArgs);
+      const res = await deps.imap.listFolders(args.account_id);
+      deps.repo.logMcpActivity({
+        client_name: clientName,
+        tool_name: toolName,
+        account_id: args.account_id,
+        summary: `Listed ${res.folders.length} IMAP folder(s)/label(s)`,
+      });
+      deps.onEvent?.("mcp_activity", { toolName, clientName });
+      return res;
     }
 
     case "imap_count_messages": {
@@ -268,7 +285,7 @@ export async function invokeMcpTool(
           name: z.string().min(1),
           goal: z.string().min(1),
           intended_action: z
-            .enum(["trash", "archive", "label", "label_and_archive"])
+            .enum(["trash", "archive", "label", "remove_label", "label_and_archive"])
             .optional(),
           high_certainty_threshold: z.number().min(0.7).max(1).optional(),
           low_certainty_threshold: z.number().min(0).max(0.95).optional(),
@@ -340,6 +357,7 @@ export async function invokeMcpTool(
         uids: z.array(z.number().int().positive()).min(1).max(100),
         max_chars: z.number().int().min(100).max(2000).default(1500),
         ttl_minutes: z.number().int().min(1).max(2880).default(1440),
+        warm_ui_only: z.boolean().default(false),
       });
       const args = schema.parse(rawArgs);
       const res = await deps.imap.fetchEphemeralSnippets(
@@ -355,9 +373,20 @@ export async function invokeMcpTool(
         client_name: clientName,
         tool_name: toolName,
         account_id: args.account_id,
-        summary: `Fetched ${res.snippets.length} Tier-2 snippet(s) from ${args.folder}`,
+        summary: args.warm_ui_only
+          ? `Warmed ${res.snippets.length} UI preview(s) from ${args.folder}`
+          : `Fetched ${res.snippets.length} Tier-2 snippet(s) from ${args.folder}`,
       });
       deps.onEvent?.("metrics_updated", { account_id: args.account_id });
+      if (args.warm_ui_only) {
+        return {
+          cached_count: res.snippets.length,
+          cached_uids: res.snippets.map((s) => s.uid),
+          bytes_downloaded: res.bytes_downloaded,
+          daily_bytes_remaining: res.daily_bytes_remaining,
+          paused_for_bandwidth: res.paused_for_bandwidth,
+        };
+      }
       return {
         snippets: res.snippets.map((s) => ({
           uid: s.uid,
@@ -450,7 +479,7 @@ export async function invokeMcpTool(
         account_id: z.string().min(1),
         title: z.string().min(1),
         action_type: z
-          .enum(["trash", "archive", "label", "label_and_archive"])
+          .enum(["trash", "archive", "label", "remove_label", "label_and_archive"])
           .default("trash"),
         target_label: z.string().nullable().optional(),
         summary_reason: z.string().min(1),
@@ -486,6 +515,27 @@ export async function invokeMcpTool(
           tier: it.tier as DecisionTier | undefined,
         })),
       });
+      if (!res.batch) {
+        deps.repo.logMcpActivity({
+          client_name: clientName,
+          tool_name: toolName,
+          account_id: args.account_id,
+          summary: `Skipped staging "${args.title}" (0 eligible msgs after safety/dedup filters)`,
+        });
+        return {
+          batch_id: null,
+          title: args.title,
+          action_type: args.action_type,
+          staged_count: 0,
+          skipped_whitelisted_count: res.skipped_whitelisted_count,
+          skipped_replied_trash_count: res.skipped_replied_trash_count,
+          skipped_protected_count: res.skipped_protected_count,
+          skipped_kept_count: res.skipped_kept_count,
+          skipped_already_staged_count: res.skipped_already_staged_count,
+          skipped_missing_count: res.skipped_missing_count,
+          awaiting_ui_approval: false,
+        };
+      }
       deps.repo.logMcpActivity({
         client_name: clientName,
         tool_name: toolName,
@@ -516,6 +566,7 @@ export async function invokeMcpTool(
         account_id: z.string().optional(),
         status: z
           .enum([
+            "all",
             "pending",
             "executing",
             "executed",
@@ -526,7 +577,10 @@ export async function invokeMcpTool(
           .optional(),
       });
       const args = schema.parse(rawArgs);
-      const batches = deps.repo.listActionBatches(args.account_id, args.status);
+      const batches = deps.repo.listActionBatches(
+        args.account_id,
+        args.status === "all" ? undefined : args.status
+      );
       return {
         total_batches: batches.length,
         total_staged_items: batches

@@ -138,6 +138,18 @@ export function createBridgedMcpServer(
   );
 
   server.registerTool(
+    "list_folders",
+    {
+      description:
+        "List all selectable IMAP folders and custom Gmail labels for an account (sorted with INBOX first, custom labels next, system folders last) without per-folder STATUS round-trips.",
+      inputSchema: {
+        account_id: z.string().min(1),
+      },
+    },
+    async (args) => callDaemon("list_folders", args)
+  );
+
+  server.registerTool(
     "imap_count_messages",
     {
       description:
@@ -251,7 +263,7 @@ export function createBridgedMcpServer(
           name: z.string().min(1),
           goal: z.string().min(1),
           intended_action: z
-            .enum(["trash", "archive", "label", "label_and_archive"])
+            .enum(["trash", "archive", "label", "remove_label", "label_and_archive"])
             .optional(),
           high_certainty_threshold: z.number().min(0.7).max(1).optional(),
           low_certainty_threshold: z.number().min(0).max(0.95).optional(),
@@ -281,13 +293,14 @@ export function createBridgedMcpServer(
     "fetch_ephemeral_snippets",
     {
       description:
-        "Tier-2 escalation tool: fetch sanitized plain-text snippets (strictly capped) ONLY for ambiguous/low-certainty emails that need agent reading.",
+        "Fetch sanitized ephemeral previews into SQLite (strictly capped). Pass warm_ui_only: true when pre-loading previews for the Review UI without dumping snippet text into the agent's context window (saves ~99% tokens).",
       inputSchema: {
         account_id: z.string().min(1),
         folder: z.string().default("INBOX"),
         uids: z.array(z.number().int().positive()).min(1).max(100),
         max_chars: z.number().int().min(100).max(2000).default(1500),
         ttl_minutes: z.number().int().min(1).max(2880).default(1440),
+        warm_ui_only: z.boolean().default(false),
       },
     },
     async (args) => callDaemon("fetch_ephemeral_snippets", args)
@@ -316,12 +329,12 @@ export function createBridgedMcpServer(
     "stage_action_batch",
     {
       description:
-        "Stage a named Review Batch (trash, archive, label, or label_and_archive; max 1000 items) with agent-written summary and per-email reasons for human approval in the local Review UI. Never deletes directly; requires full Sent sync for trash and automatically skips whitelisted, kept, protected, and replied threads.",
+        "Stage a named Review Batch (trash, archive, label, remove_label, or label_and_archive; max 1000 items) with agent-written summary and per-email reasons for human approval in the local Review UI. Never mutates directly; requires full Sent sync for trash, automatically skips whitelisted/kept/protected/replied threads, and returns batch_id: null if 0 items remain.",
       inputSchema: {
         account_id: z.string().min(1),
         title: z.string().min(1),
         action_type: z
-          .enum(["trash", "archive", "label", "label_and_archive"])
+          .enum(["trash", "archive", "label", "remove_label", "label_and_archive"])
           .default("trash"),
         target_label: z.string().nullable().optional(),
         summary_reason: z.string().min(1),
@@ -355,6 +368,7 @@ export function createBridgedMcpServer(
         account_id: z.string().optional(),
         status: z
           .enum([
+            "all",
             "pending",
             "executing",
             "executed",
