@@ -156,6 +156,27 @@ export async function runChunkAction(
     throw step2Err;
   };
 
+  const partitionPresent = (
+    items: ActionBatchItemView[],
+    presenceMap: Map<number, boolean>
+  ): ActionBatchItemView[] => {
+    const present: ActionBatchItemView[] = [];
+    for (const it of items) {
+      if (!presenceMap.has(it.uid)) {
+        skipped++;
+        results.push({
+          folder,
+          uid: it.uid,
+          state: "skipped",
+          last_error: `Message UID ${it.uid} is no longer in "${folder}"; skipped to preserve existing labels.`,
+        });
+      } else {
+        present.push(it);
+      }
+    }
+    return present;
+  };
+
   if (batch.action_type === "trash") {
     const trashFolder = account.trash_folder!;
     const moveRes = await safeMove(
@@ -207,7 +228,8 @@ export async function runChunkAction(
     if (session.isGmail) {
       const hadBeforeMap = await fetchLiveLabelPresence(client, uidSeq, target);
       state.hadBeforeMap = hadBeforeMap;
-      const toAdd = validChunk
+      const presentItems = partitionPresent(validChunk, hadBeforeMap);
+      const toAdd = presentItems
         .filter((it) => !hadBeforeMap.get(it.uid))
         .map((it) => it.uid);
       if (toAdd.length > 0) {
@@ -219,7 +241,7 @@ export async function runChunkAction(
           "add"
         );
       }
-      for (const it of validChunk) {
+      for (const it of presentItems) {
         results.push({
           folder,
           uid: it.uid,
@@ -269,7 +291,8 @@ export async function runChunkAction(
     } else {
       const hadBeforeMap = await fetchLiveLabelPresence(client, uidSeq, target);
       state.hadBeforeMap = hadBeforeMap;
-      const toRemove = validChunk
+      const presentItems = partitionPresent(validChunk, hadBeforeMap);
+      const toRemove = presentItems
         .filter((it) => Boolean(hadBeforeMap.get(it.uid)))
         .map((it) => it.uid);
       if (toRemove.length > 0) {
@@ -281,7 +304,7 @@ export async function runChunkAction(
           "remove"
         );
       }
-      for (const it of validChunk) {
+      for (const it of presentItems) {
         results.push({
           folder,
           uid: it.uid,
@@ -300,11 +323,15 @@ export async function runChunkAction(
     if (session.isGmail) {
       const hadBeforeMap = await fetchLiveLabelPresence(client, uidSeq, target);
       state.hadBeforeMap = hadBeforeMap;
+      const presentItems = partitionPresent(validChunk, hadBeforeMap);
       const removingFromOwnFolder =
         folder.toLowerCase() === sourceLabel.toLowerCase();
 
-      if (removingFromOwnFolder) {
-        const toAdd = validChunk
+      if (presentItems.length === 0) {
+        // All UIDs vanished from folder; already recorded as skipped.
+      } else if (removingFromOwnFolder) {
+        const presentUids = presentItems.map((it) => it.uid);
+        const toAdd = presentItems
           .filter((it) => !hadBeforeMap.get(it.uid))
           .map((it) => it.uid);
         if (toAdd.length > 0) {
@@ -321,11 +348,11 @@ export async function runChunkAction(
           const archRes = await safeArchive(
             client,
             session,
-            uids,
+            presentUids,
             allMail,
             moveRetryDelaysMs
           );
-          for (const it of validChunk) {
+          for (const it of presentItems) {
             if (archRes.stuckUids.has(it.uid)) {
               failed++;
               results.push({
@@ -349,13 +376,13 @@ export async function runChunkAction(
       } else {
         const hadSourceMap = await fetchLiveLabelPresence(
           client,
-          uidSeq,
+          presentItems.map((it) => it.uid).join(","),
           sourceLabel
         );
-        const eligible = validChunk.filter((it) =>
+        const eligible = presentItems.filter((it) =>
           Boolean(hadSourceMap.get(it.uid))
         );
-        const missingSource = validChunk.filter(
+        const missingSource = presentItems.filter(
           (it) => !hadSourceMap.get(it.uid)
         );
         for (const it of missingSource) {
@@ -422,49 +449,31 @@ export async function runChunkAction(
     if (session.isGmail) {
       const hadBeforeMap = await fetchLiveLabelPresence(client, uidSeq, target);
       state.hadBeforeMap = hadBeforeMap;
-      const toAdd = validChunk
-        .filter((it) => !hadBeforeMap.get(it.uid))
-        .map((it) => it.uid);
-      if (toAdd.length > 0) {
-        await safeGmailLabels(
-          client,
-          session,
-          toAdd.join(","),
-          [target],
-          "add"
-        );
-      }
-      const allMail = account.archive_folder ?? "[Gmail]/All Mail";
-      try {
-        if (
-          folder.toLowerCase() === allMail.toLowerCase() ||
-          folder.toLowerCase() === target.toLowerCase()
-        ) {
-          for (const it of validChunk) {
-            results.push({
-              folder,
-              uid: it.uid,
-              state: "executed",
-              result_uid:
-                folder.toLowerCase() === allMail.toLowerCase() ? it.uid : null,
-              result_uidvalidity:
-                folder.toLowerCase() === allMail.toLowerCase()
-                  ? liveUidValidity
-                  : null,
-              dest_folder: allMail,
-              had_target_label_before: Boolean(hadBeforeMap.get(it.uid)),
-            });
-            executed++;
-          }
-        } else {
+      const presentItems = partitionPresent(validChunk, hadBeforeMap);
+      if (presentItems.length > 0) {
+        const presentUids = presentItems.map((it) => it.uid);
+        const toAdd = presentItems
+          .filter((it) => !hadBeforeMap.get(it.uid))
+          .map((it) => it.uid);
+        if (toAdd.length > 0) {
+          await safeGmailLabels(
+            client,
+            session,
+            toAdd.join(","),
+            [target],
+            "add"
+          );
+        }
+        const allMail = account.archive_folder ?? "[Gmail]/All Mail";
+        try {
           const archRes = await safeArchive(
             client,
             session,
-            uids,
+            presentUids,
             allMail,
             moveRetryDelaysMs
           );
-          for (const it of validChunk) {
+          for (const it of presentItems) {
             if (archRes.stuckUids.has(it.uid)) {
               failed++;
               results.push({
@@ -482,9 +491,9 @@ export async function runChunkAction(
               );
             }
           }
+        } catch (step2Err) {
+          await rollbackAddedGmailLabel(toAdd, target, step2Err);
         }
-      } catch (step2Err) {
-        await rollbackAddedGmailLabel(toAdd, target, step2Err);
       }
     } else {
       const moveRes = await safeMove(

@@ -142,6 +142,24 @@ export function stageActionBatchInDb(
     );
   }
 
+  // On Gmail, Archive means "remove from INBOX" (keeping All Mail and unrelated custom labels).
+  // Archiving from a custom label folder strips that custom label instead of INBOX, and archiving
+  // from All Mail leaves INBOX untouched — restrict Gmail archive/label_and_archive to INBOX.
+  if (
+    account.provider_kind === "gmail" &&
+    (input.action_type === "archive" ||
+      input.action_type === "label_and_archive")
+  ) {
+    const nonInboxFolder = input.items
+      .map((it) => (it.folder ?? defaultFolder).trim())
+      .find((f) => f.toLowerCase() !== "inbox");
+    if (nonInboxFolder) {
+      throw new Error(
+        `Cannot stage Gmail "${input.action_type}" for folder "${nonInboxFolder}": on Gmail, Archive only applies to INBOX messages. Use "label", "remove_label", or "relabel" for non-INBOX folders.`
+      );
+    }
+  }
+
   // Require complete Sent-folder synchronization before staging destructive Trash (F03a)
   if (input.action_type === "trash" && input.require_sent_sync) {
     const sentStatus = repo.getSentSyncStatus(input.account_id);

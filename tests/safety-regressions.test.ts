@@ -2787,22 +2787,30 @@ describe("Safety Regressions: Preview CSP, Sanitizer, Bounded Fetch, Vault & Ins
       expect(failedRenameUndo.remaining_executed_count).toBe(1);
       expect(repo.getActionBatchDetail(ren.batch_id)?.status).toBe("executed");
 
-      // P0-A2 (Scenario A): label_and_archive on a message already in [Gmail]/All Mail MUST NOT delete it from All Mail!
+      // P0-A2 + Follow-up Fix B: Gmail archive and label_and_archive strictly refuse non-INBOX folders
+      // (All Mail or custom label folders) so archiving never strips custom labels or misreports All Mail!
       const amCountBefore = srv.mailboxes.get("[Gmail]/All Mail")!.messages.length;
-      const amBatch = repo.stageActionBatch({
-        account_id: acct.id,
-        title: "Label+Archive already-in-All-Mail",
-        action_type: "label_and_archive",
-        target_label: "SavedNotes",
-        summary_reason: "Label archived msg",
-        folder: "[Gmail]/All Mail",
-        items: [{ uid: 1, confidence: 0.95, reason: "Label note" }],
-      });
-      const amExec = await engine.executeActionBatch(amBatch.batch!.id);
-      expect(amExec.executed_count).toBe(1);
-      expect(srv.mailboxes.get("[Gmail]/All Mail")!.messages.length).toBe(amCountBefore);
-      const amUndo = await engine.undoActionBatch(amBatch.batch!.id);
-      expect(amUndo.restored_count).toBe(1);
+      expect(() =>
+        repo.stageActionBatch({
+          account_id: acct.id,
+          title: "Label+Archive already-in-All-Mail",
+          action_type: "label_and_archive",
+          target_label: "SavedNotes",
+          summary_reason: "Label archived msg",
+          folder: "[Gmail]/All Mail",
+          items: [{ uid: 1, confidence: 0.95, reason: "Label note" }],
+        })
+      ).toThrow(/only applies to INBOX/i);
+      expect(() =>
+        repo.stageActionBatch({
+          account_id: acct.id,
+          title: "Archive custom label Offers",
+          action_type: "archive",
+          summary_reason: "Should reject non-INBOX archive",
+          folder: "Offers",
+          items: [{ uid: 1, confidence: 0.95, reason: "Offer" }],
+        })
+      ).toThrow(/only applies to INBOX/i);
       expect(srv.mailboxes.get("[Gmail]/All Mail")!.messages.length).toBe(amCountBefore);
 
       // P0-A2 (Scenario B): Failed UID SEARCH verification inside safeArchive MUST mark uncertain, NOT executed!
@@ -3086,7 +3094,8 @@ describe("Safety Regressions: Preview CSP, Sanitizer, Bounded Fetch, Vault & Ins
       const oldOfferBatch = repo.stageActionBatch({
         account_id: acct.id,
         title: "Old LegacyOffers batch",
-        action_type: "archive",
+        action_type: "label",
+        target_label: "OldOffersTag",
         summary_reason: "Old",
         folder: "LegacyOffers",
         items: [{ uid: 1, confidence: 0.95, reason: "Old" }],
@@ -3141,7 +3150,55 @@ describe("Safety Regressions: Preview CSP, Sanitizer, Bounded Fetch, Vault & Ins
       expect(repo.markBatchDismissed(oldOfferBatch.batch!.id)).toBe(true);
       expect(repo.getMessage(acct.id, "LegacyOffers", 1)?.triage_status).toBe("staged");
 
-      // 5. Failed rename_label Undo due to connection failure MUST release back to 'executed' (never stuck in 'undoing')!
+      // 5. Follow-up Fix A: External archive from phone before Gmail `label` execution MUST skip the absent UID
+      //    instead of assuming `had_target_label_before = false` and letting Undo strip a pre-existing label!
+      srv.ensureMailbox("Offers");
+      srv.addEmail("INBOX", {
+        flags: [],
+        gmLabels: ["\\Inbox", "Offers"],
+        from: "shop@example.com",
+        to: ["tester@gmail.com"],
+        subject: "Pre-labeled offer",
+        date: new Date("2025-11-06T10:00:00Z").toUTCString(),
+        messageId: "<rr-prelabel-1@example.com>",
+        gmMsgid: "9006",
+        gmThrid: "t9006",
+        textBody: "Already labeled Offers",
+      });
+      srv.addEmail("[Gmail]/All Mail", {
+        flags: [],
+        gmLabels: ["Offers"],
+        from: "shop@example.com",
+        to: ["tester@gmail.com"],
+        subject: "Pre-labeled offer",
+        date: new Date("2025-11-06T10:00:00Z").toUTCString(),
+        messageId: "<rr-prelabel-1@example.com>",
+        gmMsgid: "9006",
+        gmThrid: "t9006",
+        textBody: "Already labeled Offers",
+      });
+      await engine.syncHeadersBatch(acct.id, "INBOX", { batch_size: 50 });
+      const preLabelStage = repo.stageActionBatch({
+        account_id: acct.id,
+        title: "Apply Offers label",
+        action_type: "label",
+        target_label: "Offers",
+        summary_reason: "Test pre-existing label preservation",
+        folder: "INBOX",
+        items: [{ uid: 4, confidence: 0.95, reason: "Offer" }],
+      });
+      // User archives UID 4 from their phone before approving -> absent from INBOX, still in All Mail with "Offers"
+      inboxBox.messages = inboxBox.messages.filter((m) => m.uid !== 4);
+      const preLabelExec = await engine.executeActionBatch(preLabelStage.batch!.id);
+      expect(preLabelExec.executed_count).toBe(0);
+      expect(preLabelExec.skipped_count).toBe(1);
+      await engine.undoActionBatch(preLabelStage.batch!.id);
+      const allMailPreLabel = srv.mailboxes
+        .get("[Gmail]/All Mail")!
+        .messages.find((m) => m.gmMsgid === "9006")!;
+      expect(allMailPreLabel.gmLabels).toContain("Offers");
+
+      // 6. Failed rename_label Undo due to connection failure MUST release back to 'executed' (never stuck in 'undoing')!
       await engine.closeAll();
       await srv.stop();
       const disconnectedUndo = await engine.undoActionBatch(renameBatch.id);

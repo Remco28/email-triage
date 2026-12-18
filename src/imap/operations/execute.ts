@@ -180,6 +180,22 @@ export async function executeActionBatchOperation(
       }
 
       if (
+        session.isGmail &&
+        (batch.action_type === "archive" ||
+          batch.action_type === "label_and_archive")
+      ) {
+        const nonInbox = activeItems.find(
+          (it) => it.folder.trim().toLowerCase() !== "inbox"
+        );
+        if (nonInbox) {
+          ctx.repo.releaseBatchClaim(batchId, "pending");
+          throw new Error(
+            `Cannot execute Gmail "${batch.action_type}" for folder "${nonInbox.folder}": on Gmail, Archive only applies to INBOX messages. Use "label", "remove_label", or "relabel" for non-INBOX folders.`
+          );
+        }
+      }
+
+      if (
         batch.action_type === "label" ||
         batch.action_type === "remove_label" ||
         batch.action_type === "relabel" ||
