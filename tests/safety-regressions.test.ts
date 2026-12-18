@@ -3198,6 +3198,87 @@ describe("Safety Regressions: Preview CSP, Sanitizer, Bounded Fetch, Vault & Ins
         .messages.find((m) => m.gmMsgid === "9006")!;
       expect(allMailPreLabel.gmLabels).toContain("Offers");
 
+      // 5b. Reviewer repro (Medium): Gmail `label_and_archive` partial failure MUST preserve pre-mutation
+      //     `skipped` status on an already-archived UID so Undo NEVER strips its pre-existing label or restores it to INBOX!
+      srv.addEmail("INBOX", {
+        flags: [],
+        gmLabels: ["\\Inbox", "Offers"],
+        from: "shop@example.com",
+        to: ["tester@gmail.com"],
+        subject: "Already archived offer",
+        date: new Date("2025-11-06T11:00:00Z").toUTCString(),
+        messageId: "<rr-partial-skip-1@example.com>",
+        gmMsgid: "9007",
+        gmThrid: "t9007",
+        textBody: "Already labeled Offers",
+      });
+      srv.addEmail("[Gmail]/All Mail", {
+        flags: [],
+        gmLabels: ["Offers"],
+        from: "shop@example.com",
+        to: ["tester@gmail.com"],
+        subject: "Already archived offer",
+        date: new Date("2025-11-06T11:00:00Z").toUTCString(),
+        messageId: "<rr-partial-skip-1@example.com>",
+        gmMsgid: "9007",
+        gmThrid: "t9007",
+        textBody: "Already labeled Offers",
+      });
+      srv.addEmail("INBOX", {
+        flags: [],
+        gmLabels: ["\\Inbox"],
+        from: "shop@example.com",
+        to: ["tester@gmail.com"],
+        subject: "Second offer whose archive fails",
+        date: new Date("2025-11-06T12:00:00Z").toUTCString(),
+        messageId: "<rr-partial-skip-2@example.com>",
+        gmMsgid: "9008",
+        gmThrid: "t9008",
+        textBody: "Will fail archive",
+      });
+      await engine.syncHeadersBatch(acct.id, "INBOX", { batch_size: 50 });
+      const inboxMsgsForPartial = srv.mailboxes.get("INBOX")!.messages;
+      const uidSkip = inboxMsgsForPartial.find((m) => m.gmMsgid === "9007")!.uid;
+      const uidFail = inboxMsgsForPartial.find((m) => m.gmMsgid === "9008")!.uid;
+      const partialBatch = repo.stageActionBatch({
+        account_id: acct.id,
+        title: "Partial failure label+archive",
+        action_type: "label_and_archive",
+        target_label: "Offers",
+        summary_reason: "Test skipped preservation on exception",
+        folder: "INBOX",
+        items: [
+          { uid: uidSkip, confidence: 0.95, reason: "Offer 1" },
+          { uid: uidFail, confidence: 0.95, reason: "Offer 2" },
+        ],
+      });
+      // Externally archive uidSkip before approval, and force archive (COPY/MOVE to All Mail) to fail on uidFail!
+      inboxBox.messages = inboxBox.messages.filter((m) => m.uid !== uidSkip);
+      srv.rejectCommands.add("COPY");
+      srv.rejectCommands.add("MOVE");
+      const partialExec = await engine.executeActionBatch(partialBatch.batch!.id);
+      srv.rejectCommands.delete("COPY");
+      srv.rejectCommands.delete("MOVE");
+      expect(partialExec.skipped_count).toBe(1);
+      const partialDetail = repo.getActionBatchDetail(partialBatch.batch!.id)!;
+      expect(
+        partialDetail.items.find((it) => it.uid === uidSkip)?.execution_state
+      ).toBe("skipped");
+      expect(
+        partialDetail.items.find((it) => it.uid === uidFail)?.execution_state
+      ).toBe("failed");
+
+      await engine.undoActionBatch(partialBatch.batch!.id);
+      const allMailSkipped = srv.mailboxes
+        .get("[Gmail]/All Mail")!
+        .messages.find((m) => m.gmMsgid === "9007")!;
+      expect(allMailSkipped.gmLabels).toContain("Offers");
+      expect(
+        srv.mailboxes
+          .get("INBOX")!
+          .messages.some((m) => m.gmMsgid === "9007")
+      ).toBe(false);
+
       // 6. Failed rename_label Undo due to connection failure MUST release back to 'executed' (never stuck in 'undoing')!
       await engine.closeAll();
       await srv.stop();

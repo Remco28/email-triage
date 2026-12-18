@@ -9,20 +9,25 @@ export const EXPIRED_AUTH_CODE_MIN_AGE_DAYS = 7;
 export const EXPIRED_AUTH_ALERT_MIN_AGE_DAYS = 30;
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
 
-/** Permanent account-recovery credentials — NEVER bypassable for Trash. */
+/** Permanent account-recovery credentials & 2FA config changes — NEVER bypassable for Trash. */
 export const PERMANENT_SECURITY_PATTERNS = [
   /\b(backup codes?|recovery codes?|recovery keys?|recovery phrases?|seed phrases?|master password|2fa recovery)\b/i,
+  /\b(2fa|two[- ]factor)\b[^\n]{0,60}\b(setup|set up|enabled|disabled|turned on|turned off|configured|removed|changed|enrolled|activated|deactivated)\b/i,
+  /\b(setup|set up|enabled|disabled|turned on|turned off|configured|removed|changed|enrolled|activated|deactivated)\b[^\n]{0,60}\b(2fa|two[- ]factor)\b/i,
 ];
 
-/** Ephemeral one-time login/verification codes — protected by default; opt-in cleanup allowed at >= 7 days old. */
+/** Ephemeral one-time login/verification codes — protected by default; opt-in cleanup requires positive code match, body inspection, and >= 7 days old. */
 export const EPHEMERAL_AUTH_CODE_PATTERNS = [
-  /\b(2fa|two[- ]factor|verification code|security code|one[- ]time (pass)?code|otp)\b/i,
+  /\b(verification code|security code|login code|sign[- ]in code|passcode|one[- ]time (pass)?code|otp|(2fa|two[- ]factor) code)\b/i,
 ];
 
-/** Automated sign-in & password-reset alerts — protected by default; opt-in cleanup allowed at >= 30 days old. */
+/** Automated sign-in & password-reset alerts — protected by default; opt-in cleanup requires body inspection and >= 30 days old. */
 export const EPHEMERAL_AUTH_ALERT_PATTERNS = [
   /\b(security alert|new sign[- ]in|unusual sign[- ]in|password reset|reset (your )?password)\b/i,
 ];
+
+/** Ambiguous bare 2FA/two-factor mentions without a positive one-time code match — NEVER unlocked by expired-auth opt-in. */
+export const AMBIGUOUS_2FA_PATTERNS = [/\b(2fa|two[- ]factor)\b/i];
 
 /** Financial, order, and tax records — NEVER bypassable for Trash. */
 export const TRANSACTIONAL_FINANCE_PATTERNS = [
@@ -33,6 +38,7 @@ export const CRITICAL_PROTECT_PATTERNS = [
   ...PERMANENT_SECURITY_PATTERNS,
   ...EPHEMERAL_AUTH_CODE_PATTERNS,
   ...EPHEMERAL_AUTH_ALERT_PATTERNS,
+  ...AMBIGUOUS_2FA_PATTERNS,
   ...TRANSACTIONAL_FINANCE_PATTERNS,
 ];
 
@@ -146,13 +152,20 @@ function getMessageAgeDays(
   return (nowMs - parsed) / MS_PER_DAY;
 }
 
+const BODY_REQUIRED_AUTH_REASON =
+  "Expired auth cleanup requires body inspection (include_body: true) to verify no recovery codes are present";
+
 function classifyStoredEphemeralAuthReason(
   clause: string
-): "code" | "alert" | null {
+): "code" | "alert" | "needs_body" | null {
   const c = clause.trim();
+  if (c === BODY_REQUIRED_AUTH_REASON) {
+    return "needs_body";
+  }
   if (
     c.startsWith("Recent auth code (") ||
-    c.includes("(\\b(2fa|two[- ]factor")
+    c.includes("(\\b(2fa|two[- ]factor") ||
+    c.includes("(\\b(verification code|security")
   ) {
     return "code";
   }
@@ -171,6 +184,7 @@ export function matchCriticalProtectPattern(
   opts?: {
     sentAt?: string | null;
     allowExpiredAuthCleanup?: boolean;
+    requireInspectedBody?: boolean;
     nowMs?: number;
   }
 ): string | null {
@@ -189,37 +203,49 @@ export function matchCriticalProtectPattern(
   }
 
   const allowExpired = Boolean(opts?.allowExpiredAuthCleanup);
+  const requireBody = Boolean(opts?.requireInspectedBody);
+  const hasInspectedBody = snippet !== null && snippet !== undefined;
   const ageDays = allowExpired
     ? getMessageAgeDays(opts?.sentAt, opts?.nowMs)
     : null;
 
+  let matchedPositiveCode = false;
   for (const pat of EPHEMERAL_AUTH_CODE_PATTERNS) {
     if (pat.test(textToScan)) {
-      if (
-        allowExpired &&
-        ageDays !== null &&
-        ageDays >= EXPIRED_AUTH_CODE_MIN_AGE_DAYS
-      ) {
-        continue;
+      matchedPositiveCode = true;
+      if (!allowExpired) {
+        return `Critical transactional/security keyword matched (${pat.source.slice(0, 32)})`;
       }
-      return allowExpired
-        ? `Recent auth code (<${EXPIRED_AUTH_CODE_MIN_AGE_DAYS} days old) protected (${pat.source.slice(0, 32)})`
-        : `Critical transactional/security keyword matched (${pat.source.slice(0, 32)})`;
+      if (requireBody && !hasInspectedBody) {
+        return BODY_REQUIRED_AUTH_REASON;
+      }
+      if (ageDays === null || ageDays < EXPIRED_AUTH_CODE_MIN_AGE_DAYS) {
+        return `Recent auth code (<${EXPIRED_AUTH_CODE_MIN_AGE_DAYS} days old) protected (${pat.source.slice(0, 32)})`;
+      }
     }
   }
 
   for (const pat of EPHEMERAL_AUTH_ALERT_PATTERNS) {
     if (pat.test(textToScan)) {
-      if (
-        allowExpired &&
-        ageDays !== null &&
-        ageDays >= EXPIRED_AUTH_ALERT_MIN_AGE_DAYS
-      ) {
-        continue;
+      if (!allowExpired) {
+        return `Critical transactional/security keyword matched (${pat.source.slice(0, 32)})`;
       }
-      return allowExpired
-        ? `Recent security alert (<${EXPIRED_AUTH_ALERT_MIN_AGE_DAYS} days old) protected (${pat.source.slice(0, 32)})`
-        : `Critical transactional/security keyword matched (${pat.source.slice(0, 32)})`;
+      if (requireBody && !hasInspectedBody) {
+        return BODY_REQUIRED_AUTH_REASON;
+      }
+      if (ageDays === null || ageDays < EXPIRED_AUTH_ALERT_MIN_AGE_DAYS) {
+        return `Recent security alert (<${EXPIRED_AUTH_ALERT_MIN_AGE_DAYS} days old) protected (${pat.source.slice(0, 32)})`;
+      }
+    }
+  }
+
+  if (!matchedPositiveCode) {
+    for (const pat of AMBIGUOUS_2FA_PATTERNS) {
+      if (pat.test(textToScan)) {
+        return allowExpired
+          ? `Ambiguous 2FA/security message protected (not a confirmed one-time code)`
+          : `Critical transactional/security keyword matched (${pat.source.slice(0, 32)})`;
+      }
     }
   }
 
@@ -239,6 +265,7 @@ export function collectProtectionReasons(input: {
   isWhitelisted: boolean;
   actionType?: ActionType | "evaluate";
   allowExpiredAuthCleanup?: boolean;
+  requireInspectedBody?: boolean;
   nowMs?: number;
 }): string[] {
   const reasons: string[] = [];
@@ -269,12 +296,16 @@ export function collectProtectionReasons(input: {
     }
 
     const allowExpired = Boolean(input.allowExpiredAuthCleanup);
+    const requireBody = Boolean(input.requireInspectedBody);
+    const hasInspectedBody =
+      input.snippet !== null && input.snippet !== undefined;
     const liveCrit = matchCriticalProtectPattern(
       input.msg.subject,
       input.snippet,
       {
         sentAt: input.msg.sent_at,
         allowExpiredAuthCleanup: allowExpired,
+        requireInspectedBody: requireBody,
         nowMs: input.nowMs,
       }
     );
@@ -290,8 +321,16 @@ export function collectProtectionReasons(input: {
           .filter(Boolean);
         for (const clause of clauses) {
           const ephem = classifyStoredEphemeralAuthReason(clause);
-          if (ephem === "code") {
-            if (
+          if (ephem === "needs_body") {
+            if (requireBody && !hasInspectedBody && !reasons.includes(BODY_REQUIRED_AUTH_REASON)) {
+              reasons.push(BODY_REQUIRED_AUTH_REASON);
+            }
+          } else if (ephem === "code") {
+            if (requireBody && !hasInspectedBody) {
+              if (!reasons.includes(BODY_REQUIRED_AUTH_REASON)) {
+                reasons.push(BODY_REQUIRED_AUTH_REASON);
+              }
+            } else if (
               ageDays === null ||
               ageDays < EXPIRED_AUTH_CODE_MIN_AGE_DAYS
             ) {
@@ -300,7 +339,11 @@ export function collectProtectionReasons(input: {
               );
             }
           } else if (ephem === "alert") {
-            if (
+            if (requireBody && !hasInspectedBody) {
+              if (!reasons.includes(BODY_REQUIRED_AUTH_REASON)) {
+                reasons.push(BODY_REQUIRED_AUTH_REASON);
+              }
+            } else if (
               ageDays === null ||
               ageDays < EXPIRED_AUTH_ALERT_MIN_AGE_DAYS
             ) {

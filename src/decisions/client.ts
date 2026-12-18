@@ -463,6 +463,7 @@ export class DecisionsRunner {
           ),
           actionType: "evaluate",
           allowExpiredAuthCleanup: Boolean(input.allow_expired_auth_cleanup),
+          requireInspectedBody: true,
         });
         const isProtected = protectionReasons.length > 0;
         if (isProtected) {
@@ -550,6 +551,7 @@ export class DecisionsRunner {
           ),
           actionType: "evaluate",
           allowExpiredAuthCleanup: Boolean(input.allow_expired_auth_cleanup),
+          requireInspectedBody: true,
         });
 
         const contextText = buildCompactContext(msg, thread, snippet);

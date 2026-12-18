@@ -434,8 +434,12 @@ export async function executeActionBatchOperation(
             const uids = validChunk.map((i) => i.uid);
             const uidSeq = uids.join(",");
             let chunkResults: ChunkResultRow[] = [];
-            const chunkState: { hadBeforeMap: Map<number, boolean> | null } = {
+            const chunkState: {
+              hadBeforeMap: Map<number, boolean> | null;
+              skippedResults: ChunkResultRow[];
+            } = {
               hadBeforeMap: null,
+              skippedResults: [],
             };
 
             try {
@@ -470,11 +474,29 @@ export async function executeActionBatchOperation(
               );
             } catch (err) {
               const chunkHadBeforeMap = chunkState.hadBeforeMap;
+              const skippedUids = new Set(
+                chunkState.skippedResults.map((r) => r.uid)
+              );
+              if (chunkState.skippedResults.length > 0) {
+                chunkResults.push(...chunkState.skippedResults);
+                skippedCount += chunkState.skippedResults.length;
+              }
+              const attemptedChunk = validChunk.filter(
+                (it) => !skippedUids.has(it.uid)
+              );
+              const attemptedUidSeq = attemptedChunk
+                .map((it) => it.uid)
+                .join(",");
               const msg = err instanceof Error ? err.message : String(err);
               errors.push(`Execution error in ${folder}: ${msg}`);
 
+              if (attemptedChunk.length === 0) {
+                ctx.repo.recordBatchItemResults(batchId, chunkResults);
+                continue;
+              }
+
               if (err instanceof PartialMoveError) {
-                for (const it of validChunk) {
+                for (const it of attemptedChunk) {
                   const destUid = err.uidMap.get(it.uid) ?? null;
                   uncertainCount++;
                   chunkResults.push({
@@ -531,7 +553,7 @@ export async function executeActionBatchOperation(
                     const recUv = requireLiveUidValidity(recClient);
                     if (recUv === liveUidValidity) {
                       const stillThere = await recClient.search(
-                        { uid: uidSeq },
+                        { uid: attemptedUidSeq },
                         { uid: true }
                       );
                       if (stillThere !== false && Array.isArray(stillThere)) {
@@ -545,7 +567,7 @@ export async function executeActionBatchOperation(
                                 ? freshAccount.archive_folder ??
                                   "[Gmail]/All Mail"
                                 : (batch.target_label || "Triaged").trim();
-                        for (const it of validChunk) {
+                        for (const it of attemptedChunk) {
                           if (!presentSet.has(it.uid)) {
                             uncertainCount++;
                             chunkResults.push({
@@ -613,7 +635,7 @@ export async function executeActionBatchOperation(
                               : (batch.target_label || "Triaged").trim();
                 const isUncertain =
                   isRetryableImapError(err) || /uncertain/i.test(msg);
-                for (const it of validChunk) {
+                for (const it of attemptedChunk) {
                   if (isUncertain) {
                     uncertainCount++;
                     chunkResults.push({

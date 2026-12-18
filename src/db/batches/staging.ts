@@ -291,6 +291,7 @@ export function stageActionBatchInDb(
       isWhitelisted: isWl,
       actionType: input.action_type,
       allowExpiredAuthCleanup: Boolean(input.allow_expired_auth_cleanup),
+      requireInspectedBody: true,
     });
 
     if (reasons.length > 0) {

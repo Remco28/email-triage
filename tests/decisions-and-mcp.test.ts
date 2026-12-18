@@ -423,6 +423,10 @@ describe("Milestones 3 & 4: Decisions API Triage, Thread Protection & Live MCP S
       expect(unlockedHealth.mcp_bridge?.args_prefix[1]).toContain(
         "stdio-bridge.ts"
       );
+      expect(unlockedHealth.mcp_bridge?.args_prefix[2]).toBe("--token-file");
+      expect(unlockedHealth.mcp_bridge?.args_prefix[3]).toBe(
+        join(daemonDir, "daemon.token")
+      );
 
       const stageCall = await client.callTool({
         name: "stage_action_batch",
@@ -520,6 +524,39 @@ describe("Milestones 3 & 4: Decisions API Triage, Thread Protection & Live MCP S
         messageId: "<auth-6@vendor.com>",
         textBody: "Thanks for your order.",
       });
+      // UID 7: Reviewer repro — "Your 2FA setup is complete" with recovery codes in body (90d -> NEVER bypassable)
+      srv.addEmail("INBOX", {
+        gmThrid: "auth-7",
+        flags: [],
+        from: "security@service.com",
+        to: ["frank@gmail.com"],
+        subject: "Your 2FA setup is complete",
+        date: daysAgoUtc(90),
+        messageId: "<auth-7@service.com>",
+        textBody: "Save these recovery codes in case you lose your phone.",
+      });
+      // UID 8: Reviewer repro — "Two-factor authentication was disabled" (9d -> NEVER bypassable)
+      srv.addEmail("INBOX", {
+        gmThrid: "auth-8",
+        flags: [],
+        from: "security@service.com",
+        to: ["frank@gmail.com"],
+        subject: "Two-factor authentication was disabled",
+        date: daysAgoUtc(9),
+        messageId: "<auth-8@service.com>",
+        textBody: "Two-factor authentication was disabled on your account.",
+      });
+      // UID 9: Verification code subject whose body ALSO contains recovery codes (90d -> NEVER bypassable)
+      srv.addEmail("INBOX", {
+        gmThrid: "auth-9",
+        flags: [],
+        from: "security@service.com",
+        to: ["frank@gmail.com"],
+        subject: "Your verification code is 554433",
+        date: daysAgoUtc(90),
+        messageId: "<auth-9@service.com>",
+        textBody: "Code 554433. Also save these recovery codes for your account.",
+      });
       // Sent message so Sent sync is verified
       srv.addEmail("[Gmail]/Sent Mail", {
         gmThrid: "sent-other",
@@ -580,7 +617,9 @@ describe("Milestones 3 & 4: Decisions API Triage, Thread Protection & Live MCP S
         ],
       };
 
-      // 1. Default (allow_expired_auth_cleanup omitted -> false): ALL 6 are hard-protected
+      const allUids = [1, 2, 3, 4, 5, 6, 7, 8, 9];
+
+      // 1. Default (allow_expired_auth_cleanup omitted -> false): ALL 9 are hard-protected
       //    and their protected_reason is persisted in SQLite.
       const defaultEval = (await invokeMcpTool(
         deps,
@@ -588,21 +627,19 @@ describe("Milestones 3 & 4: Decisions API Triage, Thread Protection & Live MCP S
         {
           account_id: acct.id,
           folder: "INBOX",
-          uids: [1, 2, 3, 4, 5, 6],
+          uids: allUids,
           include_body: false,
           rubric,
         },
         "test-agent"
       )) as { protected_uids: number[]; high_certainty_uids: number[] };
-      expect(defaultEval.protected_uids.sort((a, b) => a - b)).toEqual([
-        1, 2, 3, 4, 5, 6,
-      ]);
+      expect(defaultEval.protected_uids.sort((a, b) => a - b)).toEqual(allUids);
       expect(defaultEval.high_certainty_uids).toEqual([]);
       expect(repo.getMessage(acct.id, "INBOX", 1)!.protected_reason).toContain(
         "Critical transactional/security keyword matched"
       );
 
-      // Default staging also blocks all 6
+      // Default staging also blocks all 9
       const defaultStage = (await invokeMcpTool(
         deps,
         "stage_action_batch",
@@ -611,32 +648,74 @@ describe("Milestones 3 & 4: Decisions API Triage, Thread Protection & Live MCP S
           title: "Blocked default sweep",
           action_type: "trash",
           summary_reason: "Should be blocked without opt-in",
-          uids: [1, 2, 3, 4, 5, 6],
+          uids: allUids,
         },
         "test-agent"
       )) as { batch_id: string | null; staged_count: number; skipped_protected_count: number };
       expect(defaultStage.batch_id).toBeNull();
       expect(defaultStage.staged_count).toBe(0);
-      expect(defaultStage.skipped_protected_count).toBe(6);
+      expect(defaultStage.skipped_protected_count).toBe(9);
 
-      // 2. Opt-in (allow_expired_auth_cleanup: true):
-      //    UIDs 1 (60d code) & 2 (90d alert) unlock despite sticky protected_reason;
-      //    UIDs 3 (<7d code), 4 (<30d alert), 5 (backup codes), 6 (order receipt) stay hard-blocked!
-      const optInEval = (await invokeMcpTool(
+      // 2a. Opt-in WITHOUT body inspection (headers-only): MUST stay blocked for all 9
+      //     (so uninspected bodies with recovery codes can never slip through!)
+      const headersOnlyOptIn = (await invokeMcpTool(
         deps,
         "evaluate_with_decisions",
         {
           account_id: acct.id,
           folder: "INBOX",
-          uids: [1, 2, 3, 4, 5, 6],
+          uids: allUids,
           include_body: false,
           allow_expired_auth_cleanup: true,
           rubric,
         },
         "test-agent"
       )) as { protected_uids: number[]; high_certainty_uids: number[] };
+      expect(headersOnlyOptIn.high_certainty_uids).toEqual([]);
+      expect(headersOnlyOptIn.protected_uids.sort((a, b) => a - b)).toEqual(
+        allUids
+      );
+
+      // Direct staging without cached body inspection must also block all 9
+      const headersOnlyStage = (await invokeMcpTool(
+        deps,
+        "stage_action_batch",
+        {
+          account_id: acct.id,
+          title: "Blocked headers-only auth cleanup",
+          action_type: "trash",
+          summary_reason: "No body inspected yet",
+          allow_expired_auth_cleanup: true,
+          uids: allUids,
+        },
+        "test-agent"
+      )) as { batch_id: string | null; staged_count: number; skipped_protected_count: number };
+      expect(headersOnlyStage.batch_id).toBeNull();
+      expect(headersOnlyStage.staged_count).toBe(0);
+      expect(headersOnlyStage.skipped_protected_count).toBe(9);
+
+      // 2b. Opt-in WITH body inspection (include_body: true):
+      //     UIDs 1 (60d code) & 2 (90d alert) unlock despite sticky protected_reason;
+      //     UIDs 3 (<7d code), 4 (<30d alert), 5 (backup codes), 6 (order receipt),
+      //     7 (2FA setup complete + recovery codes), 8 (2FA disabled), and 9 (code + recovery codes in body)
+      //     ALL stay hard-blocked!
+      const optInEval = (await invokeMcpTool(
+        deps,
+        "evaluate_with_decisions",
+        {
+          account_id: acct.id,
+          folder: "INBOX",
+          uids: allUids,
+          include_body: true,
+          allow_expired_auth_cleanup: true,
+          rubric,
+        },
+        "test-agent"
+      )) as { protected_uids: number[]; high_certainty_uids: number[] };
       expect(optInEval.high_certainty_uids.sort((a, b) => a - b)).toEqual([1, 2]);
-      expect(optInEval.protected_uids.sort((a, b) => a - b)).toEqual([3, 4, 5, 6]);
+      expect(optInEval.protected_uids.sort((a, b) => a - b)).toEqual([
+        3, 4, 5, 6, 7, 8, 9,
+      ]);
 
       // Staging WITHOUT opt-in still blocks UIDs 1 & 2 even after opt-in evaluation!
       const defaultStageAfter = (await invokeMcpTool(
@@ -654,7 +733,7 @@ describe("Milestones 3 & 4: Decisions API Triage, Thread Protection & Live MCP S
       expect(defaultStageAfter.batch_id).toBeNull();
       expect(defaultStageAfter.staged_count).toBe(0);
 
-      // Staging WITH opt-in stages ONLY UIDs 1 & 2 (skipping 3, 4, 5, 6)
+      // Staging WITH opt-in stages ONLY UIDs 1 & 2 (skipping 3..9)
       const optInStage = (await invokeMcpTool(
         deps,
         "stage_action_batch",
@@ -664,13 +743,13 @@ describe("Milestones 3 & 4: Decisions API Triage, Thread Protection & Live MCP S
           action_type: "trash",
           summary_reason: "Expired auth cleanup",
           allow_expired_auth_cleanup: true,
-          uids: [1, 2, 3, 4, 5, 6],
+          uids: allUids,
         },
         "test-agent"
       )) as { batch_id: string | null; staged_count: number; skipped_protected_count: number };
       expect(optInStage.batch_id).not.toBeNull();
       expect(optInStage.staged_count).toBe(2);
-      expect(optInStage.skipped_protected_count).toBe(4);
+      expect(optInStage.skipped_protected_count).toBe(7);
 
       const detail = repo.getActionBatchDetail(optInStage.batch_id!)!;
       expect(detail.allow_expired_auth_cleanup).toBe(true);
@@ -679,7 +758,8 @@ describe("Milestones 3 & 4: Decisions API Triage, Thread Protection & Live MCP S
       const summaries = repo.listActionBatchSummaries(acct.id);
       expect(summaries[0]!.allow_expired_auth_cleanup).toBe(true);
 
-      // Execute MUST move UIDs 1 & 2 to Trash (not silently skipped by execute-time preflight!)
+      // Even if ephemeral body cache expires before human clicks Approve, execute MUST still succeed
+      repo.purgeEphemeralBodies(acct.id, "all_bodies");
       const execRes = await imap.executeActionBatch(optInStage.batch_id!);
       expect(execRes.executed_count).toBe(2);
       expect(execRes.skipped_count).toBe(0);

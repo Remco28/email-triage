@@ -36,9 +36,10 @@ export interface ChunkActionInput {
   uids: number[];
   uidSeq: string;
   moveRetryDelaysMs: number[];
-  /** Mutable holder so error recovery still knows pre-mutation label membership if a step throws. */
+  /** Mutable holder so error recovery still knows pre-mutation label membership and already-skipped UIDs if a step throws. */
   state: {
     hadBeforeMap: Map<number, boolean> | null;
+    skippedResults: ChunkResultRow[];
   };
 }
 
@@ -156,6 +157,12 @@ export async function runChunkAction(
     throw step2Err;
   };
 
+  const recordSkipped = (row: ChunkResultRow) => {
+    skipped++;
+    results.push(row);
+    state.skippedResults.push(row);
+  };
+
   const partitionPresent = (
     items: ActionBatchItemView[],
     presenceMap: Map<number, boolean>
@@ -163,8 +170,7 @@ export async function runChunkAction(
     const present: ActionBatchItemView[] = [];
     for (const it of items) {
       if (!presenceMap.has(it.uid)) {
-        skipped++;
-        results.push({
+        recordSkipped({
           folder,
           uid: it.uid,
           state: "skipped",
@@ -386,8 +392,7 @@ export async function runChunkAction(
           (it) => !hadSourceMap.get(it.uid)
         );
         for (const it of missingSource) {
-          skipped++;
-          results.push({
+          recordSkipped({
             folder,
             uid: it.uid,
             state: "skipped",

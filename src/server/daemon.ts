@@ -577,6 +577,8 @@ export async function startDaemon(opts?: DaemonOptions): Promise<RunningDaemon> 
               args_prefix: [
                 "run",
                 join(PROJECT_ROOT, "src", "mcp", "stdio-bridge.ts"),
+                "--token-file",
+                paths.tokenPath,
               ],
             },
             platform: process.platform,
