@@ -37,7 +37,7 @@ interface BatchItem {
   folder: string;
   uid: number;
   uidvalidity: number;
-  confidence: number;
+  confidence: number | null;
   tier: string;
   category: string;
   reason: string;
@@ -93,8 +93,10 @@ interface BatchDetail {
   uncertain_count: number;
   high_certainty_count: number;
   escalated_count: number;
+  unscored_count: number;
   replied_thread_count: number;
   primary_sender: string;
+  approval_revision: string;
   uidvalidity_verified: boolean;
   sent_sync_verified: boolean;
   sent_synced_at: string | null;
@@ -552,6 +554,24 @@ function getFilteredItems(batch: BatchDetail | null): BatchItem[] {
   if (!batch) return [];
   const q = state.searchQuery.trim().toLowerCase();
   if (!q) return batch.items;
+  if (q === ":unscored") {
+    return batch.items.filter(
+      (it) => it.confidence === null || it.tier === "unscored"
+    );
+  }
+  if (q === ":flagged") {
+    return batch.items.filter(
+      (it) =>
+        it.reason.includes("[Decisions flagged KEEP]") ||
+        it.reason.includes("[Prior AI score was for ")
+    );
+  }
+  if (q === ":replied") {
+    return batch.items.filter((it) => it.has_user_reply);
+  }
+  if (q === ":large") {
+    return batch.items.filter((it) => it.size_bytes >= 256 * 1024);
+  }
   return batch.items.filter(
     (it) =>
       it.subject.toLowerCase().includes(q) ||
@@ -695,13 +715,16 @@ function renderPreviewPane(
   const consentKey = itemConsentKey(item);
   const selKey = itemSelectionKey(item);
   const loadImgs = Boolean(state.loadExternalImages[consentKey]);
-  const pct = Math.round(item.confidence * 100);
+  const isUnscored = item.confidence === null || item.tier === "unscored";
+  const pct = isUnscored ? null : Math.round((item.confidence ?? 0) * 100);
   const tierLabel =
-    item.tier === "tier2_agent"
-      ? "Tier 2 Agent"
-      : item.tier === "rule"
-        ? "Rule"
-        : "Tier 1 Decisions";
+    isUnscored
+      ? "Unscored"
+      : item.tier === "tier2_agent"
+        ? "Tier 2 Agent"
+        : item.tier === "rule"
+          ? "Rule"
+          : "Tier 1 Decisions";
 
   const hasFreshBody = isBodyFresh(item);
   const srcdoc = hasFreshBody ? buildIframeSrcdoc(item, loadImgs) : "";
@@ -730,7 +753,7 @@ function renderPreviewPane(
     </div>
 
     <div class="preview-reason">
-      <strong>Classification (${pct}%, ${esc(tierLabel)}):</strong> ${esc(item.reason || "No explanation provided.")}
+      <strong>Classification (${isUnscored ? "Unscored" : `${pct}%, ${esc(tierLabel)}`}):</strong> ${esc(item.reason || "No explanation provided.")}
     </div>
 
     ${
@@ -865,14 +888,53 @@ function renderQueueView(acct: AccountInfo | null): string {
         ${
           batch.action_type === "rename_label"
             ? ""
-            : `<div class="certainty-row">
+            : (() => {
+                const unscoredItems = batch.items.filter(
+                  (it) => !it.excluded && (it.confidence === null || it.tier === "unscored")
+                ).length;
+                const flaggedItems = batch.items.filter(
+                  (it) =>
+                    !it.excluded &&
+                    (it.reason.includes("[Decisions flagged KEEP]") ||
+                      it.reason.includes("[Prior AI score was for "))
+                ).length;
+                const largeItems = batch.items.filter(
+                  (it) => !it.excluded && it.size_bytes >= 256 * 1024
+                ).length;
+                const chips: string[] = [];
+                if (flaggedItems > 0) {
+                  chips.push(`<button class="row-btn" data-quick-filter=":flagged" type="button" style="border-color:var(--danger);color:var(--danger);">${flaggedItems} conflicting/KEEP</button>`);
+                }
+                if (batch.replied_thread_count > 0) {
+                  chips.push(`<button class="row-btn" data-quick-filter=":replied" type="button">${batch.replied_thread_count} replied</button>`);
+                }
+                if (unscoredItems > 0) {
+                  chips.push(`<button class="row-btn" data-quick-filter=":unscored" type="button">${unscoredItems} unscored</button>`);
+                }
+                if (largeItems > 0) {
+                  chips.push(`<button class="row-btn" data-quick-filter=":large" type="button">${largeItems} large (&gt;250 KB)</button>`);
+                }
+                const unscoredPct =
+                  batch.total_count > 0
+                    ? Math.round((batch.unscored_count / batch.total_count) * 1000) / 10
+                    : 0;
+                const tier2Pct = Math.max(
+                  0,
+                  Math.round((100 - highPct - unscoredPct) * 10) / 10
+                );
+                return `${
+                  chips.length > 0
+                    ? `<div class="invariants-row" style="margin-top:6px;"><span>Review exceptions:</span>${chips.join(" ")}</div>`
+                    : ""
+                }<div class="certainty-row">
           <span>Certainty split</span>
           <div class="certainty-track">
             <div class="certainty-hi" style="width:${highPct}%;"></div>
-            <div class="certainty-mid" style="width:${midPct}%;"></div>
+            <div class="certainty-mid" style="width:${tier2Pct}%;"></div>
           </div>
-          <span><strong>${highPct}%</strong> Tier 1 | <strong>${midPct}%</strong> Tier 2</span>
-        </div>`
+          <span><strong>${highPct}%</strong> AI Verified | <strong>${tier2Pct}%</strong> Agent${unscoredPct > 0 ? ` | <strong class="warn-strong">${unscoredPct}%</strong> Unscored` : ""}</span>
+        </div>`;
+              })()
         }
       </section>
 
@@ -888,7 +950,12 @@ function renderQueueView(acct: AccountInfo | null): string {
       </div>`
           : `<div class="table-toolbar">
         <input class="input-field search-input" id="tableSearch" type="search" value="${esc(state.searchQuery)}" placeholder="Filter subject, sender, or tier (J/K move, X exclude, / search)..." />
-        <span class="status-muted">Sorted: lowest certainty first (${rows.length.toLocaleString()} shown)</span>
+        ${
+          state.searchQuery.trim()
+            ? `<span class="warn-strong" style="font-size:12px;">Showing ${rows.length.toLocaleString()} of ${batch.total_count.toLocaleString()} — approval applies to all ${batch.active_count.toLocaleString()} active</span>
+               <button class="row-btn" data-quick-filter="" type="button">Clear filter</button>`
+            : `<span class="status-muted">Sorted: unscored / lowest certainty first (${rows.length.toLocaleString()} shown)</span>`
+        }
       </div>
 
       <div class="table-wrap">
@@ -905,17 +972,20 @@ function renderQueueView(acct: AccountInfo | null): string {
           <tbody>
             ${rows
               .map((r) => {
-                const pct = Math.round(r.confidence * 100);
-                const isWarn = pct < 95 || r.tier !== "tier1_decisions";
+                const isUnscored = r.confidence === null || r.tier === "unscored";
+                const pct = isUnscored ? 0 : Math.round((r.confidence ?? 0) * 100);
+                const isWarn = isUnscored || pct < 95 || r.tier !== "tier1_decisions";
                 const rKey = itemSelectionKey(r);
                 const isSel =
                   selectedItem && itemSelectionKey(selectedItem) === rKey;
                 const tierShort =
-                  r.tier === "tier2_agent"
-                    ? "Tier 2 Agent"
-                    : r.tier === "rule"
-                      ? "Rule"
-                      : "Tier 1 Decisions";
+                  isUnscored
+                    ? "Unscored"
+                    : r.tier === "tier2_agent"
+                      ? "Agent Assessed"
+                      : r.tier === "rule"
+                        ? "Rule"
+                        : "AI Verified";
                 return `<tr class="${isSel ? "selected " : ""}${r.excluded ? "excluded" : ""}" data-select-item-key="${esc(rKey)}">
                   <td class="subj-cell">
                     <div>${esc(r.subject)}</div>
@@ -924,8 +994,8 @@ function renderQueueView(acct: AccountInfo | null): string {
                   <td style="white-space:nowrap;">${esc(formatDateShort(r.sent_at))}</td>
                   <td>
                     <span class="score-cell">
-                      <span class="score-num${isWarn ? " warn" : ""}">${pct}%</span>
-                      <span class="score-meter"><span class="score-fill${isWarn ? " warn" : ""}" style="width:${pct}%;"></span></span>
+                      <span class="score-num${isWarn ? " warn" : ""}">${isUnscored ? "Unscored" : `${pct}%`}</span>
+                      ${isUnscored ? "" : `<span class="score-meter"><span class="score-fill${isWarn ? " warn" : ""}" style="width:${pct}%;"></span></span>`}
                     </span>
                   </td>
                   <td style="white-space:nowrap;">${esc(tierShort)}</td>
@@ -956,7 +1026,7 @@ function renderQueueView(acct: AccountInfo | null): string {
           }
           <button class="btn btn-sm" data-dismiss-batch="${esc(batch.id)}" ${isBusy ? "disabled" : ""} type="button">Dismiss batch</button>
         </div>
-        <button class="btn ${batch.action_type === "trash" ? "btn-trash" : "btn-solid"}" data-execute-batch="${esc(batch.id)}" ${isBusy || (batch.action_type !== "rename_label" && batch.active_count === 0) ? "disabled" : ""} type="button">
+        <button class="btn ${batch.action_type === "trash" ? "btn-trash" : "btn-solid"}" data-execute-batch="${esc(batch.id)}" ${isBusy || (batch.action_type !== "rename_label" && (batch.active_count === 0 || (Boolean(state.searchQuery.trim()) && rows.length === 0))) ? "disabled" : ""} type="button" title="${Boolean(state.searchQuery.trim()) && rows.length === 0 ? "Clear filter before approving" : ""}">
           ${isBusy ? "Executing on IMAP..." : esc(actionVerb(batch, acct))}
         </button>
       </div>
@@ -1536,6 +1606,14 @@ document.addEventListener("click", async (ev) => {
     return;
   }
 
+  const quickFilterBtn = target.closest<HTMLElement>("[data-quick-filter]");
+  if (quickFilterBtn) {
+    state.searchQuery = quickFilterBtn.dataset["quickFilter"] ?? "";
+    ensureValidSelections();
+    render();
+    return;
+  }
+
   const execBtn = target.closest<HTMLElement>("[data-execute-batch]");
   if (execBtn) {
     const batchId = execBtn.dataset["executeBatch"]!;
@@ -1553,7 +1631,9 @@ document.addEventListener("click", async (ev) => {
       };
     }>(`/api/batches/${encodeURIComponent(batchId)}/execute`, {
       method: "POST",
-      body: "{}",
+      body: JSON.stringify({
+        expected_revision: targetBatch?.approval_revision ?? "",
+      }),
     });
     state.busyBatchId = null;
     if (!res.ok) {

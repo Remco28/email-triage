@@ -341,18 +341,18 @@ export function createBridgedMcpServer(
         summary_reason: z.string().min(1),
         folder: z.string().default("INBOX"),
         default_reason: z.string().min(1).optional(),
-        default_confidence: z.number().min(0).max(1).default(0.95),
+        default_confidence: z.number().min(0).max(1).optional(),
         default_tier: z
-          .enum(["tier1_decisions", "tier2_agent", "rule"])
+          .enum(["tier1_decisions", "tier2_agent", "rule", "unscored"])
           .optional(),
         items: z
           .array(
             z.object({
               uid: z.number().int().positive(),
               folder: z.string().optional(),
-              confidence: z.number().min(0).max(1),
+              confidence: z.number().min(0).max(1).nullable().optional(),
               tier: z
-                .enum(["tier1_decisions", "tier2_agent", "rule"])
+                .enum(["tier1_decisions", "tier2_agent", "rule", "unscored"])
                 .optional(),
               category: z.string().optional(),
               reason: z.string().min(1),

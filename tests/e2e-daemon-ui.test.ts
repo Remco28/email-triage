@@ -215,12 +215,16 @@ describe("Milestone 5: End-to-End Daemon + UI API + Undo + Clean Install Footpri
       }
     );
     expect(exclRes.status).toBe(200);
+    const exclJson = (await exclRes.json()) as {
+      ok: boolean;
+      batch: { approval_revision: string };
+    };
 
-    // 6. User clicks Approve & Move to Trash in UI
+    // 6. User clicks Approve & Move to Trash in UI (bound to exact reviewed revision)
     const execRes = await fetch(`${daemon.url}/api/batches/${batchId}/execute`, {
       method: "POST",
       headers: humanHeaders,
-      body: "{}",
+      body: JSON.stringify({ expected_revision: exclJson.batch.approval_revision }),
     });
     const execJson = (await execRes.json()) as {
       ok: boolean;

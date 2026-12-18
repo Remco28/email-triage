@@ -487,18 +487,18 @@ export async function invokeMcpTool(
         summary_reason: z.string().min(1),
         folder: z.string().default("INBOX"),
         default_reason: z.string().min(1).optional(),
-        default_confidence: z.number().min(0).max(1).default(0.95),
+        default_confidence: z.number().min(0).max(1).optional(),
         default_tier: z
-          .enum(["tier1_decisions", "tier2_agent", "rule"])
+          .enum(["tier1_decisions", "tier2_agent", "rule", "unscored"])
           .optional(),
         items: z
           .array(
             z.object({
               uid: z.number().int().positive(),
               folder: z.string().optional(),
-              confidence: z.number().min(0).max(1),
+              confidence: z.number().min(0).max(1).nullable().optional(),
               tier: z
-                .enum(["tier1_decisions", "tier2_agent", "rule"])
+                .enum(["tier1_decisions", "tier2_agent", "rule", "unscored"])
                 .optional(),
               category: z.string().optional(),
               reason: z.string().min(1),
@@ -529,7 +529,7 @@ export async function invokeMcpTool(
       let resolvedItems: Array<{
         uid: number;
         folder?: string;
-        confidence: number;
+        confidence?: number | null;
         tier?: DecisionTier;
         category?: string;
         reason: string;
@@ -545,8 +545,11 @@ export async function invokeMcpTool(
         resolvedItems = args.uids.map((uid) => ({
           uid,
           folder: args.folder,
-          confidence: args.default_confidence,
-          tier: args.default_tier as DecisionTier | undefined,
+          confidence: args.default_confidence ?? null,
+          tier: (args.default_tier ??
+            (args.default_confidence !== undefined
+              ? "tier2_agent"
+              : "unscored")) as DecisionTier,
           reason: fallbackReason,
         }));
       } else if (args.query) {
@@ -566,20 +569,32 @@ export async function invokeMcpTool(
           sender_domain: args.query.sender_domain,
           subject_contains: args.query.subject_contains,
           decision_bucket: args.query.decision_bucket,
+          intended_action: args.action_type as ActionType,
           exclude_uids: args.query.exclude_uids,
           limit: args.query.limit,
         });
         remainingEligible = Math.max(0, found.total_eligible - found.messages.length);
-        resolvedItems = found.messages.map((m) => ({
-          uid: m.uid,
-          folder: m.folder,
-          confidence:
-            m.decision_score !== null && m.decision_score > 0
-              ? m.decision_score
-              : args.default_confidence,
-          tier: (args.default_tier ?? m.decision_tier ?? "tier2_agent") as DecisionTier,
-          reason: fallbackReason,
-        }));
+        resolvedItems = found.messages.map((m) => {
+          const actionMatches = m.decision_action_type === args.action_type;
+          const canReuseScore =
+            actionMatches && m.decision_score !== null && m.decision_score >= 0;
+          const confidence = canReuseScore
+            ? m.decision_score
+            : (args.default_confidence ?? null);
+          const tier = (canReuseScore
+            ? (m.decision_tier ?? "tier1_decisions")
+            : (args.default_tier ??
+              (args.default_confidence !== undefined
+                ? "tier2_agent"
+                : "unscored"))) as DecisionTier;
+          return {
+            uid: m.uid,
+            folder: m.folder,
+            confidence,
+            tier,
+            reason: fallbackReason,
+          };
+        });
       } else {
         throw new Error(
           "stage_action_batch requires one of: items, uids, or query."

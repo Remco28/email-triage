@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   collectProtectionReasons,
   isDescendantLabel,
@@ -477,16 +477,70 @@ export class TriageRepository {
       )
       ON CONFLICT(account_id, folder, uid) DO UPDATE SET
         uidvalidity = excluded.uidvalidity,
-        gm_thrid = COALESCE(excluded.gm_thrid, messages.gm_thrid),
-        gm_msgid = COALESCE(excluded.gm_msgid, messages.gm_msgid),
+        gm_thrid = CASE
+          WHEN excluded.uidvalidity != messages.uidvalidity THEN excluded.gm_thrid
+          ELSE COALESCE(excluded.gm_thrid, messages.gm_thrid)
+        END,
+        gm_msgid = CASE
+          WHEN excluded.uidvalidity != messages.uidvalidity THEN excluded.gm_msgid
+          ELSE COALESCE(excluded.gm_msgid, messages.gm_msgid)
+        END,
         gm_labels_json = excluded.gm_labels_json,
-        thread_key = CASE WHEN excluded.gm_thrid IS NOT NULL THEN excluded.thread_key ELSE messages.thread_key END,
-        message_id = COALESCE(excluded.message_id, messages.message_id),
-        in_reply_to = COALESCE(excluded.in_reply_to, messages.in_reply_to),
+        thread_key = CASE
+          WHEN excluded.uidvalidity != messages.uidvalidity OR excluded.gm_thrid IS NOT NULL THEN excluded.thread_key
+          ELSE messages.thread_key
+        END,
+        message_id = CASE
+          WHEN excluded.uidvalidity != messages.uidvalidity THEN excluded.message_id
+          ELSE COALESCE(excluded.message_id, messages.message_id)
+        END,
+        in_reply_to = CASE
+          WHEN excluded.uidvalidity != messages.uidvalidity THEN excluded.in_reply_to
+          ELSE COALESCE(excluded.in_reply_to, messages.in_reply_to)
+        END,
         references_json = excluded.references_json,
         is_from_self = excluded.is_from_self,
+        sender_address = excluded.sender_address,
+        sender_domain = excluded.sender_domain,
+        to_addresses_json = excluded.to_addresses_json,
+        cc_addresses_json = excluded.cc_addresses_json,
+        subject = excluded.subject,
+        sent_at = excluded.sent_at,
+        size_bytes = excluded.size_bytes,
         flags_json = excluded.flags_json,
         has_list_unsubscribe = excluded.has_list_unsubscribe,
+        triage_status = CASE
+          WHEN excluded.uidvalidity != messages.uidvalidity THEN excluded.triage_status
+          ELSE messages.triage_status
+        END,
+        decision_score = CASE
+          WHEN excluded.uidvalidity != messages.uidvalidity THEN excluded.decision_score
+          ELSE messages.decision_score
+        END,
+        decision_tier = CASE
+          WHEN excluded.uidvalidity != messages.uidvalidity THEN excluded.decision_tier
+          ELSE messages.decision_tier
+        END,
+        decision_bucket = CASE
+          WHEN excluded.uidvalidity != messages.uidvalidity THEN excluded.decision_bucket
+          ELSE messages.decision_bucket
+        END,
+        decision_action_type = CASE
+          WHEN excluded.uidvalidity != messages.uidvalidity THEN NULL
+          ELSE messages.decision_action_type
+        END,
+        decision_reason = CASE
+          WHEN excluded.uidvalidity != messages.uidvalidity THEN excluded.decision_reason
+          ELSE messages.decision_reason
+        END,
+        protected_reason = CASE
+          WHEN excluded.uidvalidity != messages.uidvalidity THEN excluded.protected_reason
+          ELSE COALESCE(excluded.protected_reason, messages.protected_reason)
+        END,
+        staged_at = CASE
+          WHEN excluded.uidvalidity != messages.uidvalidity THEN excluded.staged_at
+          ELSE messages.staged_at
+        END,
         updated_at = excluded.updated_at
     `);
 
@@ -773,6 +827,7 @@ export class TriageRepository {
       sender_domain?: string;
       subject_contains?: string;
       decision_bucket?: "high_certainty";
+      intended_action?: ActionType;
       exclude_uids?: number[];
       limit?: number;
     }
@@ -798,6 +853,10 @@ export class TriageRepository {
     if (opts.decision_bucket) {
       where.push("decision_bucket = ?");
       params.push(opts.decision_bucket);
+      if (opts.intended_action) {
+        where.push("decision_action_type = ?");
+        params.push(opts.intended_action);
+      }
     }
     if (opts.exclude_uids && opts.exclude_uids.length > 0) {
       const cleanExcl = Array.from(
@@ -1531,7 +1590,7 @@ export class TriageRepository {
     items: Array<{
       uid: number;
       folder?: string;
-      confidence: number;
+      confidence?: number | null;
       tier?: DecisionTier;
       category?: string;
       reason: string;
@@ -1694,7 +1753,7 @@ export class TriageRepository {
 
     const toInsert: Array<{
       msg: MessageRecord;
-      confidence: number;
+      confidence: number | null;
       tier: DecisionTier;
       category: string;
       reason: string;
@@ -1755,10 +1814,20 @@ export class TriageRepository {
         continue;
       }
 
-      // Provenance invariant (F16, R2-19, R3-01): Tier 1 status & score ONLY come from daemon-recorded
-      // Decisions evaluations with bucket='high_certainty', score >= 0.7, AND explicit matching intended_action.
-      let effectiveTier: DecisionTier = "tier2_agent";
-      let effectiveConfidence = Math.max(0, Math.min(1, item.confidence));
+      // Provenance invariant (F16, R2-19, R3-01, P1-B2): Tier 1 status & score ONLY come from
+      // daemon-recorded Decisions evaluations with bucket='high_certainty', score >= 0.7, AND explicit
+      // matching intended_action. Unscored items stay honestly 'unscored' (confidence: null) rather than
+      // inheriting a synthetic percentage or a score recorded for a different action.
+      const hasExplicitConfidence =
+        typeof item.confidence === "number" &&
+        Number.isFinite(item.confidence) &&
+        item.confidence >= 0;
+      let effectiveTier: DecisionTier = hasExplicitConfidence
+        ? "tier2_agent"
+        : "unscored";
+      let effectiveConfidence: number | null = hasExplicitConfidence
+        ? Math.max(0, Math.min(1, item.confidence!))
+        : null;
       let effectiveReason = item.reason;
       const actionMatches = msg.decision_action_type === input.action_type;
       if (
@@ -1775,8 +1844,19 @@ export class TriageRepository {
         }
       } else if (item.tier === "rule" && msg.decision_tier === "rule") {
         effectiveTier = "rule";
-      } else if (msg.decision_bucket === "protect") {
+      } else if (item.tier === "unscored") {
+        effectiveTier = "unscored";
+        effectiveConfidence = null;
+      }
+
+      if (msg.decision_bucket === "protect") {
         effectiveReason = `[Decisions flagged KEEP] ${effectiveReason}`;
+      } else if (
+        msg.decision_action_type &&
+        !actionMatches &&
+        msg.decision_score !== null
+      ) {
+        effectiveReason = `[Prior AI score was for ${msg.decision_action_type}, not ${input.action_type}] ${effectiveReason}`;
       }
 
       activeByUid.add(uidKey);
@@ -1845,7 +1925,7 @@ export class TriageRepository {
           row.msg.folder,
           row.msg.uid,
           row.msg.uidvalidity,
-          row.confidence,
+          row.confidence === null ? -1 : row.confidence,
           row.tier,
           row.category,
           row.reason,
@@ -1967,22 +2047,52 @@ export class TriageRepository {
     oldFolder: string,
     newFolder: string
   ): void {
+    const escapeLike = (s: string) =>
+      s.replace(/\\/g, "\\\\").replace(/%/g, "\\%").replace(/_/g, "\\_");
+    const invalidateOne = (folderPath: string, skipPendingReason: string) => {
+      const descLike = `${escapeLike(folderPath)}/%`;
+      this.db
+        .query(
+          `DELETE FROM folder_state
+           WHERE account_id = ?
+             AND (LOWER(folder) = LOWER(?) OR LOWER(folder) LIKE LOWER(?) ESCAPE '\\')`
+        )
+        .run(accountId, folderPath, descLike);
+      this.db
+        .query(
+          `DELETE FROM messages
+           WHERE account_id = ?
+             AND (LOWER(folder) = LOWER(?) OR LOWER(folder) LIKE LOWER(?) ESCAPE '\\')`
+        )
+        .run(accountId, folderPath, descLike);
+      this.db
+        .query(
+          `DELETE FROM ephemeral_bodies
+           WHERE account_id = ?
+             AND (LOWER(folder) = LOWER(?) OR LOWER(folder) LIKE LOWER(?) ESCAPE '\\')`
+        )
+        .run(accountId, folderPath, descLike);
+      this.db
+        .query(
+          `UPDATE action_batch_items
+           SET execution_state = 'skipped',
+               last_error = ?
+           WHERE account_id = ?
+             AND execution_state = 'pending'
+             AND (LOWER(folder) = LOWER(?) OR LOWER(folder) LIKE LOWER(?) ESCAPE '\\')`
+        )
+        .run(skipPendingReason, accountId, folderPath, descLike);
+    };
+
     const tx = this.db.transaction(() => {
-      // Remove stale cached folder_state for oldFolder (and its exact sub-folders) so next list_folders/sync reads fresh IMAP state
-      this.db
-        .query(
-          `DELETE FROM folder_state
-           WHERE account_id = ?
-             AND (LOWER(folder) = LOWER(?) OR LOWER(folder) LIKE LOWER(?))`
-        )
-        .run(accountId, oldFolder, `${oldFolder}/%`);
-      this.db
-        .query(
-          `DELETE FROM folder_state
-           WHERE account_id = ?
-             AND (LOWER(folder) = LOWER(?) OR LOWER(folder) LIKE LOWER(?))`
-        )
-        .run(accountId, newFolder, `${newFolder}/%`);
+      invalidateOne(
+        oldFolder,
+        `Folder "${oldFolder}" was renamed to "${newFolder}" before execution`
+      );
+      invalidateOne(
+        newFolder,
+        `Folder "${newFolder}" was replaced by rename from "${oldFolder}" before execution`
+      );
     });
     tx();
   }
@@ -2078,6 +2188,7 @@ export class TriageRepository {
     let uncertainCount = 0;
     let highCertainty = 0;
     let escalated = 0;
+    let unscoredCount = 0;
     let repliedCount = 0;
     const senderCounts = new Map<string, number>();
 
@@ -2093,8 +2204,12 @@ export class TriageRepository {
       const execState = String(
         r["execution_state"]
       ) as BatchItemExecutionState;
-      const confidence = Number(r["confidence"]);
+      const rawConf = Number(r["confidence"]);
       const tier = String(r["tier"]) as DecisionTier;
+      const confidence: number | null =
+        !Number.isFinite(rawConf) || rawConf < 0 || tier === "unscored"
+          ? null
+          : rawConf;
       const threadKey = String(r["m_thread_key"] ?? "");
       const threadInfo = replyMap.get(threadKey);
       const hasUserReply = threadInfo?.hasUserReply ?? false;
@@ -2108,7 +2223,8 @@ export class TriageRepository {
       else if (execState === "skipped") skippedCount++;
       else if (execState === "uncertain") uncertainCount++;
 
-      if (confidence >= 0.9 && tier === "tier1_decisions") highCertainty++;
+      if (confidence === null || tier === "unscored") unscoredCount++;
+      else if (confidence >= 0.9 && tier === "tier1_decisions") highCertainty++;
       else escalated++;
 
       if (hasUserReply) repliedCount++;
@@ -2174,6 +2290,23 @@ export class TriageRepository {
       primarySender = `${sorted[0]![0]} (+${senderCounts.size - 1} more)`;
     }
 
+    const activeFingerprint = items
+      .filter((it) => !it.excluded && it.execution_state === "pending")
+      .map((it) => `${it.folder}:${it.uidvalidity}:${it.uid}`)
+      .sort();
+    const approvalRevision = createHash("sha256")
+      .update(
+        JSON.stringify({
+          id: batch.id,
+          action_type: batch.action_type,
+          source_label: batch.source_label,
+          target_label: batch.target_label,
+          active: activeFingerprint,
+        })
+      )
+      .digest("hex")
+      .slice(0, 24);
+
     return {
       ...batch,
       total_count: items.length,
@@ -2185,8 +2318,10 @@ export class TriageRepository {
       uncertain_count: uncertainCount,
       high_certainty_count: highCertainty,
       escalated_count: escalated,
+      unscored_count: unscoredCount,
       replied_thread_count: repliedCount,
       primary_sender: primarySender,
+      approval_revision: approvalRevision,
       uidvalidity_verified: uidvalidityVerified,
       sent_sync_verified: sentStatus.verified,
       sent_synced_at: sentStatus.syncedAt,

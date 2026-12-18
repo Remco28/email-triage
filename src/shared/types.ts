@@ -9,7 +9,7 @@ export type TriageStatus =
   | "whitelisted"
   | "kept"
   | "executed";
-export type DecisionTier = "tier1_decisions" | "tier2_agent" | "rule";
+export type DecisionTier = "tier1_decisions" | "tier2_agent" | "rule" | "unscored";
 export type DecisionBucket = "high_certainty" | "escalate_tier2" | "protect";
 export type SenderRuleType = "whitelist" | "auto_stage_marketing" | "note";
 export type ActionType =
@@ -145,7 +145,7 @@ export interface ActionBatchItemRecord {
   folder: string;
   uid: number;
   uidvalidity: number;
-  confidence: number;
+  confidence: number | null;
   tier: DecisionTier;
   category: string;
   reason: string;
@@ -187,8 +187,10 @@ export interface ActionBatchDetail extends ActionBatchRecord {
   uncertain_count: number;
   high_certainty_count: number;
   escalated_count: number;
+  unscored_count: number;
   replied_thread_count: number;
   primary_sender: string;
+  approval_revision: string;
   uidvalidity_verified: boolean;
   sent_sync_verified: boolean;
   sent_synced_at: string | null;

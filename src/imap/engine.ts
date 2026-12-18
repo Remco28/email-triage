@@ -611,6 +611,19 @@ export class ImapEngine implements ImapEngineInterface {
     uidValidity: number | null;
     stuckUids: Set<number>;
   }> {
+    const selectedPath =
+      client.mailbox && typeof client.mailbox === "object"
+        ? String(client.mailbox.path ?? "")
+        : "";
+    if (
+      selectedPath &&
+      selectedPath.trim().toLowerCase() === archiveFolder.trim().toLowerCase()
+    ) {
+      throw new Error(
+        `Refusing unsafe archive: source folder "${selectedPath}" is already the archive folder "${archiveFolder}".`
+      );
+    }
+
     const uidSeq = uids.join(",");
     const moveRes = await this.safeMove(client, session, uidSeq, archiveFolder);
     const stuckUids = new Set<number>();
@@ -628,15 +641,23 @@ export class ImapEngine implements ImapEngineInterface {
           { uid: confirmedSrcUids.join(",") },
           { uid: true }
         );
-        if (Array.isArray(stillPresent) && stillPresent.length > 0) {
+        if (stillPresent === false || !Array.isArray(stillPresent)) {
+          throw new Error(
+            `Gmail archive verification UID SEARCH failed in "${selectedPath || "source"}"; state uncertain.`
+          );
+        }
+        if (stillPresent.length > 0) {
           await this.safeDelete(client, session, stillPresent.join(","));
           const afterExpunge = await client.search(
             { uid: stillPresent.join(",") },
             { uid: true }
           );
-          if (Array.isArray(afterExpunge)) {
-            for (const u of afterExpunge) stuckUids.add(u);
+          if (afterExpunge === false || !Array.isArray(afterExpunge)) {
+            throw new Error(
+              `Gmail archive post-EXPUNGE UID SEARCH verification failed in "${selectedPath || "source"}"; state uncertain.`
+            );
           }
+          for (const u of afterExpunge) stuckUids.add(u);
         }
       }
     }
@@ -1547,12 +1568,21 @@ export class ImapEngine implements ImapEngineInterface {
   // ---------- Safe, Chunked, Persisted Execution (F03b, F04–F09, F12, F13) ----------
 
   async executeActionBatch(
-    batchOrId: string | ActionBatchDetail
+    batchOrId: string | ActionBatchDetail,
+    opts?: { expectedRevision?: string }
   ): Promise<ImapBatchExecutionResult> {
     const batchId = typeof batchOrId === "string" ? batchOrId : batchOrId.id;
     const preDetail = this.repo.getActionBatchDetail(batchId);
     if (!preDetail) {
       throw new Error(`Batch not found: ${batchId}`);
+    }
+    const expectedRevision =
+      opts?.expectedRevision ??
+      (typeof batchOrId === "object" ? batchOrId.approval_revision : undefined);
+    if (expectedRevision && preDetail.approval_revision !== expectedRevision) {
+      throw new ConflictError(
+        "Batch contents changed since you reviewed it. Refresh and review the updated batch before approving."
+      );
     }
     const account = this.requireAccount(preDetail.account_id);
 
@@ -1574,8 +1604,14 @@ export class ImapEngine implements ImapEngineInterface {
     let finalState = { fullyUndone: false, remainingExecuted: 0 };
     try {
       await this.enqueue(account.id, async (session) => {
-        // Reload authoritative batch detail AFTER claim (B3)
+        // Reload authoritative batch detail AFTER claim (B3) and re-verify approval_revision
         const batch = this.repo.getActionBatchDetail(batchId)!;
+        if (expectedRevision && batch.approval_revision !== expectedRevision) {
+          this.repo.releaseBatchClaim(batchId, "pending");
+          throw new ConflictError(
+            "Batch contents changed since you reviewed it. Refresh and review the updated batch before approving."
+          );
+        }
         const freshAccount = this.requireAccount(batch.account_id);
 
         // Whole-label rename / re-parent (e.g. "Nico" -> "Kids/Nico") via IMAP RENAME
@@ -2371,14 +2407,25 @@ export class ImapEngine implements ImapEngineInterface {
                     const allMail =
                       freshAccount.archive_folder ?? "[Gmail]/All Mail";
                     try {
-                      if (folder.toLowerCase() === target.toLowerCase()) {
+                      if (
+                        folder.toLowerCase() === allMail.toLowerCase() ||
+                        folder.toLowerCase() === target.toLowerCase()
+                      ) {
+                        // Already in All Mail (or target label folder): label is applied; do not
+                        // invoke safeArchive against All Mail (which would expunge All Mail!).
                         for (const it of validChunk) {
                           chunkResults.push({
                             folder,
                             uid: it.uid,
                             state: "executed",
-                            result_uid: null,
-                            result_uidvalidity: null,
+                            result_uid:
+                              folder.toLowerCase() === allMail.toLowerCase()
+                                ? it.uid
+                                : null,
+                            result_uidvalidity:
+                              folder.toLowerCase() === allMail.toLowerCase()
+                                ? liveUidValidity
+                                : null,
                             dest_folder: allMail,
                             had_target_label_before: Boolean(
                               hadBeforeMap.get(it.uid)
@@ -2718,6 +2765,7 @@ export class ImapEngine implements ImapEngineInterface {
     const errors: string[] = [];
 
     let finalState = { fullyUndone: false, remainingExecuted: 0 };
+    let handledExplicitFinalization = false;
     try {
       await this.enqueue(account.id, async (session) => {
         const batch = this.repo.getActionBatchDetail(batchId)!;
@@ -2725,6 +2773,7 @@ export class ImapEngine implements ImapEngineInterface {
 
         // Undo whole-label rename via reverse IMAP RENAME (target -> source)
         if (batch.action_type === "rename_label") {
+          handledExplicitFinalization = true;
           const sourceLabel = (batch.source_label || "").trim();
           const targetLabel = (batch.target_label || "").trim();
           const client = await this.ensureConnected(session, freshAccount);
@@ -2942,12 +2991,25 @@ export class ImapEngine implements ImapEngineInterface {
                     continue;
                   }
 
+                  const allowInPlaceGmailAllMailFallback =
+                    session.isGmail &&
+                    (batch.action_type === "label" ||
+                      (batch.action_type === "remove_label" &&
+                        it.original_folder.toLowerCase() !==
+                          (batch.target_label || "").trim().toLowerCase()) ||
+                      (batch.action_type === "relabel" &&
+                        it.original_folder.toLowerCase() !==
+                          (batch.source_label || it.original_folder)
+                            .trim()
+                            .toLowerCase()));
+
                   const uidToRestore = await this.resolveUndoTargetUid(
                     liveClient,
                     session,
                     it,
                     liveDestUv,
-                    batch.action_type === "label" && !session.isGmail
+                    batch.action_type === "label" && !session.isGmail,
+                    allowInPlaceGmailAllMailFallback
                   );
 
                   if (batch.action_type === "label") {
@@ -3222,19 +3284,42 @@ export class ImapEngine implements ImapEngineInterface {
                         "remove"
                       );
                     }
-                    // Restore to original folder via UID COPY from [Gmail]/All Mail
-                    await this.safeCopy(
-                      liveClient,
-                      String(uidToRestore),
-                      it.original_folder
-                    );
+                    // Restore to original folder via UID COPY from [Gmail]/All Mail (skip if original was already All Mail)
+                    if (
+                      it.original_folder.toLowerCase() !==
+                      sourceFolder.toLowerCase()
+                    ) {
+                      const copyRes = await this.safeCopy(
+                        liveClient,
+                        String(uidToRestore),
+                        it.original_folder
+                      );
+                      if (
+                        copyRes.uidMap &&
+                        copyRes.uidMap.size > 0 &&
+                        !copyRes.uidMap.has(uidToRestore)
+                      ) {
+                        throw new Error(
+                          `Undo COPY to "${it.original_folder}" omitted UID ${uidToRestore}.`
+                        );
+                      }
+                    }
                   } else {
-                    await this.safeMove(
+                    const moveRes = await this.safeMove(
                       liveClient,
                       session,
                       String(uidToRestore),
                       it.original_folder
                     );
+                    if (
+                      moveRes.uidMap &&
+                      moveRes.uidMap.size > 0 &&
+                      !moveRes.uidMap.has(uidToRestore)
+                    ) {
+                      throw new Error(
+                        `Undo MOVE to "${it.original_folder}" omitted UID ${uidToRestore}.`
+                      );
+                    }
                   }
 
                   restoredCount++;
@@ -3266,8 +3351,11 @@ export class ImapEngine implements ImapEngineInterface {
         }
       });
     } finally {
-      // Finalize undo status (only transitions to 'undone' if 0 executed items remain!)
-      finalState = this.repo.finalizeBatchUndo(batchId);
+      // Finalize undo status (only transitions to 'undone' if 0 executed items remain;
+      // folder-level rename_label finalizes explicitly inside its own branch).
+      if (!handledExplicitFinalization) {
+        finalState = this.repo.finalizeBatchUndo(batchId);
+      }
     }
 
     return {
@@ -3291,13 +3379,30 @@ export class ImapEngine implements ImapEngineInterface {
     session: AccountSession,
     it: ActionBatchItemView,
     liveDestUv: number,
-    requireExactCopyUid: boolean
+    requireExactCopyUid: boolean,
+    allowInPlaceGmailAllMailFallback = false
   ): Promise<number> {
     if (
       it.result_uid !== null &&
       it.result_uidvalidity !== null &&
       it.result_uidvalidity === liveDestUv
     ) {
+      if (!allowInPlaceGmailAllMailFallback) {
+        const present = await client.search(
+          { uid: String(it.result_uid) },
+          { uid: true }
+        );
+        if (present === false || !Array.isArray(present)) {
+          throw new Error(
+            `Could not verify presence of UID ${it.result_uid} in destination mailbox during undo.`
+          );
+        }
+        if (!present.includes(it.result_uid)) {
+          throw new Error(
+            `Message UID ${it.result_uid} no longer exists in destination mailbox (may have been permanently removed or moved by another client).`
+          );
+        }
+      }
       return it.result_uid;
     }
 

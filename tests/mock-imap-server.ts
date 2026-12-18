@@ -145,6 +145,7 @@ export class MockImapServer {
   public readonly capabilities: string[];
   public readonly rejectCommands = new Set<string>();
   public rejectNextMoveCount = 0;
+  public rejectNextSearchCount = 0;
   public totalMoveAttempts = 0;
   public totalConnectionsOpened = 0;
   public currentConnections = 0;
@@ -490,6 +491,11 @@ export class MockImapServer {
     }
 
     if (upper.startsWith("UID SEARCH ")) {
+      if (this.rejectNextSearchCount > 0) {
+        this.rejectNextSearchCount--;
+        send(`${tag} NO Mock transient SEARCH rejected`);
+        return;
+      }
       if (this.rejectCommands.has("SEARCH")) {
         send(`${tag} NO Mock SEARCH rejected`);
         return;

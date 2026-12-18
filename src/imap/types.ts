@@ -123,7 +123,8 @@ export interface ImapEngineInterface {
   }>;
 
   executeActionBatch(
-    batchId: string | ActionBatchDetail
+    batchId: string | ActionBatchDetail,
+    opts?: { expectedRevision?: string }
   ): Promise<ImapBatchExecutionResult>;
 
   undoActionBatch(

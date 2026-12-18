@@ -1006,13 +1006,28 @@ export async function startDaemon(opts?: DaemonOptions): Promise<RunningDaemon> 
         );
         if (req.method === "POST" && batchExecuteMatch) {
           const batchId = decodeURIComponent(batchExecuteMatch[1]!);
+          const body = (await req.json().catch(() => ({}))) as {
+            expected_revision?: string;
+          };
+          const expectedRevision =
+            typeof body?.expected_revision === "string"
+              ? body.expected_revision.trim()
+              : "";
+          if (!expectedRevision) {
+            return errorResponse(
+              "Missing expected_revision: refresh the Review UI so your approval is bound to the exact batch contents you reviewed.",
+              409
+            );
+          }
           const detail = repo.getActionBatchDetail(batchId);
           if (detail && deletingAccounts.has(detail.account_id)) {
             return errorResponse("Account is currently being removed.", 409);
           }
           // Disable request idle timeout for large chunked IMAP executions (B5)
           server.timeout(req, 0);
-          const result = await imap.executeActionBatch(batchId);
+          const result = await imap.executeActionBatch(batchId, {
+            expectedRevision,
+          });
           const updated = repo.getActionBatchDetail(batchId);
           broadcast("batch_executed", { batch_id: batchId, result });
           return jsonResponse({ ok: true, result, batch: updated });

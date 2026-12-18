@@ -1271,6 +1271,7 @@ describe("Safety Regressions: IMAP Capabilities, Faults, Concurrency, Gmail Undo
           await fetch(`${daemon.url}/api/batches/${staged.batch!.id}/execute`, {
             method: "POST",
             headers,
+            body: JSON.stringify({ expected_revision: staged.batch!.approval_revision }),
           })
         ).status
       ).toBe(409);
@@ -2641,6 +2642,300 @@ describe("Safety Regressions: Preview CSP, Sanitizer, Bounded Fetch, Vault & Ins
       } finally {
         await genSrv.stop();
       }
+    } finally {
+      await engine.closeAll();
+      await srv.stop();
+      db.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("Post-review P0 & P1 hardening: folder-rename cache invalidation, safeArchive All-Mail & SEARCH guards, Undo verification & rename-undo status, approval_revision binding, and honest action-bound confidence", async () => {
+    const tmpDir = makeTempDir("email-triage-p0p1-");
+    const db = openDatabase(join(tmpDir, "test.db"));
+    const repo = new TriageRepository(db);
+    const secrets = new MemorySecretStore();
+    const srv = new MockImapServer("u@gmail.com", "pw", {
+      capabilities: ["IMAP4rev1", "UIDPLUS", "MOVE", "SPECIAL-USE", "X-GM-EXT-1"],
+      createDefaultGmailFolders: true,
+    });
+    srv.ensureMailbox("Offers");
+    srv.addEmail("Offers", {
+      flags: [],
+      gmLabels: ["Offers"],
+      gmMsgid: "gm-offer-1",
+      from: "promo@shop.com",
+      to: ["u@gmail.com"],
+      subject: "Sneaker sale",
+      date: "Thu, 18 Dec 2026 08:00:00 +0000",
+      messageId: "<offer-1@shop.com>",
+      textBody: "50% off sneakers",
+    });
+    srv.addEmail("[Gmail]/All Mail", {
+      flags: [],
+      gmLabels: [],
+      gmMsgid: "gm-am-only-1",
+      from: "notes@example.com",
+      to: ["u@gmail.com"],
+      subject: "Already archived note",
+      date: "Thu, 18 Dec 2026 08:00:00 +0000",
+      messageId: "<am-1@example.com>",
+      textBody: "Important archived note",
+    });
+    srv.addEmail("INBOX", {
+      flags: [],
+      gmLabels: ["\\Inbox"],
+      gmMsgid: "gm-in-1",
+      from: "news@example.com",
+      to: ["u@gmail.com"],
+      subject: "Daily Digest 1",
+      date: "Thu, 18 Dec 2026 09:00:00 +0000",
+      messageId: "<in-1@example.com>",
+      textBody: "Digest 1",
+    });
+    srv.addEmail("INBOX", {
+      flags: [],
+      gmLabels: ["\\Inbox"],
+      gmMsgid: "gm-in-2",
+      from: "news@example.com",
+      to: ["u@gmail.com"],
+      subject: "Daily Digest 2",
+      date: "Thu, 18 Dec 2026 09:05:00 +0000",
+      messageId: "<in-2@example.com>",
+      textBody: "Digest 2",
+    });
+    await srv.start();
+
+    const engine = new ImapEngine(repo, secrets, {
+      rejectUnauthorized: false,
+      allowInsecureLocalTest: true,
+    });
+    const deps = { repo, imap: engine, decisions: new DecisionsRunner(repo, secrets) };
+
+    try {
+      const acct = repo.createAccount({
+        id: "acct-p0p1",
+        label: "P0P1Gmail",
+        provider_kind: "gmail",
+        username: "u@gmail.com",
+        imap_host: "127.0.0.1",
+        imap_port: srv.port,
+        use_tls: false,
+        auth_type: "app_password",
+        secret_ref: accountSecretKey("acct-p0p1"),
+        trash_folder: "[Gmail]/Trash",
+        sent_folder: "[Gmail]/Sent Mail",
+        archive_folder: "[Gmail]/All Mail",
+      });
+      await secrets.set(acct.secret_ref, "pw");
+      await engine.syncHeadersBatch(acct.id, "[Gmail]/Sent Mail");
+      await engine.syncHeadersBatch(acct.id, "Offers");
+      await engine.syncHeadersBatch(acct.id, "[Gmail]/All Mail");
+      await engine.syncHeadersBatch(acct.id, "INBOX");
+
+      // P0-A1: Rename Offers -> OldOffers, then recreate Offers with a sensitive message reusing UID 1!
+      const ren = (await invokeMcpTool(deps, "stage_label_rename", {
+        account_id: acct.id,
+        source_label: "Offers",
+        target_label: "OldOffers",
+      })) as { batch_id: string };
+      await engine.executeActionBatch(ren.batch_id);
+      // Old cached messages for Offers must be completely purged!
+      expect(repo.getMessage(acct.id, "Offers", 1)).toBeNull();
+
+      // Recreate Offers with an unrelated sensitive email (Verification code) at UID 1
+      srv.ensureMailbox("Offers");
+      srv.addEmail("Offers", {
+        flags: [],
+        gmLabels: ["Offers"],
+        gmMsgid: "gm-payroll-1",
+        from: "payroll@company.com",
+        to: ["u@gmail.com"],
+        subject: "Payroll Verification code 992104",
+        date: "Thu, 18 Dec 2026 10:00:00 +0000",
+        messageId: "<payroll-1@company.com>",
+        textBody: "Your verification code is 992104",
+      });
+      await engine.syncHeadersBatch(acct.id, "Offers");
+      const freshOffer = repo.getMessage(acct.id, "Offers", 1);
+      expect(freshOffer?.subject).toBe("Payroll Verification code 992104");
+      expect(freshOffer?.sender_address).toBe("payroll@company.com");
+      // Critical protection rule MUST now block trashing it!
+      const badStage = repo.stageActionBatch({
+        account_id: acct.id,
+        title: "Try trash recreated Offers",
+        action_type: "trash",
+        summary_reason: "Test protection",
+        folder: "Offers",
+        items: [{ uid: 1, confidence: 0.99, reason: "Promo" }],
+        require_sent_sync: true,
+      });
+      expect(badStage.staged_count).toBe(0);
+      expect(badStage.skipped_protected_count).toBe(1);
+
+      // P0-A3 (Half A): Failed rename_label Undo (because Offers already exists!) MUST keep status='executed', NOT 'undone'!
+      const failedRenameUndo = await engine.undoActionBatch(ren.batch_id);
+      expect(failedRenameUndo.restored_count).toBe(0);
+      expect(failedRenameUndo.failed_count).toBe(1);
+      expect(failedRenameUndo.remaining_executed_count).toBe(1);
+      expect(repo.getActionBatchDetail(ren.batch_id)?.status).toBe("executed");
+
+      // P0-A2 (Scenario A): label_and_archive on a message already in [Gmail]/All Mail MUST NOT delete it from All Mail!
+      const amCountBefore = srv.mailboxes.get("[Gmail]/All Mail")!.messages.length;
+      const amBatch = repo.stageActionBatch({
+        account_id: acct.id,
+        title: "Label+Archive already-in-All-Mail",
+        action_type: "label_and_archive",
+        target_label: "SavedNotes",
+        summary_reason: "Label archived msg",
+        folder: "[Gmail]/All Mail",
+        items: [{ uid: 1, confidence: 0.95, reason: "Label note" }],
+      });
+      const amExec = await engine.executeActionBatch(amBatch.batch!.id);
+      expect(amExec.executed_count).toBe(1);
+      expect(srv.mailboxes.get("[Gmail]/All Mail")!.messages.length).toBe(amCountBefore);
+      const amUndo = await engine.undoActionBatch(amBatch.batch!.id);
+      expect(amUndo.restored_count).toBe(1);
+      expect(srv.mailboxes.get("[Gmail]/All Mail")!.messages.length).toBe(amCountBefore);
+
+      // P0-A2 (Scenario B): Failed UID SEARCH verification inside safeArchive MUST mark uncertain, NOT executed!
+      const archBatch = repo.stageActionBatch({
+        account_id: acct.id,
+        title: "Archive with failed verify SEARCH",
+        action_type: "archive",
+        summary_reason: "Test failed verify",
+        folder: "INBOX",
+        items: [{ uid: 1, confidence: 0.95, reason: "Archive" }],
+      });
+      // Next UID SEARCH inside safeArchive fails -> must not report executed!
+      srv.rejectNextSearchCount = 1;
+      const archExec = await engine.executeActionBatch(archBatch.batch!.id);
+      expect(archExec.executed_count).toBe(0);
+      expect(archExec.uncertain_count).toBe(1);
+      // Reconcile via Undo so UID 1 is clean again
+      await engine.undoActionBatch(archBatch.batch!.id);
+
+      // P0-A3 (Half B): Trash UID 2, then permanently remove it from Trash -> Undo MUST fail (NOT claim restored)!
+      const trashB = repo.stageActionBatch({
+        account_id: acct.id,
+        title: "Trash then empty Trash",
+        action_type: "trash",
+        summary_reason: "Test missing undo target",
+        folder: "INBOX",
+        items: [{ uid: 2, confidence: 0.95, reason: "Digest" }],
+        require_sent_sync: true,
+      });
+      const trashExec = await engine.executeActionBatch(trashB.batch!.id);
+      expect(trashExec.executed_count).toBe(1);
+      // Simulate user emptying Trash in another client
+      srv.mailboxes.get("[Gmail]/Trash")!.messages = [];
+      const missingUndo = await engine.undoActionBatch(trashB.batch!.id);
+      expect(missingUndo.restored_count).toBe(0);
+      expect(missingUndo.failed_count).toBe(1);
+      expect(repo.getActionBatchDetail(trashB.batch!.id)?.status).toBe("executed");
+
+      // P1-B1: Approval bound to batch revision (rule add + remove changes revision -> stale revision rejected with ConflictError!)
+      srv.addEmail("INBOX", {
+        flags: [],
+        gmLabels: ["\\Inbox"],
+        gmMsgid: "gm-rev-3",
+        from: "rev@example.com",
+        to: ["u@gmail.com"],
+        subject: "Rev Test 1",
+        date: "Thu, 18 Dec 2026 11:00:00 +0000",
+        messageId: "<rev-1@example.com>",
+        textBody: "Body",
+      });
+      srv.addEmail("INBOX", {
+        flags: [],
+        gmLabels: ["\\Inbox"],
+        gmMsgid: "gm-rev-4",
+        from: "rev2@example.com",
+        to: ["u@gmail.com"],
+        subject: "Rev Test 2",
+        date: "Thu, 18 Dec 2026 11:05:00 +0000",
+        messageId: "<rev-2@example.com>",
+        textBody: "Body",
+      });
+      await engine.syncHeadersBatch(acct.id, "INBOX");
+      const revStage = repo.stageActionBatch({
+        account_id: acct.id,
+        title: "Revision binding test",
+        action_type: "trash",
+        summary_reason: "Test revision",
+        folder: "INBOX",
+        items: [
+          { uid: 3, confidence: 0.95, reason: "Test" },
+          { uid: 4, confidence: 0.95, reason: "Test" },
+        ],
+        require_sent_sync: true,
+      });
+      const rule = repo.addSenderRule({
+        account_id: acct.id,
+        pattern: "rev2@example.com",
+        rule_type: "whitelist",
+        note: "temp",
+        created_by: "agent",
+      });
+      const reviewedWhileExcluded = repo.getActionBatchDetail(revStage.batch!.id)!;
+      expect(reviewedWhileExcluded.active_count).toBe(1);
+      // Agent removes its whitelist rule -> auto-restores UID 4 -> revision MUST change!
+      repo.removeSenderRule(rule.id, { actor: "agent" });
+      const afterRestore = repo.getActionBatchDetail(revStage.batch!.id)!;
+      expect(afterRestore.active_count).toBe(2);
+      expect(afterRestore.approval_revision).not.toBe(
+        reviewedWhileExcluded.approval_revision
+      );
+      await expect(
+        engine.executeActionBatch(revStage.batch!.id, {
+          expectedRevision: reviewedWhileExcluded.approval_revision,
+        })
+      ).rejects.toThrow(/changed since you reviewed/i);
+      expect(repo.getActionBatchDetail(revStage.batch!.id)?.status).toBe("pending");
+      repo.markBatchDismissed(revStage.batch!.id);
+
+      // P1-B2: Honest confidence — unscored query defaults to Unscored (confidence: null), and Archive high_certainty is NOT matched or reused for Trash!
+      repo.updateMessageScore({
+        account_id: acct.id,
+        folder: "INBOX",
+        uid: 3,
+        score: 0.99,
+        tier: "tier1_decisions",
+        bucket: "high_certainty",
+        action_type: "archive",
+        reason: "High certainty archive",
+      });
+      // Querying high_certainty for TRASH must NOT select an ARCHIVE-scored message!
+      const wrongActionQuery = (await invokeMcpTool(deps, "stage_action_batch", {
+        account_id: acct.id,
+        title: "Trash high certainty",
+        action_type: "trash",
+        summary_reason: "Should skip archive-only score",
+        folder: "INBOX",
+        query: { decision_bucket: "high_certainty", limit: 10 },
+      })) as { batch_id: string | null; staged_count: number };
+      expect(wrongActionQuery.batch_id).toBeNull();
+      expect(wrongActionQuery.staged_count).toBe(0);
+
+      // Staging UID 3 (scored 0.99 for archive) and UID 4 (never scored) for Trash without default_confidence -> both Unscored (confidence: null) + conflict warning on UID 3!
+      const honestStage = (await invokeMcpTool(deps, "stage_action_batch", {
+        account_id: acct.id,
+        title: "Unscored & mismatched trash",
+        action_type: "trash",
+        summary_reason: "Check honest confidence",
+        folder: "INBOX",
+        uids: [3, 4],
+      })) as { batch_id: string; staged_count: number };
+      expect(honestStage.staged_count).toBe(2);
+      const honestDetail = repo.getActionBatchDetail(honestStage.batch_id)!;
+      expect(honestDetail.unscored_count).toBe(2);
+      const it3 = honestDetail.items.find((i) => i.uid === 3)!;
+      const it4 = honestDetail.items.find((i) => i.uid === 4)!;
+      expect(it3.confidence).toBeNull();
+      expect(it3.tier).toBe("unscored");
+      expect(it3.reason).toContain("Prior AI score was for archive, not trash");
+      expect(it4.confidence).toBeNull();
+      expect(it4.tier).toBe("unscored");
     } finally {
       await engine.closeAll();
       await srv.stop();
