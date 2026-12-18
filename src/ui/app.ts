@@ -150,6 +150,10 @@ interface HealthData {
   bandwidth_warn_bytes?: number;
   bandwidth_pause_bytes?: number;
   mcp_activity?: McpActivity[];
+  mcp_bridge?: {
+    command: string;
+    args_prefix: string[];
+  };
   platform: string;
   is_wsl: boolean;
   unlocked?: boolean;
@@ -432,10 +436,28 @@ function actionClass(type: BatchDetail["action_type"]): string {
   return "op-label";
 }
 
-function getMcpSnippets(daemonUrl: string): Record<
-  McpClientKey,
-  { label: string; hint: string; code: string }
-> {
+function getMcpSnippets(
+  daemonUrl: string,
+  bridge?: { command: string; args_prefix: string[] }
+): Record<McpClientKey, { label: string; hint: string; code: string }> {
+  const cmd = bridge?.command || "bun";
+  const prefix = bridge?.args_prefix?.length
+    ? bridge.args_prefix
+    : ["run", "email-triage-mcp"];
+  const argsFor = (client: string) => [
+    ...prefix,
+    "--connect",
+    daemonUrl,
+    "--client",
+    client,
+  ];
+  const shellQuote = (s: string) =>
+    /[\s"'\\]/.test(s) ? JSON.stringify(s) : s;
+  const claudeCmd = [cmd, ...argsFor("Claude Code")].map(shellQuote).join(" ");
+  const tomlArgs = argsFor("Codex CLI")
+    .map((a) => JSON.stringify(a))
+    .join(", ");
+
   return {
     t3: {
       label: "T3 Code",
@@ -444,15 +466,8 @@ function getMcpSnippets(daemonUrl: string): Record<
         {
           mcpServers: {
             "email-triage": {
-              command: "bun",
-              args: [
-                "run",
-                "email-triage-mcp",
-                "--connect",
-                daemonUrl,
-                "--client",
-                "T3 Code",
-              ],
+              command: cmd,
+              args: argsFor("T3 Code"),
             },
           },
         },
@@ -463,12 +478,12 @@ function getMcpSnippets(daemonUrl: string): Record<
     claude: {
       label: "Claude Code",
       hint: "Run once in your terminal to register the local stdio bridge:",
-      code: `claude mcp add email-triage -- email-triage-mcp --connect ${daemonUrl} --client "Claude Code"`,
+      code: `claude mcp add email-triage -- ${claudeCmd}`,
     },
     codex: {
       label: "Codex CLI",
       hint: "Add to ~/.codex/config.toml:",
-      code: `[mcp_servers.email_triage]\ncommand = "email-triage-mcp"\nargs = ["--connect", "${daemonUrl}", "--client", "Codex CLI"]`,
+      code: `[mcp_servers.email_triage]\ncommand = ${JSON.stringify(cmd)}\nargs = [${tomlArgs}]`,
     },
     antigravity: {
       label: "Antigravity CLI",
@@ -477,8 +492,8 @@ function getMcpSnippets(daemonUrl: string): Record<
         {
           mcpServers: {
             "email-triage": {
-              command: "email-triage-mcp",
-              args: ["--connect", daemonUrl, "--client", "Antigravity"],
+              command: cmd,
+              args: argsFor("Antigravity"),
             },
           },
         },
@@ -1434,7 +1449,7 @@ function renderQueueView(acct: AccountInfo | null): string {
 
 function renderMcpView(): string {
   const daemonUrl = state.health?.daemon_url ?? window.location.origin;
-  const snippets = getMcpSnippets(daemonUrl);
+  const snippets = getMcpSnippets(daemonUrl, state.health?.mcp_bridge);
   const active = snippets[state.mcpClient];
   const activity = state.health?.mcp_activity ?? [];
 

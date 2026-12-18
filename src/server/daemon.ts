@@ -572,6 +572,13 @@ export async function startDaemon(opts?: DaemonOptions): Promise<RunningDaemon> 
             bandwidth_warn_bytes: BANDWIDTH_WARN_BYTES,
             bandwidth_pause_bytes: BANDWIDTH_HARD_PAUSE_BYTES,
             mcp_activity: activity,
+            mcp_bridge: {
+              command: process.execPath,
+              args_prefix: [
+                "run",
+                join(PROJECT_ROOT, "src", "mcp", "stdio-bridge.ts"),
+              ],
+            },
             platform: process.platform,
             is_wsl: Boolean(process.env["WSL_DISTRO_NAME"]),
             unlocked: true,

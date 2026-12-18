@@ -127,6 +127,9 @@ export const MCP_TOOL_INPUT_SHAPES = {
     include_body: z.boolean().default(true),
     max_chars: z.number().int().min(100).max(2000).default(1500),
     ttl_minutes: z.number().int().min(1).max(2880).default(1440),
+    details: z
+      .enum(["non_high_certainty", "all"])
+      .default("non_high_certainty"),
     rubric: z.object({
       name: z.string().min(1),
       goal: z.string().min(1),

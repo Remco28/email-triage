@@ -229,8 +229,16 @@ export async function invokeMcpTool(
         summary: `Evaluated ${report.evaluated_count} msgs (${report.high_certainty_uids.length} high, ${report.escalate_tier2_uids.length} tier2, ${report.protected_uids.length} protected)`,
       });
       deps.onEvent?.("metrics_updated", { account_id: args.account_id });
+      const returnedResults =
+        args.details === "all"
+          ? report.results
+          : report.results.filter((r) => r.bucket !== "high_certainty");
       return {
         ...report,
+        results: returnedResults,
+        details_mode: args.details,
+        omitted_high_certainty_results_count:
+          report.results.length - returnedResults.length,
         body_fetch: fetchStats,
       };
     }

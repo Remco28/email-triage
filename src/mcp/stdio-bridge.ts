@@ -80,7 +80,7 @@ export const MCP_SERVER_INSTRUCTIONS = [
   "Recommended workflow (adapt freely to the scope and criteria the user specifies):",
   "1. Discover context: call `list_accounts` (and `list_folders` if working with custom labels) to see configured accounts, Sent sync status, and existing folders.",
   "2. Gate before syncing: run `imap_count_messages` with the user's folder/search criteria before downloading headers. If `exceeds_preflight_gate` is true, confirm scope with the user first.",
-  "3. Sync headers: use `sync_headers_batch` (header-only, no bodies). Before staging any `trash` batch, ensure the account's Sent folder has completed a full unfiltered header sync so replied conversations stay protected.",
+  "3. Sync headers: use `sync_headers_batch` (header-only, no bodies; returns `synced_uids` directly so targeted sweeps can feed straight into `evaluate_with_decisions`). Before staging any `trash` batch, ensure the account's Sent folder has completed a full unfiltered header sync so replied conversations stay protected.",
   "4. Explore locally (zero IMAP traffic): use `cluster_senders`, `list_cached_messages`, and `inspect_thread_history` to inspect senders and full conversation chains.",
   "5. Classify efficiently: for large or mixed sets, prefer `evaluate_with_decisions` (fast bulk verification locally via the daemon; always set `intended_action` and `act_on`, noting `noul` answers are \"yes\"/\"no\") instead of pulling hundreds of bodies into your context window. Use `fetch_ephemeral_snippets` sparingly for genuinely ambiguous messages, or with `warm_ui_only: true` to pre-load previews for the Review UI.",
   "6. Stage clearly: use `stage_action_batch` (`trash`, `archive`, `label`, `remove_label`, `relabel`, `label_and_archive`; max 1,000 items per batch) or `stage_label_rename` for whole-label renames/re-parenting (e.g. `Nico` -> `Kids/Nico`). On Gmail, `archive` and `label_and_archive` apply only to `INBOX` messages; use `label`, `remove_label`, `relabel`, or `stage_label_rename` for custom labels.",
@@ -157,7 +157,7 @@ export function createBridgedMcpServer(
     imap_count_messages:
       "Pre-flight Stage 1 count & scope gate using server-side IMAP SEARCH. Always call this before syncing headers; if exceeds_preflight_gate is true, pause and confirm scope/pagination with the user.",
     sync_headers_batch:
-      "Header-only Stage 2 sync (200-1000 messages per batch) capturing RFC 5322 + Gmail X-GM-THRID threading headers and List-Unsubscribe without downloading bodies. Sync Sent folder completely before staging Trash batches.",
+      "Header-only Stage 2 sync (200-1000 messages per batch) capturing RFC 5322 + Gmail X-GM-THRID threading headers and List-Unsubscribe without downloading bodies. Returns `synced_uids` directly for targeted sweeps. Sync Sent folder completely before staging Trash batches.",
     cluster_senders:
       "Group and rank senders by message count, total bytes, List-Unsubscribe presence, replied thread counts, and whitelist status.",
     list_cached_messages:
@@ -165,7 +165,7 @@ export function createBridgedMcpServer(
     inspect_thread_history:
       "Inspect the complete chronological conversation chain for a thread_key across Inbox and Sent so you never judge an email solely by its most recent message.",
     evaluate_with_decisions:
-      'Tier-1 bulk verification via Google Decisions API (gemini-decision-2) executed locally by the daemon. Declare `act_on` on gating questions to specify which answers support the action (for `noul` questions, answers are `"yes"`/`"no"`).',
+      'Tier-1 bulk verification via Google Decisions API (gemini-decision-2) executed locally by the daemon. Declare `act_on` on gating questions to specify which answers support the action (for `noul` questions, answers are `"yes"`/`"no"`). Defaults `details` to `"non_high_certainty"` (returning `high_certainty_uids` plus per-item `results[]` with `sender_address`/`subject` only for escalated/protected items; pass `details: "all"` to include every item).',
     fetch_ephemeral_snippets:
       "Fetch sanitized ephemeral previews into SQLite (strictly capped). Pass warm_ui_only: true when pre-loading previews for the Review UI without dumping snippet text into the agent's context window (saves ~99% tokens).",
     manage_sender_rule:

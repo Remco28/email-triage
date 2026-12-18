@@ -47,6 +47,7 @@ export interface ImapHeaderSyncResult {
   account_id: string;
   folder: string;
   fetched_count: number;
+  synced_uids: number[];
   next_cursor_uid: number | null;
   total_matching: number;
   uidvalidity: number;

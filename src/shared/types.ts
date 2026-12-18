@@ -295,6 +295,9 @@ export interface DecisionItemResult {
   uid: number;
   folder: string;
   thread_key: string;
+  sender_address?: string;
+  subject?: string;
+  sent_at?: string;
   has_user_reply: boolean;
   answers: Record<
     string,

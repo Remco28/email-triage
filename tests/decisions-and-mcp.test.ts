@@ -246,6 +246,7 @@ describe("Milestones 3 & 4: Decisions API Triage, Thread Protection & Live MCP S
   test("real MCP stdio client connects to stdio-bridge and drives the running daemon", async () => {
     const daemonDir = mkdtempSync(join(tmpdir(), "email-triage-mcp-daemon-"));
     const secrets = new MemorySecretStore();
+    await secrets.set(GEMINI_API_KEY_SECRET, "AIza-test-mcp-key");
     const daemon = await startDaemon({
       port: 0,
       dataDir: daemonDir,
@@ -308,10 +309,14 @@ describe("Milestones 3 & 4: Decisions API Triage, Thread Protection & Live MCP S
       )[0]!.text;
       expect(JSON.parse(countText).count).toBe(7);
 
-      await client.callTool({
+      const syncInboxCall = await client.callTool({
         name: "sync_headers_batch",
         arguments: { account_id: acct.id, folder: "INBOX", batch_size: 50 },
       });
+      const syncInboxPayload = JSON.parse(
+        (syncInboxCall.content as Array<{ type: string; text: string }>)[0]!.text
+      );
+      expect(syncInboxPayload.synced_uids).toEqual([1, 2, 3, 4, 5, 6, 7]);
       await client.callTool({
         name: "sync_headers_batch",
         arguments: {
@@ -320,6 +325,104 @@ describe("Milestones 3 & 4: Decisions API Triage, Thread Protection & Live MCP S
           batch_size: 50,
         },
       });
+
+      // Verify evaluate_with_decisions defaults to details="non_high_certainty" (omitting high_certainty rows
+      // while attaching sender_address/subject to escalated/protected items) and supports details="all"
+      const evalCompactCall = await client.callTool({
+        name: "evaluate_with_decisions",
+        arguments: {
+          account_id: acct.id,
+          folder: "INBOX",
+          uids: syncInboxPayload.synced_uids,
+          include_body: false,
+          rubric: {
+            name: "Promo sweep",
+            goal: "Identify pure promotional blasts",
+            intended_action: "trash",
+            high_certainty_threshold: 0.9,
+            questions: [
+              {
+                id: "is_pure_promo",
+                type: "noul",
+                instructions: "Is this a pure promotional blast?",
+                act_on: ["yes"],
+              },
+            ],
+          },
+        },
+      });
+      const evalCompact = JSON.parse(
+        (evalCompactCall.content as Array<{ type: string; text: string }>)[0]!.text
+      );
+      expect(evalCompact.details_mode).toBe("non_high_certainty");
+      expect(evalCompact.high_certainty_uids.length).toBeGreaterThan(0);
+      expect(evalCompact.omitted_high_certainty_results_count).toBe(
+        evalCompact.high_certainty_uids.length
+      );
+      expect(
+        evalCompact.results.every(
+          (r: { bucket: string }) => r.bucket !== "high_certainty"
+        )
+      ).toBe(true);
+      expect(evalCompact.results.length).toBeGreaterThan(0);
+      expect(typeof evalCompact.results[0].sender_address).toBe("string");
+      expect(typeof evalCompact.results[0].subject).toBe("string");
+
+      const evalAllCall = await client.callTool({
+        name: "evaluate_with_decisions",
+        arguments: {
+          account_id: acct.id,
+          folder: "INBOX",
+          uids: [1, 4],
+          include_body: false,
+          details: "all",
+          rubric: {
+            name: "Promo sweep all",
+            goal: "Identify pure promotional blasts",
+            intended_action: "trash",
+            high_certainty_threshold: 0.9,
+            questions: [
+              {
+                id: "is_pure_promo",
+                type: "noul",
+                instructions: "Is this a pure promotional blast?",
+                act_on: ["yes"],
+              },
+            ],
+          },
+        },
+      });
+      const evalAll = JSON.parse(
+        (evalAllCall.content as Array<{ type: string; text: string }>)[0]!.text
+      );
+      expect(evalAll.details_mode).toBe("all");
+      expect(evalAll.omitted_high_certainty_results_count).toBe(0);
+      expect(evalAll.results.length).toBe(2);
+
+      // Verify /api/health hides mcp_bridge when locked and serves resolved bridge command when unlocked
+      const lockedHealth = (await (
+        await fetch(`${daemon.url}/api/health`)
+      ).json()) as Record<string, unknown>;
+      expect(lockedHealth["mcp_bridge"]).toBeUndefined();
+      const unlockRes = (await (
+        await fetch(`${daemon.url}/api/auth/unlock`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            origin: daemon.url,
+          },
+          body: JSON.stringify({ code: daemon.uiUnlockCode }),
+        })
+      ).json()) as { session_token: string };
+      const unlockedHealth = (await (
+        await fetch(`${daemon.url}/api/health`, {
+          headers: { authorization: `Bearer ${unlockRes.session_token}` },
+        })
+      ).json()) as { mcp_bridge?: { command: string; args_prefix: string[] } };
+      expect(unlockedHealth.mcp_bridge?.command).toBe(process.execPath);
+      expect(unlockedHealth.mcp_bridge?.args_prefix[1]).toContain(
+        "stdio-bridge.ts"
+      );
 
       const stageCall = await client.callTool({
         name: "stage_action_batch",
