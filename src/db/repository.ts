@@ -1,17 +1,10 @@
 import type { Database } from "bun:sqlite";
-import { createHash, randomUUID } from "node:crypto";
-import {
-  collectProtectionReasons,
-  isDescendantLabel,
-  isReservedSystemLabel,
-} from "../shared/protection.ts";
+import { randomUUID } from "node:crypto";
+import { collectProtectionReasons } from "../shared/protection.ts";
 import {
   MAX_BATCH_STAGE_ITEMS,
   type AccountRecord,
   type ActionBatchDetail,
-  type ActionBatchItemRecord,
-  type ActionBatchItemView,
-  type ActionBatchRecord,
   type ActionBatchSummary,
   type ActionType,
   type AuthType,
@@ -31,66 +24,48 @@ import {
   type ThreadHistory,
   type TriageStatus,
 } from "../shared/types.ts";
+import {
+  finalizeBatchExecutionInDb,
+  finalizeBatchUndoInDb,
+  markBatchDismissedInDb,
+  reconcileInterruptedBatchesOnStartupInDb,
+  recordBatchItemResultsInDb,
+  recordUndoItemResultsInDb,
+  restoreAllExcludedInBatchInDb,
+  toggleBatchItemExcludedInDb,
+} from "./batches/lifecycle.ts";
+import {
+  renameCachedFolderStateInDb,
+  stageActionBatchInDb,
+  stageLabelRenameInDb,
+} from "./batches/staging.ts";
+import {
+  getActionBatchDetailInDb,
+  listActionBatchSummariesInDb,
+} from "./batches/views.ts";
+import {
+  hourWindowKey,
+  mapMessageRow,
+  matchesSenderPattern,
+  nowIso,
+  safeParseArray,
+  todayDateKey,
+} from "./helpers.ts";
+import {
+  computeThreadKey,
+  getThreadReplyMapInDb,
+  inspectThreadHistoryInDb,
+  normalizeSubjectForThread,
+  reconcileRfcThreadsInDb,
+} from "./threads.ts";
 
-function nowIso(): string {
-  return new Date().toISOString();
-}
-
-export function todayDateKey(date = new Date()): string {
-  return date.toISOString().slice(0, 10);
-}
-
-export function hourWindowKey(date = new Date()): string {
-  return date.toISOString().slice(0, 13); // YYYY-MM-DDTHH
-}
-
-export function normalizeSubjectForThread(subject: string): string {
-  return subject
-    .trim()
-    .replace(/^((re|fw|fwd|aw|sv)(\[\d+\])?:\s*)+/i, "")
-    .replace(/\s+/g, " ")
-    .toLowerCase();
-}
-
-export function computeThreadKey(input: {
-  gm_thrid?: string | null;
-  references?: string[];
-  in_reply_to?: string | null;
-  message_id?: string | null;
-  subject: string;
-}): string {
-  if (input.gm_thrid && input.gm_thrid.trim()) {
-    return `gm:${input.gm_thrid.trim()}`;
-  }
-  const refs = (input.references ?? []).map((r) => r.trim()).filter(Boolean);
-  if (refs.length > 0 && refs[0]) {
-    return `rfc:${refs[0]}`;
-  }
-  if (input.in_reply_to && input.in_reply_to.trim()) {
-    return `rfc:${input.in_reply_to.trim()}`;
-  }
-  if (input.message_id && input.message_id.trim()) {
-    return `rfc:${input.message_id.trim()}`;
-  }
-  return `subj:${normalizeSubjectForThread(input.subject) || "no-subject"}`;
-}
-
-export function matchesSenderPattern(
-  senderAddress: string,
-  pattern: string
-): boolean {
-  const addr = senderAddress.trim().toLowerCase();
-  const pat = pattern.trim().toLowerCase();
-  if (!pat) return false;
-  if (pat.startsWith("*@")) {
-    const domain = pat.slice(2);
-    return addr.endsWith(`@${domain}`);
-  }
-  if (pat.startsWith("@")) {
-    return addr.endsWith(pat);
-  }
-  return addr === pat;
-}
+export {
+  computeThreadKey,
+  hourWindowKey,
+  matchesSenderPattern,
+  normalizeSubjectForThread,
+  todayDateKey,
+};
 
 export class TriageRepository {
   constructor(public readonly db: Database) {}
@@ -586,124 +561,8 @@ export class TriageRepository {
     return messages.length;
   }
 
-  /**
-   * Transitive union-find thread reconciliation across Inbox and Sent for non-Gmail accounts.
-   * Handles arbitrary multi-hop chains regardless of sync order, and guards against duplicate
-   * Message-IDs overwriting unrelated threads (conservatively avoiding false splits/overwrites).
-   */
   reconcileRfcThreads(accountId: string): void {
-    const rows = this.db
-      .query(
-        `SELECT folder, uid, gm_thrid, thread_key, message_id, in_reply_to, references_json, subject
-         FROM messages WHERE account_id = ? AND gm_thrid IS NULL`
-      )
-      .all(accountId) as Array<{
-      folder: string;
-      uid: number;
-      gm_thrid: string | null;
-      thread_key: string;
-      message_id: string | null;
-      in_reply_to: string | null;
-      references_json: string;
-      subject: string;
-    }>;
-
-    if (rows.length === 0) return;
-
-    // Detect duplicate Message-IDs across distinct messages (same message_id in two different rows
-    // that don't share the same subject/date or are unrelated). If a message_id appears >1 time
-    // across distinct messages in the same folder, mark it ambiguous so we don't silently clobber.
-    const msgIdOccurrences = new Map<string, number>();
-    for (const r of rows) {
-      const mid = r.message_id?.trim();
-      if (mid) {
-        msgIdOccurrences.set(mid, (msgIdOccurrences.get(mid) ?? 0) + 1);
-      }
-    }
-
-    // Union-Find over string node IDs (RFC Message-IDs + row fallback IDs)
-    const parent = new Map<string, string>();
-    const find = (x: string): string => {
-      let cur = x;
-      while (parent.has(cur) && parent.get(cur) !== cur) {
-        const p = parent.get(cur)!;
-        const gp = parent.get(p) ?? p;
-        parent.set(cur, gp);
-        cur = p;
-      }
-      if (!parent.has(cur)) parent.set(cur, cur);
-      return cur;
-    };
-    const union = (a: string, b: string) => {
-      const ra = find(a);
-      const rb = find(b);
-      if (ra === rb) return;
-      // Deterministic root: lexicographically smaller RFC ID wins
-      if (ra < rb) parent.set(rb, ra);
-      else parent.set(ra, rb);
-    };
-
-    const rowNodes: Array<{
-      row: (typeof rows)[number];
-      node: string;
-      hasRfcId: boolean;
-    }> = [];
-
-    for (const r of rows) {
-      const mid = r.message_id?.trim() || null;
-      const inReply = r.in_reply_to?.trim() || null;
-      const refs = safeParseArray(r.references_json)
-        .map((x) => x.trim())
-        .filter(Boolean);
-
-      const ids: string[] = [];
-      if (mid) ids.push(mid);
-      if (inReply) ids.push(inReply);
-      for (const ref of refs) ids.push(ref);
-
-      if (ids.length === 0) {
-        rowNodes.push({
-          row: r,
-          node: `subj:${normalizeSubjectForThread(r.subject) || "no-subject"}`,
-          hasRfcId: false,
-        });
-        continue;
-      }
-
-      // Link all RFC IDs referenced by this message (conservative union: duplicate Message-IDs
-      // still stay connected to their references rather than silently overwriting a single Map entry).
-      const anchor = ids[0]!;
-      find(anchor);
-      for (let i = 1; i < ids.length; i++) {
-        union(anchor, ids[i]!);
-      }
-      rowNodes.push({ row: r, node: anchor, hasRfcId: true });
-    }
-
-    const updates: Array<{ folder: string; uid: number; thread_key: string }> =
-      [];
-    for (const entry of rowNodes) {
-      const newKey = entry.hasRfcId ? `rfc:${find(entry.node)}` : entry.node;
-      if (newKey !== entry.row.thread_key) {
-        updates.push({
-          folder: entry.row.folder,
-          uid: entry.row.uid,
-          thread_key: newKey,
-        });
-      }
-    }
-
-    if (updates.length > 0) {
-      const upd = this.db.query(
-        "UPDATE messages SET thread_key = ? WHERE account_id = ? AND folder = ? AND uid = ?"
-      );
-      const tx = this.db.transaction(() => {
-        for (const item of updates) {
-          upd.run(item.thread_key, accountId, item.folder, item.uid);
-        }
-      });
-      tx();
-    }
+    reconcileRfcThreadsInDb(this.db, accountId);
   }
 
   getMessage(
@@ -934,121 +793,18 @@ export class TriageRepository {
   }
 
   private mapMessage(r: Record<string, unknown>): MessageRecord {
-    return {
-      account_id: String(r["account_id"]),
-      folder: String(r["folder"]),
-      uid: Number(r["uid"]),
-      uidvalidity: Number(r["uidvalidity"]),
-      gm_thrid: (r["gm_thrid"] as string | null) ?? null,
-      gm_msgid: (r["gm_msgid"] as string | null) ?? null,
-      gm_labels: safeParseArray(String(r["gm_labels_json"] ?? "[]")),
-      thread_key: String(r["thread_key"]),
-      message_id: (r["message_id"] as string | null) ?? null,
-      in_reply_to: (r["in_reply_to"] as string | null) ?? null,
-      references: safeParseArray(String(r["references_json"] ?? "[]")),
-      is_from_self: Boolean(r["is_from_self"]),
-      sender_address: String(r["sender_address"]),
-      sender_domain: String(r["sender_domain"]),
-      to_addresses: safeParseArray(String(r["to_addresses_json"] ?? "[]")),
-      cc_addresses: safeParseArray(String(r["cc_addresses_json"] ?? "[]")),
-      subject: String(r["subject"]),
-      sent_at: String(r["sent_at"]),
-      size_bytes: Number(r["size_bytes"]),
-      flags: safeParseArray(String(r["flags_json"] ?? "[]")),
-      has_list_unsubscribe: Boolean(r["has_list_unsubscribe"]),
-      triage_status: String(r["triage_status"]) as TriageStatus,
-      decision_score:
-        r["decision_score"] !== null && r["decision_score"] !== undefined
-          ? Number(r["decision_score"])
-          : null,
-      decision_tier:
-        (r["decision_tier"] as DecisionTier | null) ?? null,
-      decision_bucket:
-        (r["decision_bucket"] as DecisionBucket | null) ?? null,
-      decision_action_type:
-        (r["decision_action_type"] as ActionType | null) ?? null,
-      decision_reason: (r["decision_reason"] as string | null) ?? null,
-      protected_reason: (r["protected_reason"] as string | null) ?? null,
-      staged_at: (r["staged_at"] as string | null) ?? null,
-      updated_at: String(r["updated_at"]),
-    };
+    return mapMessageRow(r);
   }
 
   // ---------- Thread History & Protection Analysis ----------
 
-  private isMessageFromSelfOrReply(
-    m: MessageRecord,
-    account: AccountRecord | null
-  ): { isSelf: boolean; isAnswered: boolean } {
-    const selfSet = new Set(
-      [
-        account?.username?.trim().toLowerCase(),
-        ...(account?.self_addresses ?? []).map((a) => a.toLowerCase()),
-      ].filter((x): x is string => Boolean(x))
-    );
-    const inSentFolder = account?.sent_folder
-      ? m.folder === account.sent_folder
-      : m.folder.toLowerCase().includes("sent");
-    const hasSentLabel = m.gm_labels.some(
-      (l) => l.toLowerCase() === "\\sent"
-    );
-    const isSelf =
-      m.is_from_self ||
-      inSentFolder ||
-      hasSentLabel ||
-      selfSet.has(m.sender_address.toLowerCase());
-    const isAnswered = m.flags.some((f) => f.toLowerCase() === "\\answered");
-    return { isSelf, isAnswered };
-  }
-
   inspectThreadHistory(accountId: string, threadKey: string): ThreadHistory {
-    const account = this.getAccount(accountId);
-    const rows = this.db
-      .query(
-        `SELECT * FROM messages WHERE account_id = ? AND thread_key = ? ORDER BY sent_at ASC, uid ASC`
-      )
-      .all(accountId, threadKey) as Array<Record<string, unknown>>;
-
-    const msgs = rows.map((r) => this.mapMessage(r));
-    const participants = new Set<string>();
-    const nonSelfSenders = new Set<string>();
-    let hasUserReply = false;
-
-    for (const m of msgs) {
-      participants.add(m.sender_address);
-      for (const to of m.to_addresses) participants.add(to);
-      const { isSelf, isAnswered } = this.isMessageFromSelfOrReply(m, account);
-      if (isSelf || isAnswered) {
-        hasUserReply = true;
-      }
-      if (!isSelf) {
-        nonSelfSenders.add(m.sender_address);
-      }
-    }
-
-    const hasMultiHumanExchange =
-      hasUserReply || (msgs.length > 1 && nonSelfSenders.size > 1);
-
-    return {
-      thread_key: threadKey,
-      message_count: msgs.length,
-      has_user_reply: hasUserReply,
-      has_multi_human_exchange: hasMultiHumanExchange,
-      participants: Array.from(participants),
-      chain: msgs.map((m) => {
-        const { isSelf } = this.isMessageFromSelfOrReply(m, account);
-        return {
-          uid: m.uid,
-          folder: m.folder,
-          sent_at: m.sent_at,
-          from: m.sender_address,
-          to: m.to_addresses,
-          subject: m.subject,
-          is_from_self: isSelf,
-          triage_status: m.triage_status,
-        };
-      }),
-    };
+    return inspectThreadHistoryInDb(
+      this.db,
+      this.getAccount(accountId),
+      accountId,
+      threadKey
+    );
   }
 
   getThreadReplyMap(
@@ -1058,47 +814,12 @@ export class TriageRepository {
     string,
     { hasUserReply: boolean; hasMultiHumanExchange: boolean; count: number }
   > {
-    const map = new Map<
-      string,
-      { hasUserReply: boolean; hasMultiHumanExchange: boolean; count: number }
-    >();
-    if (threadKeys.length === 0) return map;
-    const account = this.getAccount(accountId);
-    const unique = Array.from(new Set(threadKeys));
-    const placeholders = unique.map(() => "?").join(", ");
-    const rows = this.db
-      .query(
-        `SELECT * FROM messages WHERE account_id = ? AND thread_key IN (${placeholders})`
-      )
-      .all(accountId, ...unique) as Array<Record<string, unknown>>;
-
-    const grouped = new Map<string, MessageRecord[]>();
-    for (const r of rows) {
-      const m = this.mapMessage(r);
-      const list = grouped.get(m.thread_key) ?? [];
-      list.push(m);
-      grouped.set(m.thread_key, list);
-    }
-
-    for (const [tk, msgs] of grouped.entries()) {
-      let hasUserReply = false;
-      const nonSelfSenders = new Set<string>();
-      for (const m of msgs) {
-        const { isSelf, isAnswered } = this.isMessageFromSelfOrReply(
-          m,
-          account
-        );
-        if (isSelf || isAnswered) hasUserReply = true;
-        if (!isSelf) nonSelfSenders.add(m.sender_address);
-      }
-      map.set(tk, {
-        hasUserReply,
-        hasMultiHumanExchange:
-          hasUserReply || (msgs.length > 1 && nonSelfSenders.size > 1),
-        count: msgs.length,
-      });
-    }
-    return map;
+    return getThreadReplyMapInDb(
+      this.db,
+      this.getAccount(accountId),
+      accountId,
+      threadKeys
+    );
   }
 
   // ---------- Sender Clustering ----------
@@ -1576,7 +1297,7 @@ export class TriageRepository {
     tx();
   }
 
-  // ---------- Action Batches (Staging, Claims, Per-Chunk Execution, Undo) ----------
+  // ---------- Action Batches (Staging, Views, Claims, Execution & Undo) ----------
 
   stageActionBatch(input: {
     account_id: string;
@@ -1596,367 +1317,8 @@ export class TriageRepository {
       category?: string;
       reason: string;
     }>;
-  }): {
-    batch: ActionBatchDetail | null;
-    staged_count: number;
-    skipped_whitelisted_count: number;
-    skipped_replied_trash_count: number;
-    skipped_protected_count: number;
-    skipped_kept_count: number;
-    skipped_already_staged_count: number;
-    skipped_missing_count: number;
-  } {
-    if (input.action_type === "rename_label") {
-      throw new Error(
-        "Use stage_label_rename (stageLabelRename) to stage a whole-label rename."
-      );
-    }
-    if (input.items.length > MAX_BATCH_STAGE_ITEMS) {
-      throw new Error(
-        `Batch exceeds maximum chunk size (${MAX_BATCH_STAGE_ITEMS} items). Split into smaller review chunks.`
-      );
-    }
-
-    const account = this.getAccount(input.account_id);
-    if (!account) {
-      throw new Error(`Account not found: ${input.account_id}`);
-    }
-
-    const defaultFolder = input.folder ?? "INBOX";
-    let normalizedSourceLabel: string | null = input.source_label
-      ? input.source_label.trim()
-      : null;
-
-    // Validate target_label for label / remove_label / relabel / label_and_archive (F10)
-    if (
-      input.action_type === "label" ||
-      input.action_type === "remove_label" ||
-      input.action_type === "relabel" ||
-      input.action_type === "label_and_archive"
-    ) {
-      const label = (
-        input.target_label ??
-        (input.action_type === "remove_label" || input.action_type === "relabel"
-          ? ""
-          : "Triaged")
-      ).trim();
-      if (isReservedSystemLabel(label, account)) {
-        throw new Error(
-          `Forbidden target_label "${label}": cannot target INBOX, a system/special-use folder, or a malformed nested path as a label.`
-        );
-      }
-
-      if (input.action_type === "relabel") {
-        const effectiveSource = normalizedSourceLabel || defaultFolder.trim();
-        if (isReservedSystemLabel(effectiveSource, account)) {
-          throw new Error(
-            `Forbidden source_label "${effectiveSource}" for relabel: pass a custom source_label when relabeling from INBOX, or use label_and_archive to label and remove from INBOX.`
-          );
-        }
-        if (effectiveSource.toLowerCase() === label.toLowerCase()) {
-          throw new Error(
-            `source_label and target_label cannot be the same ("${label}").`
-          );
-        }
-        normalizedSourceLabel = effectiveSource;
-      }
-    }
-
-    if (input.action_type === "trash" && !account.trash_folder) {
-      throw new Error(
-        `Cannot stage a Trash batch for "${account.label}": no Trash folder was discovered on this IMAP server.`
-      );
-    }
-
-    // Require complete Sent-folder synchronization before staging destructive Trash (F03a)
-    if (input.action_type === "trash" && input.require_sent_sync) {
-      const sentStatus = this.getSentSyncStatus(input.account_id);
-      if (!sentStatus.verified) {
-        const folderHint = sentStatus.sentFolder ?? "[Gmail]/Sent Mail";
-        throw new Error(
-          `Cannot stage a Trash batch before the Sent folder ("${folderHint}") has completed a full unfiltered header sync. Sync "${folderHint}" first so replied conversations are protected.`
-        );
-      }
-    }
-
-    const batchId = randomUUID();
-    const createdAt = nowIso();
-
-    let stagedCount = 0;
-    let skippedWhitelisted = 0;
-    let skippedRepliedTrash = 0;
-    let skippedProtected = 0;
-    let skippedKept = 0;
-    let skippedAlreadyStaged = 0;
-    let skippedMissing = 0;
-
-    // Collect currently active staged/in-flight/uncertain items across open or interrupted batches (R2-06)
-    const activeRows = this.db
-      .query(
-        `SELECT bi.folder, bi.uid, bi.uidvalidity, bi.gm_msgid
-         FROM action_batch_items bi
-         JOIN action_batches b ON b.id = bi.batch_id
-         WHERE bi.account_id = ?
-           AND (
-             (b.status IN ('pending', 'executing') AND bi.excluded = 0 AND bi.execution_state IN ('pending', 'in_flight'))
-             OR (b.status IN ('executed', 'undoing') AND bi.execution_state IN ('in_flight', 'uncertain'))
-           )`
-      )
-      .all(input.account_id) as Array<{
-      folder: string;
-      uid: number;
-      uidvalidity: number;
-      gm_msgid: string | null;
-    }>;
-    const activeByUid = new Set(
-      activeRows.map((r) => `${r.folder}:${r.uidvalidity}:${r.uid}`)
-    );
-    const activeByGmId = new Set(
-      activeRows.map((r) => r.gm_msgid).filter((x): x is string => Boolean(x))
-    );
-
-    // Also collect user-kept gm_msgids (for Gmail cross-label Keep persistence)
-    const keptGmIds = new Set(
-      (
-        this.db
-          .query(
-            "SELECT gm_msgid FROM messages WHERE account_id = ? AND triage_status = 'kept' AND gm_msgid IS NOT NULL"
-          )
-          .all(input.account_id) as Array<{ gm_msgid: string }>
-      ).map((r) => r.gm_msgid)
-    );
-
-    // Deduplicate input items and load messages
-    const seenInput = new Set<string>();
-    const candidates: Array<{
-      item: (typeof input.items)[number];
-      msg: MessageRecord;
-    }> = [];
-
-    for (const item of input.items) {
-      const folder = item.folder ?? defaultFolder;
-      const key = `${folder}:${item.uid}`;
-      if (seenInput.has(key)) continue;
-      seenInput.add(key);
-
-      const msg = this.getMessage(input.account_id, folder, item.uid);
-      if (!msg) {
-        skippedMissing++;
-        continue;
-      }
-      candidates.push({ item, msg });
-    }
-
-    const replyMap = this.getThreadReplyMap(
-      input.account_id,
-      candidates.map((c) => c.msg.thread_key)
-    );
-
-    const toInsert: Array<{
-      msg: MessageRecord;
-      confidence: number | null;
-      tier: DecisionTier;
-      category: string;
-      reason: string;
-    }> = [];
-
-    for (const { item, msg } of candidates) {
-      // User-kept check (F20b)
-      if (
-        msg.triage_status === "kept" ||
-        (msg.gm_msgid && keptGmIds.has(msg.gm_msgid))
-      ) {
-        skippedKept++;
-        continue;
-      }
-
-      // Duplicate active staging check (F20b)
-      const uidKey = `${msg.folder}:${msg.uidvalidity}:${msg.uid}`;
-      if (
-        activeByUid.has(uidKey) ||
-        (msg.gm_msgid && activeByGmId.has(msg.gm_msgid))
-      ) {
-        skippedAlreadyStaged++;
-        continue;
-      }
-
-      const isWl = this.isSenderWhitelisted(input.account_id, msg.sender_address);
-      const threadInfo = replyMap.get(msg.thread_key);
-      const cachedBody = this.getEphemeralBody(
-        input.account_id,
-        msg.folder,
-        msg.uid,
-        msg.uidvalidity
-      );
-      const reasons = collectProtectionReasons({
-        msg,
-        thread: threadInfo
-          ? {
-              has_user_reply: threadInfo.hasUserReply,
-              has_multi_human_exchange: threadInfo.hasMultiHumanExchange,
-            }
-          : null,
-        snippet: cachedBody?.plain_snippet ?? null,
-        isWhitelisted: isWl,
-        actionType: input.action_type,
-      });
-
-      if (reasons.length > 0) {
-        if (isWl) {
-          skippedWhitelisted++;
-        } else if (
-          input.action_type === "trash" &&
-          reasons.some((r) => r.includes("user reply"))
-        ) {
-          skippedRepliedTrash++;
-        } else {
-          skippedProtected++;
-        }
-        continue;
-      }
-
-      // Provenance invariant (F16, R2-19, R3-01, P1-B2): Tier 1 status & score ONLY come from
-      // daemon-recorded Decisions evaluations with bucket='high_certainty', score >= 0.7, AND explicit
-      // matching intended_action. Unscored items stay honestly 'unscored' (confidence: null) rather than
-      // inheriting a synthetic percentage or a score recorded for a different action.
-      const hasExplicitConfidence =
-        typeof item.confidence === "number" &&
-        Number.isFinite(item.confidence) &&
-        item.confidence >= 0;
-      let effectiveTier: DecisionTier = hasExplicitConfidence
-        ? "tier2_agent"
-        : "unscored";
-      let effectiveConfidence: number | null = hasExplicitConfidence
-        ? Math.max(0, Math.min(1, item.confidence!))
-        : null;
-      let effectiveReason = item.reason;
-      const actionMatches = msg.decision_action_type === input.action_type;
-      if (
-        msg.decision_tier === "tier1_decisions" &&
-        msg.decision_bucket === "high_certainty" &&
-        msg.decision_score !== null &&
-        msg.decision_score >= 0.7 &&
-        actionMatches
-      ) {
-        effectiveTier = "tier1_decisions";
-        effectiveConfidence = Math.max(0, Math.min(1, msg.decision_score));
-        if (msg.decision_reason && !effectiveReason.includes(msg.decision_reason)) {
-          effectiveReason = `${effectiveReason} [${msg.decision_reason}]`;
-        }
-      } else if (item.tier === "rule" && msg.decision_tier === "rule") {
-        effectiveTier = "rule";
-      } else if (item.tier === "unscored") {
-        effectiveTier = "unscored";
-        effectiveConfidence = null;
-      }
-
-      if (msg.decision_bucket === "protect") {
-        effectiveReason = `[Decisions flagged KEEP] ${effectiveReason}`;
-      } else if (
-        msg.decision_action_type &&
-        !actionMatches &&
-        msg.decision_score !== null
-      ) {
-        effectiveReason = `[Prior AI score was for ${msg.decision_action_type}, not ${input.action_type}] ${effectiveReason}`;
-      }
-
-      activeByUid.add(uidKey);
-      if (msg.gm_msgid) activeByGmId.add(msg.gm_msgid);
-
-      toInsert.push({
-        msg,
-        confidence: effectiveConfidence,
-        tier: effectiveTier,
-        category: item.category ?? "",
-        reason: effectiveReason,
-      });
-    }
-
-    if (toInsert.length === 0) {
-      return {
-        batch: null,
-        staged_count: 0,
-        skipped_whitelisted_count: skippedWhitelisted,
-        skipped_replied_trash_count: skippedRepliedTrash,
-        skipped_protected_count: skippedProtected,
-        skipped_kept_count: skippedKept,
-        skipped_already_staged_count: skippedAlreadyStaged,
-        skipped_missing_count: skippedMissing,
-      };
-    }
-
-    const tx = this.db.transaction(() => {
-      this.db
-        .query(
-          `INSERT INTO action_batches (
-            id, account_id, title, action_type, source_label, target_label, summary_reason, status, created_by, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`
-        )
-        .run(
-          batchId,
-          input.account_id,
-          input.title,
-          input.action_type,
-          normalizedSourceLabel,
-          input.target_label ? input.target_label.trim() : null,
-          input.summary_reason,
-          input.created_by ?? "agent",
-          createdAt
-        );
-
-      const insItem = this.db.query(
-        `INSERT OR REPLACE INTO action_batch_items (
-          batch_id, account_id, folder, uid, uidvalidity, confidence, tier, category, reason,
-          excluded, execution_state, original_folder, message_id, gm_msgid
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'pending', ?, ?, ?)`
-      );
-      // IMPORTANT (F16): Never overwrite messages.decision_score / decision_tier / decision_bucket here!
-      const updMsg = this.db.query(
-        `UPDATE messages SET
-          triage_status = 'staged',
-          staged_at = ?,
-          updated_at = ?
-         WHERE account_id = ? AND folder = ? AND uid = ? AND uidvalidity = ?`
-      );
-
-      for (const row of toInsert) {
-        insItem.run(
-          batchId,
-          input.account_id,
-          row.msg.folder,
-          row.msg.uid,
-          row.msg.uidvalidity,
-          row.confidence === null ? -1 : row.confidence,
-          row.tier,
-          row.category,
-          row.reason,
-          row.msg.folder,
-          row.msg.message_id,
-          row.msg.gm_msgid
-        );
-        updMsg.run(
-          createdAt,
-          createdAt,
-          input.account_id,
-          row.msg.folder,
-          row.msg.uid,
-          row.msg.uidvalidity
-        );
-        stagedCount++;
-      }
-    });
-    tx();
-
-    return {
-      batch: this.getActionBatchDetail(batchId)!,
-      staged_count: stagedCount,
-      skipped_whitelisted_count: skippedWhitelisted,
-      skipped_replied_trash_count: skippedRepliedTrash,
-      skipped_protected_count: skippedProtected,
-      skipped_kept_count: skippedKept,
-      skipped_already_staged_count: skippedAlreadyStaged,
-      skipped_missing_count: skippedMissing,
-    };
+  }) {
+    return stageActionBatchInDb(this, input);
   }
 
   stageLabelRename(input: {
@@ -1967,80 +1329,7 @@ export class TriageRepository {
     summary_reason?: string;
     created_by?: "user" | "agent";
   }): ActionBatchDetail {
-    const account = this.getAccount(input.account_id);
-    if (!account) {
-      throw new Error(`Account not found: ${input.account_id}`);
-    }
-
-    const source = input.source_label.trim();
-    const target = input.target_label.trim();
-    if (isReservedSystemLabel(source, account)) {
-      throw new Error(
-        `Forbidden source_label "${source}": cannot rename INBOX, a system/special-use folder, or a malformed nested path.`
-      );
-    }
-    if (isReservedSystemLabel(target, account)) {
-      throw new Error(
-        `Forbidden target_label "${target}": cannot rename to INBOX, a system/special-use folder, or a malformed nested path.`
-      );
-    }
-    if (source.toLowerCase() === target.toLowerCase()) {
-      throw new Error(
-        `source_label and target_label must differ ("${source}").`
-      );
-    }
-    if (isDescendantLabel(target, source)) {
-      throw new Error(
-        `Cannot rename "${source}" into its own sub-label "${target}".`
-      );
-    }
-
-    // Prevent duplicate pending/executing rename for the same source or target label
-    const existing = this.db
-      .query(
-        `SELECT id, source_label, target_label FROM action_batches
-         WHERE account_id = ?
-           AND action_type = 'rename_label'
-           AND status IN ('pending', 'executing')
-           AND (LOWER(source_label) = LOWER(?) OR LOWER(target_label) = LOWER(?))`
-      )
-      .get(input.account_id, source, target) as {
-      id: string;
-      source_label: string;
-      target_label: string;
-    } | null;
-    if (existing) {
-      throw new Error(
-        `A pending label rename already targets "${existing.source_label}" -> "${existing.target_label}" (batch ${existing.id}). Approve or dismiss it first.`
-      );
-    }
-
-    const batchId = randomUUID();
-    const createdAt = nowIso();
-    const title =
-      input.title?.trim() || `Rename label "${source}" → "${target}"`;
-    const summaryReason =
-      input.summary_reason?.trim() ||
-      `Move/rename entire label "${source}" to "${target}" via server-side IMAP RENAME (instant & reversible with Undo).`;
-
-    this.db
-      .query(
-        `INSERT INTO action_batches (
-          id, account_id, title, action_type, source_label, target_label, summary_reason, status, created_by, created_at
-        ) VALUES (?, ?, ?, 'rename_label', ?, ?, ?, 'pending', ?, ?)`
-      )
-      .run(
-        batchId,
-        input.account_id,
-        title,
-        source,
-        target,
-        summaryReason,
-        input.created_by ?? "agent",
-        createdAt
-      );
-
-    return this.getActionBatchDetail(batchId)!;
+    return stageLabelRenameInDb(this, input);
   }
 
   renameCachedFolderState(
@@ -2048,266 +1337,14 @@ export class TriageRepository {
     oldFolder: string,
     newFolder: string
   ): void {
-    const escapeLike = (s: string) =>
-      s.replace(/\\/g, "\\\\").replace(/%/g, "\\%").replace(/_/g, "\\_");
-    const invalidateOne = (folderPath: string, skipPendingReason: string) => {
-      const descLike = `${escapeLike(folderPath)}/%`;
-      this.db
-        .query(
-          `DELETE FROM folder_state
-           WHERE account_id = ?
-             AND (LOWER(folder) = LOWER(?) OR LOWER(folder) LIKE LOWER(?) ESCAPE '\\')`
-        )
-        .run(accountId, folderPath, descLike);
-      this.db
-        .query(
-          `DELETE FROM messages
-           WHERE account_id = ?
-             AND (LOWER(folder) = LOWER(?) OR LOWER(folder) LIKE LOWER(?) ESCAPE '\\')`
-        )
-        .run(accountId, folderPath, descLike);
-      this.db
-        .query(
-          `DELETE FROM ephemeral_bodies
-           WHERE account_id = ?
-             AND (LOWER(folder) = LOWER(?) OR LOWER(folder) LIKE LOWER(?) ESCAPE '\\')`
-        )
-        .run(accountId, folderPath, descLike);
-      this.db
-        .query(
-          `UPDATE action_batch_items
-           SET execution_state = 'skipped',
-               last_error = ?
-           WHERE account_id = ?
-             AND execution_state = 'pending'
-             AND (LOWER(folder) = LOWER(?) OR LOWER(folder) LIKE LOWER(?) ESCAPE '\\')`
-        )
-        .run(skipPendingReason, accountId, folderPath, descLike);
-    };
-
-    const tx = this.db.transaction(() => {
-      invalidateOne(
-        oldFolder,
-        `Folder "${oldFolder}" was renamed to "${newFolder}" before execution`
-      );
-      invalidateOne(
-        newFolder,
-        `Folder "${newFolder}" was replaced by rename from "${oldFolder}" before execution`
-      );
-    });
-    tx();
+    renameCachedFolderStateInDb(this.db, accountId, oldFolder, newFolder);
   }
 
-  /**
-   * Lightweight batch list returning metadata, counts, and approval_revision WITHOUT
-   * loading per-item rows or cached HTML bodies (scales smoothly to 20,000+ staged messages).
-   */
   listActionBatchSummaries(
     accountId?: string | null,
     status?: BatchStatus
   ): ActionBatchSummary[] {
-    const where: string[] = [];
-    const params: Array<string> = [];
-    if (accountId) {
-      where.push("b.account_id = ?");
-      params.push(accountId);
-    }
-    if (status) {
-      where.push("b.status = ?");
-      params.push(status);
-    }
-    const clause = where.length ? `WHERE ${where.join(" AND ")}` : "";
-
-    const batchRows = this.db
-      .query(
-        `SELECT
-          b.*,
-          COUNT(bi.uid) AS total_count,
-          COALESCE(SUM(CASE WHEN bi.excluded = 0 THEN 1 ELSE 0 END), 0) AS active_count,
-          COALESCE(SUM(CASE WHEN bi.excluded = 1 THEN 1 ELSE 0 END), 0) AS excluded_count,
-          COALESCE(SUM(CASE WHEN bi.execution_state = 'executed' THEN 1 ELSE 0 END), 0) AS executed_count,
-          COALESCE(SUM(CASE WHEN bi.execution_state = 'failed' THEN 1 ELSE 0 END), 0) AS failed_count,
-          COALESCE(SUM(CASE WHEN bi.execution_state = 'skipped' THEN 1 ELSE 0 END), 0) AS skipped_count,
-          COALESCE(SUM(CASE WHEN bi.execution_state = 'uncertain' THEN 1 ELSE 0 END), 0) AS uncertain_count,
-          COALESCE(SUM(CASE WHEN bi.confidence < 0 OR bi.tier = 'unscored' THEN 1 ELSE 0 END), 0) AS unscored_count,
-          COALESCE(SUM(CASE WHEN bi.confidence >= 0.9 AND bi.tier = 'tier1_decisions' THEN 1 ELSE 0 END), 0) AS high_certainty_count
-        FROM action_batches b
-        LEFT JOIN action_batch_items bi ON bi.batch_id = b.id
-        ${clause}
-        GROUP BY b.id
-        ORDER BY b.created_at DESC`
-      )
-      .all(...params) as Array<Record<string, unknown>>;
-
-    if (batchRows.length === 0) return [];
-
-    // Pre-fetch per-account Sent sync status and folder UIDVALIDITY maps once
-    const sentStatusByAccount = new Map<
-      string,
-      ReturnType<TriageRepository["getSentSyncStatus"]>
-    >();
-    const folderUvByAccount = new Map<string, Map<string, number>>();
-    for (const r of batchRows) {
-      const aid = String(r["account_id"]);
-      if (!sentStatusByAccount.has(aid)) {
-        sentStatusByAccount.set(aid, this.getSentSyncStatus(aid));
-        folderUvByAccount.set(
-          aid,
-          new Map(
-            this.listFolderStates(aid).map((fs) => [fs.folder, fs.uidvalidity])
-          )
-        );
-      }
-    }
-
-    const batchIds = batchRows.map((r) => String(r["id"]));
-    const idPlaceholders = batchIds.map(() => "?").join(", ");
-
-    // Top sender + distinct sender count per batch in a single grouped query
-    const senderRows = this.db
-      .query(
-        `SELECT bi.batch_id, COALESCE(m.sender_address, 'unknown') AS sender_address, COUNT(*) AS cnt
-         FROM action_batch_items bi
-         LEFT JOIN messages m
-           ON m.account_id = bi.account_id AND m.folder = bi.folder AND m.uid = bi.uid AND m.uidvalidity = bi.uidvalidity
-         WHERE bi.batch_id IN (${idPlaceholders})
-         GROUP BY bi.batch_id, COALESCE(m.sender_address, 'unknown')
-         ORDER BY bi.batch_id, cnt DESC`
-      )
-      .all(...batchIds) as Array<{
-      batch_id: string;
-      sender_address: string;
-      cnt: number;
-    }>;
-    const sendersByBatch = new Map<
-      string,
-      Array<{ sender_address: string; cnt: number }>
-    >();
-    for (const sr of senderRows) {
-      const list = sendersByBatch.get(sr.batch_id) ?? [];
-      list.push({ sender_address: sr.sender_address, cnt: sr.cnt });
-      sendersByBatch.set(sr.batch_id, list);
-    }
-
-    // Check UIDVALIDITY per batch & compute approval_revision for pending batches cleanly
-    const uvMismatchRows = this.db
-      .query(
-        `SELECT DISTINCT bi.batch_id, bi.account_id, bi.folder, bi.uidvalidity
-         FROM action_batch_items bi
-         WHERE bi.batch_id IN (${idPlaceholders})`
-      )
-      .all(...batchIds) as Array<{
-      batch_id: string;
-      account_id: string;
-      folder: string;
-      uidvalidity: number;
-    }>;
-    const uvFailedBatches = new Set<string>();
-    for (const ur of uvMismatchRows) {
-      const liveUv = folderUvByAccount.get(ur.account_id)?.get(ur.folder);
-      if (liveUv !== undefined && liveUv !== ur.uidvalidity) {
-        uvFailedBatches.add(ur.batch_id);
-      }
-    }
-
-    // Active fingerprint rows ONLY for pending/executing batches (so historical executed batches do zero work)
-    const pendingIds = batchRows
-      .filter((r) => {
-        const st = String(r["status"]);
-        return st === "pending" || st === "executing";
-      })
-      .map((r) => String(r["id"]));
-    const activeItemsByBatch = new Map<string, string[]>();
-    if (pendingIds.length > 0) {
-      const pHolders = pendingIds.map(() => "?").join(", ");
-      const fpRows = this.db
-        .query(
-          `SELECT batch_id, folder, uidvalidity, uid
-           FROM action_batch_items
-           WHERE batch_id IN (${pHolders}) AND excluded = 0 AND execution_state = 'pending'`
-        )
-        .all(...pendingIds) as Array<{
-        batch_id: string;
-        folder: string;
-        uidvalidity: number;
-        uid: number;
-      }>;
-      for (const fr of fpRows) {
-        const arr = activeItemsByBatch.get(fr.batch_id) ?? [];
-        arr.push(`${fr.folder}:${fr.uidvalidity}:${fr.uid}`);
-        activeItemsByBatch.set(fr.batch_id, arr);
-      }
-    }
-
-    return batchRows.map((bRow) => {
-      const id = String(bRow["id"]);
-      const aid = String(bRow["account_id"]);
-      const actionType = String(bRow["action_type"]) as ActionType;
-      const sourceLabel = (bRow["source_label"] as string | null) ?? null;
-      const targetLabel = (bRow["target_label"] as string | null) ?? null;
-      const totalCount = Number(bRow["total_count"] ?? 0);
-      const highCertainty = Number(bRow["high_certainty_count"] ?? 0);
-      const unscoredCount = Number(bRow["unscored_count"] ?? 0);
-      const escalated = Math.max(0, totalCount - highCertainty - unscoredCount);
-
-      const senders = sendersByBatch.get(id) ?? [];
-      let primarySender =
-        actionType === "rename_label"
-          ? `${sourceLabel ?? "?"} → ${targetLabel ?? "?"}`
-          : "multiple senders";
-      if (senders.length === 1) {
-        primarySender = senders[0]!.sender_address;
-      } else if (senders.length > 1) {
-        primarySender = `${senders[0]!.sender_address} (+${senders.length - 1} more)`;
-      }
-
-      const activeFp = (activeItemsByBatch.get(id) ?? []).sort();
-      const approvalRevision = createHash("sha256")
-        .update(
-          JSON.stringify({
-            id,
-            action_type: actionType,
-            source_label: sourceLabel,
-            target_label: targetLabel,
-            active: activeFp,
-          })
-        )
-        .digest("hex")
-        .slice(0, 24);
-
-      const sentStatus = sentStatusByAccount.get(aid)!;
-
-      return {
-        id,
-        account_id: aid,
-        title: String(bRow["title"]),
-        action_type: actionType,
-        source_label: sourceLabel,
-        target_label: targetLabel,
-        summary_reason: String(bRow["summary_reason"]),
-        status: String(bRow["status"]) as BatchStatus,
-        created_by: String(bRow["created_by"]) as "user" | "agent",
-        created_at: String(bRow["created_at"]),
-        executed_at: (bRow["executed_at"] as string | null) ?? null,
-        undone_at: (bRow["undone_at"] as string | null) ?? null,
-        total_count: totalCount,
-        active_count: Number(bRow["active_count"] ?? 0),
-        excluded_count: Number(bRow["excluded_count"] ?? 0),
-        executed_count: Number(bRow["executed_count"] ?? 0),
-        failed_count: Number(bRow["failed_count"] ?? 0),
-        skipped_count: Number(bRow["skipped_count"] ?? 0),
-        uncertain_count: Number(bRow["uncertain_count"] ?? 0),
-        high_certainty_count: highCertainty,
-        escalated_count: escalated,
-        unscored_count: unscoredCount,
-        replied_thread_count: 0,
-        primary_sender: primarySender,
-        approval_revision: approvalRevision,
-        uidvalidity_verified: !uvFailedBatches.has(id),
-        sent_sync_verified: sentStatus.verified,
-        sent_synced_at: sentStatus.syncedAt,
-      };
-    });
+    return listActionBatchSummariesInDb(this, accountId, status);
   }
 
   listActionBatches(
@@ -2340,219 +1377,7 @@ export class TriageRepository {
     batchId: string,
     opts?: { includeBodies?: boolean }
   ): ActionBatchDetail | null {
-    const includeBodies = opts?.includeBodies ?? true;
-    const bRow = this.db
-      .query("SELECT * FROM action_batches WHERE id = ?")
-      .get(batchId) as Record<string, unknown> | null;
-    if (!bRow) return null;
-
-    const batch: ActionBatchRecord = {
-      id: String(bRow["id"]),
-      account_id: String(bRow["account_id"]),
-      title: String(bRow["title"]),
-      action_type: String(bRow["action_type"]) as ActionType,
-      source_label: (bRow["source_label"] as string | null) ?? null,
-      target_label: (bRow["target_label"] as string | null) ?? null,
-      summary_reason: String(bRow["summary_reason"]),
-      status: String(bRow["status"]) as BatchStatus,
-      created_by: String(bRow["created_by"]) as "user" | "agent",
-      created_at: String(bRow["created_at"]),
-      executed_at: (bRow["executed_at"] as string | null) ?? null,
-      undone_at: (bRow["undone_at"] as string | null) ?? null,
-    };
-
-    // UIDVALIDITY-guarded joins (F14) so reused UIDs never attach mismatched headers or bodies.
-    // When includeBodies=false, return only has_cached_body boolean + expires_at without transferring HTML!
-    const bodySelect = includeBodies
-      ? `eb.plain_snippet AS eb_plain_snippet,
-          eb.sanitized_html AS eb_sanitized_html,
-          eb.blocked_image_count AS eb_blocked_image_count,
-          eb.expires_at AS eb_expires_at`
-      : `CASE WHEN eb.uid IS NOT NULL THEN 1 ELSE 0 END AS eb_has_cached,
-          eb.expires_at AS eb_expires_at`;
-
-    const itemRows = this.db
-      .query(
-        `SELECT
-          bi.*,
-          m.subject AS m_subject,
-          m.sender_address AS m_sender_address,
-          m.sender_domain AS m_sender_domain,
-          m.sent_at AS m_sent_at,
-          m.size_bytes AS m_size_bytes,
-          m.thread_key AS m_thread_key,
-          ${bodySelect}
-        FROM action_batch_items bi
-        LEFT JOIN messages m
-          ON m.account_id = bi.account_id AND m.folder = bi.folder AND m.uid = bi.uid AND m.uidvalidity = bi.uidvalidity
-        LEFT JOIN ephemeral_bodies eb
-          ON eb.account_id = bi.account_id AND eb.folder = bi.folder AND eb.uid = bi.uid AND eb.uidvalidity = bi.uidvalidity AND eb.expires_at > ?
-        WHERE bi.batch_id = ?
-        ORDER BY bi.confidence ASC, m.sent_at DESC`
-      )
-      .all(nowIso(), batchId) as Array<Record<string, unknown>>;
-
-    const threadKeys = itemRows
-      .map((r) => String(r["m_thread_key"] ?? ""))
-      .filter(Boolean);
-    const replyMap = this.getThreadReplyMap(batch.account_id, threadKeys);
-
-    const folderStates = new Map(
-      this.listFolderStates(batch.account_id).map((fs) => [fs.folder, fs])
-    );
-    const sentStatus = this.getSentSyncStatus(batch.account_id);
-
-    let uidvalidityVerified = true;
-    let activeCount = 0;
-    let excludedCount = 0;
-    let executedCount = 0;
-    let failedCount = 0;
-    let skippedCount = 0;
-    let uncertainCount = 0;
-    let highCertainty = 0;
-    let escalated = 0;
-    let unscoredCount = 0;
-    let repliedCount = 0;
-    const senderCounts = new Map<string, number>();
-
-    const items: ActionBatchItemView[] = itemRows.map((r) => {
-      const folder = String(r["folder"]);
-      const uidvalidity = Number(r["uidvalidity"]);
-      const fs = folderStates.get(folder);
-      if (fs && fs.uidvalidity !== uidvalidity) {
-        uidvalidityVerified = false;
-      }
-
-      const excluded = Boolean(r["excluded"]);
-      const execState = String(
-        r["execution_state"]
-      ) as BatchItemExecutionState;
-      const rawConf = Number(r["confidence"]);
-      const tier = String(r["tier"]) as DecisionTier;
-      const confidence: number | null =
-        !Number.isFinite(rawConf) || rawConf < 0 || tier === "unscored"
-          ? null
-          : rawConf;
-      const threadKey = String(r["m_thread_key"] ?? "");
-      const threadInfo = replyMap.get(threadKey);
-      const hasUserReply = threadInfo?.hasUserReply ?? false;
-      const senderAddr = String(r["m_sender_address"] ?? "unknown");
-
-      if (excluded) excludedCount++;
-      else activeCount++;
-
-      if (execState === "executed") executedCount++;
-      else if (execState === "failed") failedCount++;
-      else if (execState === "skipped") skippedCount++;
-      else if (execState === "uncertain") uncertainCount++;
-
-      if (confidence === null || tier === "unscored") unscoredCount++;
-      else if (confidence >= 0.9 && tier === "tier1_decisions") highCertainty++;
-      else escalated++;
-
-      if (hasUserReply) repliedCount++;
-      senderCounts.set(senderAddr, (senderCounts.get(senderAddr) ?? 0) + 1);
-
-      const hasCached = includeBodies
-        ? r["eb_plain_snippet"] !== null && r["eb_plain_snippet"] !== undefined
-        : Boolean(r["eb_has_cached"]);
-
-      return {
-        batch_id: batchId,
-        account_id: batch.account_id,
-        folder,
-        uid: Number(r["uid"]),
-        uidvalidity,
-        confidence,
-        tier,
-        category: String(r["category"] ?? ""),
-        reason: String(r["reason"] ?? ""),
-        excluded,
-        execution_state: execState,
-        result_uid: r["result_uid"] !== null ? Number(r["result_uid"]) : null,
-        result_uidvalidity:
-          r["result_uidvalidity"] !== null &&
-          r["result_uidvalidity"] !== undefined
-            ? Number(r["result_uidvalidity"])
-            : null,
-        dest_folder: (r["dest_folder"] as string | null) ?? null,
-        original_folder: String(r["original_folder"]),
-        message_id: (r["message_id"] as string | null) ?? null,
-        gm_msgid: (r["gm_msgid"] as string | null) ?? null,
-        had_target_label_before: Boolean(r["had_target_label_before"]),
-        last_error: (r["last_error"] as string | null) ?? null,
-        subject: String(r["m_subject"] ?? "(Header unavailable)"),
-        sender_address: senderAddr,
-        sender_domain: String(r["m_sender_domain"] ?? ""),
-        sent_at: String(r["m_sent_at"] ?? ""),
-        size_bytes: Number(r["m_size_bytes"] ?? 0),
-        thread_key: threadKey,
-        has_user_reply: hasUserReply,
-        thread_message_count: threadInfo?.count ?? 1,
-        has_cached_body: hasCached,
-        ...(includeBodies && hasCached
-          ? {
-              plain_snippet: String(r["eb_plain_snippet"]),
-              sanitized_html: String(r["eb_sanitized_html"]),
-              blocked_image_count: Number(r["eb_blocked_image_count"] ?? 0),
-              expires_at: String(r["eb_expires_at"]),
-            }
-          : hasCached && r["eb_expires_at"]
-            ? { expires_at: String(r["eb_expires_at"]) }
-            : {}),
-      };
-    });
-
-    let primarySender =
-      batch.action_type === "rename_label"
-        ? `${batch.source_label ?? "?"} → ${batch.target_label ?? "?"}`
-        : "multiple senders";
-    if (senderCounts.size === 1) {
-      primarySender = Array.from(senderCounts.keys())[0]!;
-    } else if (senderCounts.size > 1) {
-      const sorted = Array.from(senderCounts.entries()).sort(
-        (a, b) => b[1] - a[1]
-      );
-      primarySender = `${sorted[0]![0]} (+${senderCounts.size - 1} more)`;
-    }
-
-    const activeFingerprint = items
-      .filter((it) => !it.excluded && it.execution_state === "pending")
-      .map((it) => `${it.folder}:${it.uidvalidity}:${it.uid}`)
-      .sort();
-    const approvalRevision = createHash("sha256")
-      .update(
-        JSON.stringify({
-          id: batch.id,
-          action_type: batch.action_type,
-          source_label: batch.source_label,
-          target_label: batch.target_label,
-          active: activeFingerprint,
-        })
-      )
-      .digest("hex")
-      .slice(0, 24);
-
-    return {
-      ...batch,
-      total_count: items.length,
-      active_count: activeCount,
-      excluded_count: excludedCount,
-      executed_count: executedCount,
-      failed_count: failedCount,
-      skipped_count: skippedCount,
-      uncertain_count: uncertainCount,
-      high_certainty_count: highCertainty,
-      escalated_count: escalated,
-      unscored_count: unscoredCount,
-      replied_thread_count: repliedCount,
-      primary_sender: primarySender,
-      approval_revision: approvalRevision,
-      uidvalidity_verified: uidvalidityVerified,
-      sent_sync_verified: sentStatus.verified,
-      sent_synced_at: sentStatus.syncedAt,
-      items,
-    };
+    return getActionBatchDetailInDb(this, batchId, opts);
   }
 
   claimBatchForExecution(batchId: string): boolean {
@@ -2608,158 +1433,11 @@ export class TriageRepository {
       last_error?: string | null;
     }>
   ): void {
-    if (itemResults.length === 0) return;
-    const ts = nowIso();
-    const updItem = this.db.query(
-      `UPDATE action_batch_items
-       SET execution_state = ?,
-           result_uid = COALESCE(?, result_uid),
-           result_uidvalidity = COALESCE(?, result_uidvalidity),
-           dest_folder = COALESCE(?, dest_folder),
-           had_target_label_before = COALESCE(?, had_target_label_before),
-           last_error = ?
-       WHERE batch_id = ? AND folder = ? AND uid = ?`
-    );
-    const updMsg = this.db.query(
-      `UPDATE messages
-       SET triage_status = 'executed', updated_at = ?
-       WHERE account_id = (SELECT account_id FROM action_batches WHERE id = ?)
-         AND folder = ? AND uid = ?`
-    );
-    const resetFailedMsg = this.db.query(
-      `UPDATE messages
-       SET triage_status = CASE WHEN decision_score IS NOT NULL THEN 'scored' ELSE 'unprocessed' END,
-           staged_at = NULL,
-           updated_at = ?
-       WHERE account_id = (SELECT account_id FROM action_batches WHERE id = ?)
-         AND folder = ? AND uid = ?
-         AND triage_status = 'staged'
-         AND NOT EXISTS (
-           SELECT 1 FROM action_batch_items bi2
-           JOIN action_batches b2 ON b2.id = bi2.batch_id
-           WHERE bi2.account_id = messages.account_id
-             AND bi2.folder = messages.folder
-             AND bi2.uid = messages.uid
-             AND (
-               (b2.status IN ('pending', 'executing') AND bi2.excluded = 0 AND bi2.execution_state IN ('pending', 'in_flight'))
-               OR (b2.status IN ('executed', 'undoing') AND bi2.execution_state IN ('in_flight', 'uncertain'))
-             )
-         )`
-    );
-
-    const tx = this.db.transaction(() => {
-      for (const r of itemResults) {
-        updItem.run(
-          r.state,
-          r.result_uid ?? null,
-          r.result_uidvalidity ?? null,
-          r.dest_folder ?? null,
-          r.had_target_label_before !== undefined
-            ? r.had_target_label_before
-              ? 1
-              : 0
-            : null,
-          r.last_error ?? null,
-          batchId,
-          r.folder,
-          r.uid
-        );
-        if (r.state === "executed") {
-          updMsg.run(ts, batchId, r.folder, r.uid);
-        } else if (r.state === "failed") {
-          resetFailedMsg.run(ts, batchId, r.folder, r.uid);
-        }
-      }
-    });
-    tx();
-  }
-
-  private resetStrandedFailedStagedMessages(ts: string, batchId?: string): number {
-    if (batchId) {
-      const res = this.db
-        .query(
-          `UPDATE messages
-           SET triage_status = CASE WHEN decision_score IS NOT NULL THEN 'scored' ELSE 'unprocessed' END,
-               staged_at = NULL,
-               updated_at = ?
-           WHERE account_id = (SELECT account_id FROM action_batches WHERE id = ?)
-             AND triage_status = 'staged'
-             AND EXISTS (
-               SELECT 1 FROM action_batch_items bi
-               WHERE bi.batch_id = ?
-                 AND bi.account_id = messages.account_id
-                 AND bi.folder = messages.folder
-                 AND bi.uid = messages.uid
-                 AND bi.execution_state = 'failed'
-             )
-             AND NOT EXISTS (
-               SELECT 1 FROM action_batch_items bi2
-               JOIN action_batches b2 ON b2.id = bi2.batch_id
-               WHERE bi2.account_id = messages.account_id
-                 AND bi2.folder = messages.folder
-                 AND bi2.uid = messages.uid
-                 AND (
-                   (b2.status IN ('pending', 'executing') AND bi2.excluded = 0 AND bi2.execution_state IN ('pending', 'in_flight'))
-                   OR (b2.status IN ('executed', 'undoing') AND bi2.execution_state IN ('in_flight', 'uncertain'))
-                 )
-             )`
-        )
-        .run(ts, batchId, batchId);
-      return Number(res.changes ?? 0);
-    }
-
-    const res = this.db
-      .query(
-        `UPDATE messages
-         SET triage_status = CASE WHEN decision_score IS NOT NULL THEN 'scored' ELSE 'unprocessed' END,
-             staged_at = NULL,
-             updated_at = ?
-         WHERE triage_status = 'staged'
-           AND EXISTS (
-             SELECT 1 FROM action_batch_items bi
-             JOIN action_batches b ON b.id = bi.batch_id
-             WHERE b.status = 'executed'
-               AND bi.account_id = messages.account_id
-               AND bi.folder = messages.folder
-               AND bi.uid = messages.uid
-               AND bi.execution_state = 'failed'
-           )
-           AND NOT EXISTS (
-             SELECT 1 FROM action_batch_items bi2
-             JOIN action_batches b2 ON b2.id = bi2.batch_id
-             WHERE bi2.account_id = messages.account_id
-               AND bi2.folder = messages.folder
-               AND bi2.uid = messages.uid
-               AND (
-                 (b2.status IN ('pending', 'executing') AND bi2.excluded = 0 AND bi2.execution_state IN ('pending', 'in_flight'))
-                 OR (b2.status IN ('executed', 'undoing') AND bi2.execution_state IN ('in_flight', 'uncertain'))
-               )
-           )`
-      )
-      .run(ts);
-    return Number(res.changes ?? 0);
+    recordBatchItemResultsInDb(this.db, batchId, itemResults);
   }
 
   finalizeBatchExecution(batchId: string): void {
-    const ts = nowIso();
-    const tx = this.db.transaction(() => {
-      // Mark any unattempted non-excluded pending items as failed so they are not stranded in an executed batch (R2-12c)
-      this.db
-        .query(
-          `UPDATE action_batch_items
-           SET execution_state = 'failed',
-               last_error = COALESCE(last_error, 'Not attempted after earlier chunk failure or interruption')
-           WHERE batch_id = ? AND excluded = 0 AND execution_state = 'pending'`
-        )
-        .run(batchId);
-      this.db
-        .query(
-          "UPDATE action_batches SET status = 'executed', executed_at = COALESCE(executed_at, ?) WHERE id = ?"
-        )
-        .run(ts, batchId);
-      this.resetStrandedFailedStagedMessages(ts, batchId);
-    });
-    tx();
+    finalizeBatchExecutionInDb(this.db, batchId);
   }
 
   recordUndoItemResults(
@@ -2771,133 +1449,18 @@ export class TriageRepository {
       last_error?: string | null;
     }>
   ): void {
-    if (results.length === 0) return;
-    const stmtRestored = this.db.query(
-      `UPDATE action_batch_items
-       SET execution_state = 'undone', last_error = NULL
-       WHERE batch_id = ? AND folder = ? AND uid = ?`
-    );
-    // R3-05b: Preserve 'uncertain' on failed Undo so uncertain reconciliation & duplicate staging guard stay intact!
-    const stmtFailed = this.db.query(
-      `UPDATE action_batch_items
-       SET execution_state = CASE WHEN execution_state = 'uncertain' THEN 'uncertain' ELSE 'executed' END,
-           last_error = ?
-       WHERE batch_id = ? AND folder = ? AND uid = ?`
-    );
-    const tx = this.db.transaction(() => {
-      for (const r of results) {
-        if (r.restored) {
-          stmtRestored.run(batchId, r.folder, r.uid);
-        } else {
-          stmtFailed.run(
-            r.last_error ?? "Undo failed",
-            batchId,
-            r.folder,
-            r.uid
-          );
-        }
-      }
-    });
-    tx();
+    recordUndoItemResultsInDb(this.db, batchId, results);
   }
 
   finalizeBatchUndo(batchId: string): {
     fullyUndone: boolean;
     remainingExecuted: number;
   } {
-    const row = this.db
-      .query(
-        `SELECT COUNT(*) AS cnt FROM action_batch_items
-         WHERE batch_id = ? AND execution_state IN ('executed', 'in_flight', 'uncertain')`
-      )
-      .get(batchId) as { cnt: number };
-    const remaining = row.cnt;
-    if (remaining === 0) {
-      this.db
-        .query(
-          "UPDATE action_batches SET status = 'undone', undone_at = ? WHERE id = ?"
-        )
-        .run(nowIso(), batchId);
-      return { fullyUndone: true, remainingExecuted: 0 };
-    }
-    // Keep batch in 'executed' so Undo stays retryable for remaining items! (F06)
-    this.db
-      .query("UPDATE action_batches SET status = 'executed' WHERE id = ?")
-      .run(batchId);
-    return { fullyUndone: false, remainingExecuted: remaining };
+    return finalizeBatchUndoInDb(this.db, batchId);
   }
 
-  /**
-   * Startup crash recovery: never blindly reset uncertain in-flight batches back to pending.
-   */
   reconcileInterruptedBatchesOnStartup(): number {
-    let reconciled = 0;
-    const stuck = this.db
-      .query(
-        "SELECT id, status, action_type FROM action_batches WHERE status IN ('executing', 'undoing')"
-      )
-      .all() as Array<{ id: string; status: BatchStatus; action_type: ActionType }>;
-
-    const tx = this.db.transaction(() => {
-      for (const b of stuck) {
-        reconciled++;
-        if (b.action_type === "rename_label") {
-          // Folder-level rename has 0 item rows; never falsely mark undone on crash during undo,
-          // and return interrupted execution to pending (re-execution verifies source exists before RENAME).
-          this.db
-            .query("UPDATE action_batches SET status = ? WHERE id = ?")
-            .run(b.status === "undoing" ? "executed" : "pending", b.id);
-          continue;
-        }
-        if (b.status === "undoing") {
-          // Any items already persisted as 'undone' stay 'undone'; remaining stay retryable
-          this.finalizeBatchUndo(b.id);
-          continue;
-        }
-        // Executing batch interrupted: mark any in_flight items as uncertain
-        this.db
-          .query(
-            `UPDATE action_batch_items
-             SET execution_state = 'uncertain',
-                 last_error = 'Interrupted during execution before confirmation; verify mailbox state'
-             WHERE batch_id = ? AND execution_state = 'in_flight'`
-          )
-          .run(b.id);
-
-        const touched = this.db
-          .query(
-            `SELECT COUNT(*) AS cnt FROM action_batch_items
-             WHERE batch_id = ? AND execution_state IN ('executed', 'uncertain', 'failed')`
-          )
-          .get(b.id) as { cnt: number };
-
-        if (touched.cnt > 0) {
-          this.db
-            .query(
-              `UPDATE action_batch_items
-               SET execution_state = 'failed',
-                   last_error = COALESCE(last_error, 'Not attempted before daemon shutdown/crash')
-               WHERE batch_id = ? AND excluded = 0 AND execution_state = 'pending'`
-            )
-            .run(b.id);
-          this.db
-            .query(
-              "UPDATE action_batches SET status = 'executed', executed_at = COALESCE(executed_at, ?) WHERE id = ?"
-            )
-            .run(nowIso(), b.id);
-        } else {
-          // Zero items were ever sent; safe to return to pending
-          this.db
-            .query("UPDATE action_batches SET status = 'pending' WHERE id = ?")
-            .run(b.id);
-        }
-      }
-      // Heal any messages still marked 'staged' after a cleanly failed execution
-      // (while leaving 'uncertain', 'in_flight', 'kept', 'whitelisted', and active batches untouched).
-      this.resetStrandedFailedStagedMessages(nowIso());
-    });
-    tx();
-    return reconciled;
+    return reconcileInterruptedBatchesOnStartupInDb(this.db);
   }
 
   toggleBatchItemExcluded(
@@ -2906,91 +1469,7 @@ export class TriageRepository {
     uid: number,
     excluded: boolean
   ): { ok: boolean; error?: string; conflict?: boolean } {
-    const batch = this.getActionBatchDetail(batchId);
-    if (!batch) return { ok: false, error: "Batch not found." };
-    if (batch.status !== "pending") {
-      return {
-        ok: false,
-        conflict: true,
-        error: `Cannot modify items while batch status is '${batch.status}'.`,
-      };
-    }
-
-    const item = batch.items.find(
-      (it) => it.folder === folder && it.uid === uid
-    );
-    if (!item || item.execution_state !== "pending") {
-      return {
-        ok: false,
-        error: "Batch item not found or no longer pending.",
-      };
-    }
-
-    // Block Restore on whitelisted senders or protected trash items (F03b)
-    if (!excluded) {
-      const msg = this.getMessage(batch.account_id, folder, uid);
-      if (msg) {
-        const isWl = this.isSenderWhitelisted(
-          batch.account_id,
-          msg.sender_address
-        );
-        const thread = this.inspectThreadHistory(
-          batch.account_id,
-          msg.thread_key
-        );
-        const reasons = collectProtectionReasons({
-          msg,
-          thread,
-          isWhitelisted: isWl,
-          actionType: batch.action_type,
-        });
-        if (reasons.length > 0) {
-          return {
-            ok: false,
-            conflict: true,
-            error: `Cannot restore protected message to batch: ${reasons.join("; ")}`,
-          };
-        }
-      }
-    }
-
-    const tx = this.db.transaction(() => {
-      const res = this.db
-        .query(
-          `UPDATE action_batch_items SET excluded = ?
-           WHERE batch_id = ? AND folder = ? AND uid = ? AND execution_state = 'pending'
-             AND batch_id IN (SELECT id FROM action_batches WHERE status = 'pending')`
-        )
-        .run(excluded ? 1 : 0, batchId, folder, uid);
-
-      if (res.changes > 0) {
-        // Persist user's Keep choice on messages table (F20b)
-        this.db
-          .query(
-            `UPDATE messages SET triage_status = ?, updated_at = ?
-             WHERE account_id = ? AND folder = ? AND uid = ? AND uidvalidity = ?`
-          )
-          .run(
-            excluded ? "kept" : "staged",
-            nowIso(),
-            batch.account_id,
-            folder,
-            uid,
-            item.uidvalidity
-          );
-      }
-      return res.changes > 0;
-    });
-
-    const changed = tx();
-    if (!changed) {
-      return {
-        ok: false,
-        conflict: true,
-        error: "Batch is no longer pending.",
-      };
-    }
-    return { ok: true };
+    return toggleBatchItemExcludedInDb(this, batchId, folder, uid, excluded);
   }
 
   restoreAllExcludedInBatch(batchId: string): {
@@ -3000,116 +1479,13 @@ export class TriageRepository {
     error?: string;
     conflict?: boolean;
   } {
-    const batch = this.getActionBatchDetail(batchId);
-    if (!batch) {
-      return {
-        ok: false,
-        restored_count: 0,
-        blocked_count: 0,
-        error: "Batch not found.",
-      };
-    }
-    if (batch.status !== "pending") {
-      return {
-        ok: false,
-        restored_count: 0,
-        blocked_count: 0,
-        conflict: true,
-        error: `Cannot modify items while batch status is '${batch.status}'.`,
-      };
-    }
-
-    const excludedItems = batch.items.filter(
-      (it) => it.execution_state === "pending" && it.excluded
-    );
-    if (excludedItems.length === 0) {
-      return { ok: true, restored_count: 0, blocked_count: 0 };
-    }
-
-    const updItem = this.db.query(
-      `UPDATE action_batch_items SET excluded = 0
-       WHERE batch_id = ? AND folder = ? AND uid = ? AND execution_state = 'pending'
-         AND batch_id IN (SELECT id FROM action_batches WHERE status = 'pending')`
-    );
-    const updMsg = this.db.query(
-      `UPDATE messages SET triage_status = 'staged', updated_at = ?
-       WHERE account_id = ? AND folder = ? AND uid = ? AND uidvalidity = ?`
-    );
-
-    let restored = 0;
-    let blocked = 0;
-    const ts = nowIso();
-    const tx = this.db.transaction(() => {
-      for (const item of excludedItems) {
-        const msg = this.getMessage(batch.account_id, item.folder, item.uid);
-        if (msg) {
-          const isWl = this.isSenderWhitelisted(
-            batch.account_id,
-            msg.sender_address
-          );
-          const thread = this.inspectThreadHistory(
-            batch.account_id,
-            msg.thread_key
-          );
-          const reasons = collectProtectionReasons({
-            msg,
-            thread,
-            isWhitelisted: isWl,
-            actionType: batch.action_type,
-          });
-          if (reasons.length > 0) {
-            blocked++;
-            continue;
-          }
-        }
-        const res = updItem.run(batchId, item.folder, item.uid);
-        if (res.changes > 0) {
-          restored++;
-          updMsg.run(ts, batch.account_id, item.folder, item.uid, item.uidvalidity);
-        }
-      }
-    });
-    tx();
-
-    return { ok: true, restored_count: restored, blocked_count: blocked };
+    return restoreAllExcludedInBatchInDb(this, batchId);
   }
 
   markBatchDismissed(batchId: string): boolean {
-    const batch = this.getActionBatchDetail(batchId);
-    if (!batch || batch.status !== "pending") return false;
-    const ts = nowIso();
-    const tx = this.db.transaction(() => {
-      const res = this.db
-        .query(
-          "UPDATE action_batches SET status = 'dismissed' WHERE id = ? AND status = 'pending'"
-        )
-        .run(batchId);
-      if (res.changes !== 1) return false;
-      // Reset messages that were 'staged' for this batch back to 'scored' or 'unprocessed'
-      // (preserving 'kept' and 'whitelisted' choices!)
-      this.db
-        .query(
-          `UPDATE messages
-           SET triage_status = CASE WHEN decision_score IS NOT NULL THEN 'scored' ELSE 'unprocessed' END,
-               staged_at = NULL,
-               updated_at = ?
-           WHERE account_id = ?
-             AND triage_status = 'staged'
-             AND EXISTS (
-               SELECT 1 FROM action_batch_items bi
-               WHERE bi.batch_id = ? AND bi.account_id = messages.account_id
-                 AND bi.folder = messages.folder AND bi.uid = messages.uid
-             )`
-        )
-        .run(ts, batch.account_id, batchId);
-      return true;
-    });
-    return tx();
+    return markBatchDismissedInDb(this, batchId);
   }
 
-  /**
-   * Backward-compatible helper (used by legacy callers if any).
-   */
   markBatchExecuted(
     batchId: string,
     itemResults: Array<{
@@ -3265,14 +1641,5 @@ export class TriageRepository {
       summary: String(r["summary"]),
       created_at: String(r["created_at"]),
     }));
-  }
-}
-
-function safeParseArray(json: string): string[] {
-  try {
-    const val = JSON.parse(json);
-    return Array.isArray(val) ? val.map(String) : [];
-  } catch {
-    return [];
   }
 }

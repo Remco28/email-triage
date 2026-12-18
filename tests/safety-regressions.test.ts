@@ -14,6 +14,7 @@ import { openDatabase } from "../src/db/schema.ts";
 import { DecisionsRunner } from "../src/decisions/client.ts";
 import { ImapEngine } from "../src/imap/engine.ts";
 import { sanitizeHtmlForPreview } from "../src/imap/sanitizer.ts";
+import { MCP_TOOL_INPUT_SHAPES, MCP_TOOL_NAMES } from "../src/mcp/schemas.ts";
 import { invokeMcpTool } from "../src/mcp/tools.ts";
 import {
   EncryptedVaultStore,
@@ -1769,12 +1770,18 @@ describe("Safety Regressions: Preview CSP, Sanitizer, Bounded Fetch, Vault & Ins
         "undone"
       );
 
-      // R3-01: stdio-bridge schema advertises `intended_action`, and rubric without `intended_action` cannot earn Tier 1
+      // R3-01: stdio-bridge shares MCP_TOOL_INPUT_SHAPES (advertising `intended_action`), and rubric without `intended_action` cannot earn Tier 1
       const bridgeSource = readFileSync(
         join(import.meta.dir, "..", "src", "mcp", "stdio-bridge.ts"),
         "utf8"
       );
-      expect(bridgeSource).toContain("intended_action:");
+      expect(bridgeSource).toContain("MCP_TOOL_INPUT_SHAPES");
+      expect(Object.keys(MCP_TOOL_INPUT_SHAPES).sort()).toEqual(
+        [...MCP_TOOL_NAMES].sort()
+      );
+      expect(
+        "intended_action" in MCP_TOOL_INPUT_SHAPES.evaluate_with_decisions.rubric.shape
+      ).toBe(true);
       await decRunner.evaluateBatch({
         account_id: acct.id,
         folder: "INBOX",

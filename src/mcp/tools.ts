@@ -1,16 +1,22 @@
-import { z } from "zod";
 import type { TriageRepository } from "../db/repository.ts";
 import type { DecisionsRunner } from "../decisions/client.ts";
 import type { ImapEngineInterface } from "../imap/types.ts";
-import {
-  MAX_BATCH_STAGE_ITEMS,
-  type ActionType,
-  type DecisionRubric,
-  type DecisionTier,
-  type SearchCriteria,
-  type SenderRuleType,
-  type TriageStatus,
+import type {
+  ActionType,
+  DecisionRubric,
+  DecisionTier,
+  SearchCriteria,
+  SenderRuleType,
+  TriageStatus,
 } from "../shared/types.ts";
+import {
+  MCP_TOOL_NAMES,
+  MCP_TOOL_SCHEMAS,
+  SearchCriteriaSchema,
+  type McpToolName,
+} from "./schemas.ts";
+
+export { MCP_TOOL_NAMES, SearchCriteriaSchema, type McpToolName };
 
 export interface McpServiceDeps {
   repo: TriageRepository;
@@ -18,39 +24,6 @@ export interface McpServiceDeps {
   decisions: DecisionsRunner;
   onEvent?: (event: string, payload: unknown) => void;
 }
-
-export const SearchCriteriaSchema = z
-  .object({
-    from: z.string().optional(),
-    to: z.string().optional(),
-    subject: z.string().optional(),
-    text: z.string().optional(),
-    since: z.string().optional(),
-    before: z.string().optional(),
-    unseen: z.boolean().optional(),
-    larger_bytes: z.number().int().positive().optional(),
-    gmail_raw: z.string().optional(),
-  })
-  .optional();
-
-export const MCP_TOOL_NAMES = [
-  "list_accounts",
-  "list_folders",
-  "imap_count_messages",
-  "sync_headers_batch",
-  "cluster_senders",
-  "list_cached_messages",
-  "inspect_thread_history",
-  "evaluate_with_decisions",
-  "fetch_ephemeral_snippets",
-  "manage_sender_rule",
-  "stage_action_batch",
-  "stage_label_rename",
-  "get_staged_batches",
-  "purge_ephemeral_cache",
-] as const;
-
-export type McpToolName = (typeof MCP_TOOL_NAMES)[number];
 
 /**
  * Executes a named MCP tool directly against the daemon services.
@@ -92,10 +65,7 @@ export async function invokeMcpTool(
     }
 
     case "list_folders": {
-      const schema = z.object({
-        account_id: z.string().min(1),
-      });
-      const args = schema.parse(rawArgs);
+      const args = MCP_TOOL_SCHEMAS.list_folders.parse(rawArgs);
       const res = await deps.imap.listFolders(args.account_id);
       deps.repo.logMcpActivity({
         client_name: clientName,
@@ -108,12 +78,7 @@ export async function invokeMcpTool(
     }
 
     case "imap_count_messages": {
-      const schema = z.object({
-        account_id: z.string().min(1),
-        folder: z.string().default("INBOX"),
-        search_criteria: SearchCriteriaSchema,
-      });
-      const args = schema.parse(rawArgs);
+      const args = MCP_TOOL_SCHEMAS.imap_count_messages.parse(rawArgs);
       const res = await deps.imap.countMessages(
         args.account_id,
         args.folder,
@@ -130,14 +95,7 @@ export async function invokeMcpTool(
     }
 
     case "sync_headers_batch": {
-      const schema = z.object({
-        account_id: z.string().min(1),
-        folder: z.string().default("INBOX"),
-        batch_size: z.number().int().min(1).max(1000).default(500),
-        cursor_uid: z.number().int().nonnegative().nullable().optional(),
-        search_criteria: SearchCriteriaSchema,
-      });
-      const args = schema.parse(rawArgs);
+      const args = MCP_TOOL_SCHEMAS.sync_headers_batch.parse(rawArgs);
       const res = await deps.imap.syncHeadersBatch(args.account_id, args.folder, {
         batch_size: args.batch_size,
         cursor_uid: args.cursor_uid ?? null,
@@ -154,24 +112,7 @@ export async function invokeMcpTool(
     }
 
     case "cluster_senders": {
-      const schema = z.object({
-        account_id: z.string().min(1),
-        folder: z.string().default("INBOX"),
-        min_count: z.number().int().min(1).default(1),
-        status_filter: z
-          .enum([
-            "unprocessed",
-            "clustered",
-            "scored",
-            "staged",
-            "whitelisted",
-            "kept",
-            "executed",
-          ])
-          .optional(),
-        limit: z.number().int().min(1).max(500).default(100),
-      });
-      const args = schema.parse(rawArgs);
+      const args = MCP_TOOL_SCHEMAS.cluster_senders.parse(rawArgs);
       const clusters = deps.repo.clusterSenders(args.account_id, {
         folder: args.folder,
         min_count: args.min_count,
@@ -189,27 +130,7 @@ export async function invokeMcpTool(
     }
 
     case "list_cached_messages": {
-      const schema = z.object({
-        account_id: z.string().min(1),
-        folder: z.string().default("INBOX"),
-        sender: z.string().optional(),
-        sender_domain: z.string().optional(),
-        subject_contains: z.string().optional(),
-        status_filter: z
-          .enum([
-            "unprocessed",
-            "clustered",
-            "scored",
-            "staged",
-            "whitelisted",
-            "kept",
-            "executed",
-          ])
-          .optional(),
-        limit: z.number().int().min(1).max(500).default(200),
-        offset: z.number().int().min(0).default(0),
-      });
-      const args = schema.parse(rawArgs);
+      const args = MCP_TOOL_SCHEMAS.list_cached_messages.parse(rawArgs);
       const filterOpts = {
         folder: args.folder,
         sender: args.sender,
@@ -255,11 +176,7 @@ export async function invokeMcpTool(
     }
 
     case "inspect_thread_history": {
-      const schema = z.object({
-        account_id: z.string().min(1),
-        thread_key: z.string().min(1),
-      });
-      const args = schema.parse(rawArgs);
+      const args = MCP_TOOL_SCHEMAS.inspect_thread_history.parse(rawArgs);
       const history = deps.repo.inspectThreadHistory(
         args.account_id,
         args.thread_key
@@ -275,40 +192,7 @@ export async function invokeMcpTool(
     }
 
     case "evaluate_with_decisions": {
-      const schema = z.object({
-        account_id: z.string().min(1),
-        folder: z.string().default("INBOX"),
-        uids: z.array(z.number().int().positive()).min(1).max(500),
-        include_body: z.boolean().default(true),
-        max_chars: z.number().int().min(100).max(2000).default(1500),
-        ttl_minutes: z.number().int().min(1).max(2880).default(1440),
-        rubric: z.object({
-          name: z.string().min(1),
-          goal: z.string().min(1),
-          intended_action: z
-            .enum(["trash", "archive", "label", "remove_label", "relabel", "label_and_archive"])
-            .optional(),
-          high_certainty_threshold: z.number().min(0.7).max(1).optional(),
-          low_certainty_threshold: z.number().min(0).max(0.95).optional(),
-          questions: z
-            .array(
-              z.object({
-                id: z.string().min(1),
-                type: z.enum(["noul", "score", "choice"]),
-                instructions: z.string().min(1),
-                criteria: z
-                  .union([
-                    z.array(z.string()),
-                    z.record(z.string(), z.string()),
-                  ])
-                  .optional(),
-                act_on: z.array(z.string().min(1)).optional(),
-              })
-            )
-            .min(1),
-        }),
-      });
-      const args = schema.parse(rawArgs);
+      const args = MCP_TOOL_SCHEMAS.evaluate_with_decisions.parse(rawArgs);
 
       let fetchStats = {
         bytes_downloaded: 0,
@@ -352,15 +236,7 @@ export async function invokeMcpTool(
     }
 
     case "fetch_ephemeral_snippets": {
-      const schema = z.object({
-        account_id: z.string().min(1),
-        folder: z.string().default("INBOX"),
-        uids: z.array(z.number().int().positive()).min(1).max(100),
-        max_chars: z.number().int().min(100).max(2000).default(1500),
-        ttl_minutes: z.number().int().min(1).max(2880).default(1440),
-        warm_ui_only: z.boolean().default(false),
-      });
-      const args = schema.parse(rawArgs);
+      const args = MCP_TOOL_SCHEMAS.fetch_ephemeral_snippets.parse(rawArgs);
       const res = await deps.imap.fetchEphemeralSnippets(
         args.account_id,
         args.folder,
@@ -403,17 +279,7 @@ export async function invokeMcpTool(
     }
 
     case "manage_sender_rule": {
-      const schema = z.object({
-        action: z.enum(["add", "remove", "list"]),
-        account_id: z.string().nullable().optional(),
-        rule_id: z.number().int().positive().optional(),
-        pattern: z.string().optional(),
-        rule_type: z
-          .enum(["whitelist", "auto_stage_marketing", "note"])
-          .default("whitelist"),
-        note: z.string().optional(),
-      });
-      const args = schema.parse(rawArgs);
+      const args = MCP_TOOL_SCHEMAS.manage_sender_rule.parse(rawArgs);
       if (args.action === "list") {
         const rules = deps.repo.listSenderRules(args.account_id);
         deps.repo.logMcpActivity({
@@ -476,54 +342,7 @@ export async function invokeMcpTool(
     }
 
     case "stage_action_batch": {
-      const schema = z.object({
-        account_id: z.string().min(1),
-        title: z.string().min(1),
-        action_type: z
-          .enum(["trash", "archive", "label", "remove_label", "relabel", "label_and_archive"])
-          .default("trash"),
-        source_label: z.string().nullable().optional(),
-        target_label: z.string().nullable().optional(),
-        summary_reason: z.string().min(1),
-        folder: z.string().default("INBOX"),
-        default_reason: z.string().min(1).optional(),
-        default_confidence: z.number().min(0).max(1).optional(),
-        default_tier: z
-          .enum(["tier1_decisions", "tier2_agent", "rule", "unscored"])
-          .optional(),
-        items: z
-          .array(
-            z.object({
-              uid: z.number().int().positive(),
-              folder: z.string().optional(),
-              confidence: z.number().min(0).max(1).nullable().optional(),
-              tier: z
-                .enum(["tier1_decisions", "tier2_agent", "rule", "unscored"])
-                .optional(),
-              category: z.string().optional(),
-              reason: z.string().min(1),
-            })
-          )
-          .min(1)
-          .max(MAX_BATCH_STAGE_ITEMS)
-          .optional(),
-        uids: z
-          .array(z.number().int().positive())
-          .min(1)
-          .max(MAX_BATCH_STAGE_ITEMS)
-          .optional(),
-        query: z
-          .object({
-            sender: z.string().min(1).optional(),
-            sender_domain: z.string().min(1).optional(),
-            subject_contains: z.string().min(1).optional(),
-            decision_bucket: z.enum(["high_certainty"]).optional(),
-            exclude_uids: z.array(z.number().int().positive()).max(500).optional(),
-            limit: z.number().int().min(1).max(MAX_BATCH_STAGE_ITEMS).default(MAX_BATCH_STAGE_ITEMS),
-          })
-          .optional(),
-      });
-      const args = schema.parse(rawArgs);
+      const args = MCP_TOOL_SCHEMAS.stage_action_batch.parse(rawArgs);
       const fallbackReason = args.default_reason ?? args.summary_reason;
 
       let resolvedItems: Array<{
@@ -668,14 +487,7 @@ export async function invokeMcpTool(
     }
 
     case "stage_label_rename": {
-      const schema = z.object({
-        account_id: z.string().min(1),
-        source_label: z.string().min(1),
-        target_label: z.string().min(1),
-        title: z.string().min(1).optional(),
-        summary_reason: z.string().min(1).optional(),
-      });
-      const args = schema.parse(rawArgs);
+      const args = MCP_TOOL_SCHEMAS.stage_label_rename.parse(rawArgs);
       const batch = deps.repo.stageLabelRename({
         account_id: args.account_id,
         source_label: args.source_label,
@@ -705,21 +517,7 @@ export async function invokeMcpTool(
     }
 
     case "get_staged_batches": {
-      const schema = z.object({
-        account_id: z.string().optional(),
-        status: z
-          .enum([
-            "all",
-            "pending",
-            "executing",
-            "executed",
-            "undoing",
-            "undone",
-            "dismissed",
-          ])
-          .optional(),
-      });
-      const args = schema.parse(rawArgs);
+      const args = MCP_TOOL_SCHEMAS.get_staged_batches.parse(rawArgs);
       const batches = deps.repo.listActionBatches(
         args.account_id,
         args.status === "all" ? undefined : args.status
@@ -749,11 +547,7 @@ export async function invokeMcpTool(
     }
 
     case "purge_ephemeral_cache": {
-      const schema = z.object({
-        account_id: z.string().nullable().optional(),
-        mode: z.enum(["expired", "all_bodies"]).default("expired"),
-      });
-      const args = schema.parse(rawArgs);
+      const args = MCP_TOOL_SCHEMAS.purge_ephemeral_cache.parse(rawArgs);
       const purged = deps.repo.purgeEphemeralBodies(
         args.account_id ?? null,
         args.mode

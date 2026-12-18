@@ -1,0 +1,564 @@
+import type { Database } from "bun:sqlite";
+import { randomUUID } from "node:crypto";
+import {
+  collectProtectionReasons,
+  isDescendantLabel,
+  isReservedSystemLabel,
+} from "../../shared/protection.ts";
+import {
+  MAX_BATCH_STAGE_ITEMS,
+  type AccountRecord,
+  type ActionBatchDetail,
+  type ActionType,
+  type DecisionTier,
+  type EphemeralBodyRecord,
+  type MessageRecord,
+} from "../../shared/types.ts";
+import { nowIso } from "../helpers.ts";
+
+export interface BatchStagingRepoDeps {
+  db: Database;
+  getAccount(id: string): AccountRecord | null;
+  getSentSyncStatus(accountId: string): {
+    verified: boolean;
+    sentFolder: string | null;
+    syncedAt: string | null;
+  };
+  getMessage(
+    accountId: string,
+    folder: string,
+    uid: number
+  ): MessageRecord | null;
+  getThreadReplyMap(
+    accountId: string,
+    threadKeys: string[]
+  ): Map<
+    string,
+    { hasUserReply: boolean; hasMultiHumanExchange: boolean; count: number }
+  >;
+  isSenderWhitelisted(accountId: string, senderAddress: string): boolean;
+  getEphemeralBody(
+    accountId: string,
+    folder: string,
+    uid: number,
+    uidvalidity?: number
+  ): EphemeralBodyRecord | null;
+  getActionBatchDetail(
+    batchId: string,
+    opts?: { includeBodies?: boolean }
+  ): ActionBatchDetail | null;
+}
+
+export function stageActionBatchInDb(
+  repo: BatchStagingRepoDeps,
+  input: {
+    account_id: string;
+    title: string;
+    action_type: ActionType;
+    source_label?: string | null;
+    target_label?: string | null;
+    summary_reason: string;
+    folder?: string;
+    created_by?: "user" | "agent";
+    require_sent_sync?: boolean;
+    items: Array<{
+      uid: number;
+      folder?: string;
+      confidence?: number | null;
+      tier?: DecisionTier;
+      category?: string;
+      reason: string;
+    }>;
+  }
+): {
+  batch: ActionBatchDetail | null;
+  staged_count: number;
+  skipped_whitelisted_count: number;
+  skipped_replied_trash_count: number;
+  skipped_protected_count: number;
+  skipped_kept_count: number;
+  skipped_already_staged_count: number;
+  skipped_missing_count: number;
+} {
+  if (input.action_type === "rename_label") {
+    throw new Error(
+      "Use stage_label_rename (stageLabelRename) to stage a whole-label rename."
+    );
+  }
+  if (input.items.length > MAX_BATCH_STAGE_ITEMS) {
+    throw new Error(
+      `Batch exceeds maximum chunk size (${MAX_BATCH_STAGE_ITEMS} items). Split into smaller review chunks.`
+    );
+  }
+
+  const account = repo.getAccount(input.account_id);
+  if (!account) {
+    throw new Error(`Account not found: ${input.account_id}`);
+  }
+
+  const defaultFolder = input.folder ?? "INBOX";
+  let normalizedSourceLabel: string | null = input.source_label
+    ? input.source_label.trim()
+    : null;
+
+  // Validate target_label for label / remove_label / relabel / label_and_archive (F10)
+  if (
+    input.action_type === "label" ||
+    input.action_type === "remove_label" ||
+    input.action_type === "relabel" ||
+    input.action_type === "label_and_archive"
+  ) {
+    const label = (
+      input.target_label ??
+      (input.action_type === "remove_label" || input.action_type === "relabel"
+        ? ""
+        : "Triaged")
+    ).trim();
+    if (isReservedSystemLabel(label, account)) {
+      throw new Error(
+        `Forbidden target_label "${label}": cannot target INBOX, a system/special-use folder, or a malformed nested path as a label.`
+      );
+    }
+
+    if (input.action_type === "relabel") {
+      const effectiveSource = normalizedSourceLabel || defaultFolder.trim();
+      if (isReservedSystemLabel(effectiveSource, account)) {
+        throw new Error(
+          `Forbidden source_label "${effectiveSource}" for relabel: pass a custom source_label when relabeling from INBOX, or use label_and_archive to label and remove from INBOX.`
+        );
+      }
+      if (effectiveSource.toLowerCase() === label.toLowerCase()) {
+        throw new Error(
+          `source_label and target_label cannot be the same ("${label}").`
+        );
+      }
+      normalizedSourceLabel = effectiveSource;
+    }
+  }
+
+  if (input.action_type === "trash" && !account.trash_folder) {
+    throw new Error(
+      `Cannot stage a Trash batch for "${account.label}": no Trash folder was discovered on this IMAP server.`
+    );
+  }
+
+  // Require complete Sent-folder synchronization before staging destructive Trash (F03a)
+  if (input.action_type === "trash" && input.require_sent_sync) {
+    const sentStatus = repo.getSentSyncStatus(input.account_id);
+    if (!sentStatus.verified) {
+      const folderHint = sentStatus.sentFolder ?? "[Gmail]/Sent Mail";
+      throw new Error(
+        `Cannot stage a Trash batch before the Sent folder ("${folderHint}") has completed a full unfiltered header sync. Sync "${folderHint}" first so replied conversations are protected.`
+      );
+    }
+  }
+
+  const batchId = randomUUID();
+  const createdAt = nowIso();
+
+  let stagedCount = 0;
+  let skippedWhitelisted = 0;
+  let skippedRepliedTrash = 0;
+  let skippedProtected = 0;
+  let skippedKept = 0;
+  let skippedAlreadyStaged = 0;
+  let skippedMissing = 0;
+
+  // Collect currently active staged/in-flight/uncertain items across open or interrupted batches (R2-06)
+  const activeRows = repo.db
+    .query(
+      `SELECT bi.folder, bi.uid, bi.uidvalidity, bi.gm_msgid
+       FROM action_batch_items bi
+       JOIN action_batches b ON b.id = bi.batch_id
+       WHERE bi.account_id = ?
+         AND (
+           (b.status IN ('pending', 'executing') AND bi.excluded = 0 AND bi.execution_state IN ('pending', 'in_flight'))
+           OR (b.status IN ('executed', 'undoing') AND bi.execution_state IN ('in_flight', 'uncertain'))
+         )`
+    )
+    .all(input.account_id) as Array<{
+    folder: string;
+    uid: number;
+    uidvalidity: number;
+    gm_msgid: string | null;
+  }>;
+  const activeByUid = new Set(
+    activeRows.map((r) => `${r.folder}:${r.uidvalidity}:${r.uid}`)
+  );
+  const activeByGmId = new Set(
+    activeRows.map((r) => r.gm_msgid).filter((x): x is string => Boolean(x))
+  );
+
+  // Also collect user-kept gm_msgids (for Gmail cross-label Keep persistence)
+  const keptGmIds = new Set(
+    (
+      repo.db
+        .query(
+          "SELECT gm_msgid FROM messages WHERE account_id = ? AND triage_status = 'kept' AND gm_msgid IS NOT NULL"
+        )
+        .all(input.account_id) as Array<{ gm_msgid: string }>
+    ).map((r) => r.gm_msgid)
+  );
+
+  // Deduplicate input items and load messages
+  const seenInput = new Set<string>();
+  const candidates: Array<{
+    item: (typeof input.items)[number];
+    msg: MessageRecord;
+  }> = [];
+
+  for (const item of input.items) {
+    const folder = item.folder ?? defaultFolder;
+    const key = `${folder}:${item.uid}`;
+    if (seenInput.has(key)) continue;
+    seenInput.add(key);
+
+    const msg = repo.getMessage(input.account_id, folder, item.uid);
+    if (!msg) {
+      skippedMissing++;
+      continue;
+    }
+    candidates.push({ item, msg });
+  }
+
+  const replyMap = repo.getThreadReplyMap(
+    input.account_id,
+    candidates.map((c) => c.msg.thread_key)
+  );
+
+  const toInsert: Array<{
+    msg: MessageRecord;
+    confidence: number | null;
+    tier: DecisionTier;
+    category: string;
+    reason: string;
+  }> = [];
+
+  for (const { item, msg } of candidates) {
+    if (
+      msg.triage_status === "kept" ||
+      (msg.gm_msgid && keptGmIds.has(msg.gm_msgid))
+    ) {
+      skippedKept++;
+      continue;
+    }
+
+    const uidKey = `${msg.folder}:${msg.uidvalidity}:${msg.uid}`;
+    if (
+      activeByUid.has(uidKey) ||
+      (msg.gm_msgid && activeByGmId.has(msg.gm_msgid))
+    ) {
+      skippedAlreadyStaged++;
+      continue;
+    }
+
+    const isWl = repo.isSenderWhitelisted(input.account_id, msg.sender_address);
+    const threadInfo = replyMap.get(msg.thread_key);
+    const cachedBody = repo.getEphemeralBody(
+      input.account_id,
+      msg.folder,
+      msg.uid,
+      msg.uidvalidity
+    );
+    const reasons = collectProtectionReasons({
+      msg,
+      thread: threadInfo
+        ? {
+            has_user_reply: threadInfo.hasUserReply,
+            has_multi_human_exchange: threadInfo.hasMultiHumanExchange,
+          }
+        : null,
+      snippet: cachedBody?.plain_snippet ?? null,
+      isWhitelisted: isWl,
+      actionType: input.action_type,
+    });
+
+    if (reasons.length > 0) {
+      if (isWl) {
+        skippedWhitelisted++;
+      } else if (
+        input.action_type === "trash" &&
+        reasons.some((r) => r.includes("user reply"))
+      ) {
+        skippedRepliedTrash++;
+      } else {
+        skippedProtected++;
+      }
+      continue;
+    }
+
+    const hasExplicitConfidence =
+      typeof item.confidence === "number" &&
+      Number.isFinite(item.confidence) &&
+      item.confidence >= 0;
+    let effectiveTier: DecisionTier = hasExplicitConfidence
+      ? "tier2_agent"
+      : "unscored";
+    let effectiveConfidence: number | null = hasExplicitConfidence
+      ? Math.max(0, Math.min(1, item.confidence!))
+      : null;
+    let effectiveReason = item.reason;
+    const actionMatches = msg.decision_action_type === input.action_type;
+    if (
+      msg.decision_tier === "tier1_decisions" &&
+      msg.decision_bucket === "high_certainty" &&
+      msg.decision_score !== null &&
+      msg.decision_score >= 0.7 &&
+      actionMatches
+    ) {
+      effectiveTier = "tier1_decisions";
+      effectiveConfidence = Math.max(0, Math.min(1, msg.decision_score));
+      if (
+        msg.decision_reason &&
+        !effectiveReason.includes(msg.decision_reason)
+      ) {
+        effectiveReason = `${effectiveReason} [${msg.decision_reason}]`;
+      }
+    } else if (item.tier === "rule" && msg.decision_tier === "rule") {
+      effectiveTier = "rule";
+    } else if (item.tier === "unscored") {
+      effectiveTier = "unscored";
+      effectiveConfidence = null;
+    }
+
+    if (msg.decision_bucket === "protect") {
+      effectiveReason = `[Decisions flagged KEEP] ${effectiveReason}`;
+    } else if (
+      msg.decision_action_type &&
+      !actionMatches &&
+      msg.decision_score !== null
+    ) {
+      effectiveReason = `[Prior AI score was for ${msg.decision_action_type}, not ${input.action_type}] ${effectiveReason}`;
+    }
+
+    activeByUid.add(uidKey);
+    if (msg.gm_msgid) activeByGmId.add(msg.gm_msgid);
+
+    toInsert.push({
+      msg,
+      confidence: effectiveConfidence,
+      tier: effectiveTier,
+      category: item.category ?? "",
+      reason: effectiveReason,
+    });
+  }
+
+  if (toInsert.length === 0) {
+    return {
+      batch: null,
+      staged_count: 0,
+      skipped_whitelisted_count: skippedWhitelisted,
+      skipped_replied_trash_count: skippedRepliedTrash,
+      skipped_protected_count: skippedProtected,
+      skipped_kept_count: skippedKept,
+      skipped_already_staged_count: skippedAlreadyStaged,
+      skipped_missing_count: skippedMissing,
+    };
+  }
+
+  const tx = repo.db.transaction(() => {
+    repo.db
+      .query(
+        `INSERT INTO action_batches (
+          id, account_id, title, action_type, source_label, target_label, summary_reason, status, created_by, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`
+      )
+      .run(
+        batchId,
+        input.account_id,
+        input.title,
+        input.action_type,
+        normalizedSourceLabel,
+        input.target_label ? input.target_label.trim() : null,
+        input.summary_reason,
+        input.created_by ?? "agent",
+        createdAt
+      );
+
+    const insItem = repo.db.query(
+      `INSERT OR REPLACE INTO action_batch_items (
+        batch_id, account_id, folder, uid, uidvalidity, confidence, tier, category, reason,
+        excluded, execution_state, original_folder, message_id, gm_msgid
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'pending', ?, ?, ?)`
+    );
+    const updMsg = repo.db.query(
+      `UPDATE messages SET
+        triage_status = 'staged',
+        staged_at = ?,
+        updated_at = ?
+       WHERE account_id = ? AND folder = ? AND uid = ? AND uidvalidity = ?`
+    );
+
+    for (const row of toInsert) {
+      insItem.run(
+        batchId,
+        input.account_id,
+        row.msg.folder,
+        row.msg.uid,
+        row.msg.uidvalidity,
+        row.confidence === null ? -1 : row.confidence,
+        row.tier,
+        row.category,
+        row.reason,
+        row.msg.folder,
+        row.msg.message_id,
+        row.msg.gm_msgid
+      );
+      updMsg.run(
+        createdAt,
+        createdAt,
+        input.account_id,
+        row.msg.folder,
+        row.msg.uid,
+        row.msg.uidvalidity
+      );
+      stagedCount++;
+    }
+  });
+  tx();
+
+  return {
+    batch: repo.getActionBatchDetail(batchId)!,
+    staged_count: stagedCount,
+    skipped_whitelisted_count: skippedWhitelisted,
+    skipped_replied_trash_count: skippedRepliedTrash,
+    skipped_protected_count: skippedProtected,
+    skipped_kept_count: skippedKept,
+    skipped_already_staged_count: skippedAlreadyStaged,
+    skipped_missing_count: skippedMissing,
+  };
+}
+
+export function stageLabelRenameInDb(
+  repo: BatchStagingRepoDeps,
+  input: {
+    account_id: string;
+    source_label: string;
+    target_label: string;
+    title?: string;
+    summary_reason?: string;
+    created_by?: "user" | "agent";
+  }
+): ActionBatchDetail {
+  const account = repo.getAccount(input.account_id);
+  if (!account) {
+    throw new Error(`Account not found: ${input.account_id}`);
+  }
+
+  const source = input.source_label.trim();
+  const target = input.target_label.trim();
+  if (isReservedSystemLabel(source, account)) {
+    throw new Error(
+      `Forbidden source_label "${source}": cannot rename INBOX, a system/special-use folder, or a malformed nested path.`
+    );
+  }
+  if (isReservedSystemLabel(target, account)) {
+    throw new Error(
+      `Forbidden target_label "${target}": cannot rename to INBOX, a system/special-use folder, or a malformed nested path.`
+    );
+  }
+  if (source.toLowerCase() === target.toLowerCase()) {
+    throw new Error(
+      `source_label and target_label must differ ("${source}").`
+    );
+  }
+  if (isDescendantLabel(target, source)) {
+    throw new Error(
+      `Cannot rename "${source}" into its own sub-label "${target}".`
+    );
+  }
+
+  const existing = repo.db
+    .query(
+      `SELECT id, source_label, target_label FROM action_batches
+       WHERE account_id = ?
+         AND action_type = 'rename_label'
+         AND status IN ('pending', 'executing')
+         AND (LOWER(source_label) = LOWER(?) OR LOWER(target_label) = LOWER(?))`
+    )
+    .get(input.account_id, source, target) as {
+    id: string;
+    source_label: string;
+    target_label: string;
+  } | null;
+  if (existing) {
+    throw new Error(
+      `A pending label rename already targets "${existing.source_label}" -> "${existing.target_label}" (batch ${existing.id}). Approve or dismiss it first.`
+    );
+  }
+
+  const batchId = randomUUID();
+  const createdAt = nowIso();
+  const title =
+    input.title?.trim() || `Rename label "${source}" → "${target}"`;
+  const summaryReason =
+    input.summary_reason?.trim() ||
+    `Move/rename entire label "${source}" to "${target}" via server-side IMAP RENAME (instant & reversible with Undo).`;
+
+  repo.db
+    .query(
+      `INSERT INTO action_batches (
+        id, account_id, title, action_type, source_label, target_label, summary_reason, status, created_by, created_at
+      ) VALUES (?, ?, ?, 'rename_label', ?, ?, ?, 'pending', ?, ?)`
+    )
+    .run(
+      batchId,
+      input.account_id,
+      title,
+      source,
+      target,
+      summaryReason,
+      input.created_by ?? "agent",
+      createdAt
+    );
+
+  return repo.getActionBatchDetail(batchId)!;
+}
+
+export function renameCachedFolderStateInDb(
+  db: Database,
+  accountId: string,
+  oldFolder: string,
+  newFolder: string
+): void {
+  const escapeLike = (s: string) =>
+    s.replace(/\\/g, "\\\\").replace(/%/g, "\\%").replace(/_/g, "\\_");
+  const invalidateOne = (folderPath: string, skipPendingReason: string) => {
+    const descLike = `${escapeLike(folderPath)}/%`;
+    db.query(
+      `DELETE FROM folder_state
+       WHERE account_id = ?
+         AND (LOWER(folder) = LOWER(?) OR LOWER(folder) LIKE LOWER(?) ESCAPE '\\')`
+    ).run(accountId, folderPath, descLike);
+    db.query(
+      `DELETE FROM messages
+       WHERE account_id = ?
+         AND (LOWER(folder) = LOWER(?) OR LOWER(folder) LIKE LOWER(?) ESCAPE '\\')`
+    ).run(accountId, folderPath, descLike);
+    db.query(
+      `DELETE FROM ephemeral_bodies
+       WHERE account_id = ?
+         AND (LOWER(folder) = LOWER(?) OR LOWER(folder) LIKE LOWER(?) ESCAPE '\\')`
+    ).run(accountId, folderPath, descLike);
+    db.query(
+      `UPDATE action_batch_items
+       SET execution_state = 'skipped',
+           last_error = ?
+       WHERE account_id = ?
+         AND execution_state = 'pending'
+         AND (LOWER(folder) = LOWER(?) OR LOWER(folder) LIKE LOWER(?) ESCAPE '\\')`
+    ).run(skipPendingReason, accountId, folderPath, descLike);
+  };
+
+  const tx = db.transaction(() => {
+    invalidateOne(
+      oldFolder,
+      `Folder "${oldFolder}" was renamed to "${newFolder}" before execution`
+    );
+    invalidateOne(
+      newFolder,
+      `Folder "${newFolder}" was replaced by rename from "${oldFolder}" before execution`
+    );
+  });
+  tx();
+}

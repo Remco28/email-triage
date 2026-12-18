@@ -91,5 +91,5 @@
 - **Status:** [x] Done (surgical `selectItemInPlace` DOM toggle on `J`/`K` & row click, collapsible batch sidebar + collapsible assessment/diagnostics header, compact 4-column table, live `batch_progress` SSE updates, and History inline failed/uncertain item drill-down)
 
 ### C3. Incremental Structural Extraction
-- **Fix:** After Milestones A–C2 are green and verified, incrementally extract `src/imap/engine.ts` (`operations/trash.ts`, `archive.ts`, `label.ts`, `relabel.ts`, `rename.ts`, `undo.ts`), `src/db/repository.ts`, and shared MCP Zod schemas (`src/mcp/schemas.ts`) without changing behavior.
-- **Status:** [ ] Pending (Milestone C)
+- **Fix:** After Milestones A–C2 are green and verified, incrementally extract `src/imap/engine.ts` (`helpers.ts`, `primitives.ts`, `operations/{execute,chunk-actions,undo,rename}.ts`), `src/db/repository.ts` (`helpers.ts`, `threads.ts`, `batches/{staging,views,lifecycle}.ts`), and shared MCP Zod schemas (`src/mcp/schemas.ts`) without changing behavior.
+- **Status:** [x] Done (`src/mcp/schemas.ts` single source of truth for `tools.ts` & `stdio-bridge.ts`; `src/imap/engine.ts` 3,558 → 1,172 lines; `src/db/repository.ts` 3,278 → 1,645 lines; zero behavior change, 27/27 tests / 483 assertions green)

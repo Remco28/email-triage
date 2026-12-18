@@ -2,10 +2,8 @@
 import { existsSync, readFileSync } from "node:fs";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { z } from "zod";
 import { resolveAppPaths } from "../shared/paths.ts";
-import { MAX_BATCH_STAGE_ITEMS } from "../shared/types.ts";
-import { SearchCriteriaSchema } from "./tools.ts";
+import { MCP_TOOL_INPUT_SHAPES, MCP_TOOL_NAMES, type McpToolName } from "./schemas.ts";
 
 function parseArg(flag: string): string | undefined {
   const args = process.argv.slice(2);
@@ -127,311 +125,48 @@ export function createBridgedMcpServer(
     };
   }
 
-  server.registerTool(
-    "list_accounts",
-    {
-      description:
-        "List configured IMAP accounts, folder stats (Inbox/Sent/Trash), UIDVALIDITY & Sent sync state, and rolling 24h bandwidth & Decisions API usage.",
-      inputSchema: {},
-    },
-    async () => callDaemon("list_accounts", {})
-  );
+  const toolDescriptions: Record<McpToolName, string> = {
+    list_accounts:
+      "List configured IMAP accounts, folder stats (Inbox/Sent/Trash), UIDVALIDITY & Sent sync state, and rolling 24h bandwidth & Decisions API usage.",
+    list_folders:
+      "List all selectable IMAP folders and custom Gmail labels for an account (sorted with INBOX first, custom labels next, system folders last) without per-folder STATUS round-trips.",
+    imap_count_messages:
+      "Pre-flight Stage 1 count & scope gate using server-side IMAP SEARCH. Always call this before syncing headers; if exceeds_preflight_gate is true, pause and confirm scope/pagination with the user.",
+    sync_headers_batch:
+      "Header-only Stage 2 sync (200-1000 messages per batch) capturing RFC 5322 + Gmail X-GM-THRID threading headers and List-Unsubscribe without downloading bodies. Sync Sent folder completely before staging Trash batches.",
+    cluster_senders:
+      "Group and rank senders by message count, total bytes, List-Unsubscribe presence, replied thread counts, and whitelist status.",
+    list_cached_messages:
+      "Query synced header metadata from the local SQLite cache (zero IMAP traffic) to retrieve UIDs by sender, domain, subject substring, or triage status before calling evaluate_with_decisions or stage_action_batch.",
+    inspect_thread_history:
+      "Inspect the complete chronological conversation chain for a thread_key across Inbox and Sent so you never judge an email solely by its most recent message.",
+    evaluate_with_decisions:
+      'Tier-1 bulk verification via Google Decisions API (gemini-decision-2) executed locally by the daemon. Declare `act_on` on gating questions to specify which answers support the action (for `noul` questions, answers are `"yes"`/`"no"`).',
+    fetch_ephemeral_snippets:
+      "Fetch sanitized ephemeral previews into SQLite (strictly capped). Pass warm_ui_only: true when pre-loading previews for the Review UI without dumping snippet text into the agent's context window (saves ~99% tokens).",
+    manage_sender_rule:
+      "Add, list, or remove agent-created persistent sender rules (cannot remove user-created rules).",
+    stage_action_batch:
+      "Stage a named Review Batch (trash, archive, label, remove_label, relabel, or label_and_archive; max 1000 items) for human approval in the local Review UI. Supports nested Gmail sub-labels (e.g. 'Kids/Nico', auto-creating missing parent labels). For `relabel`, pass `target_label` and optional `source_label` (defaults to `folder` when synced from a custom label). Supply either explicit `items`, compact `uids`, or a SQLite `query` filter. Never mutates directly; enforces Sent sync and skips whitelisted/kept/protected/replied threads.",
+    stage_label_rename:
+      "Stage a whole-label rename or re-parent (e.g. 'Nico' -> 'Kids/Nico') for human approval in the local Review UI. Executes via server-side IMAP RENAME (auto-creating missing parent labels like 'Kids'), moves the entire label and all its messages instantaneously with no leftover empty label, and supports one-click Undo. Never mutates directly.",
+    get_staged_batches:
+      "Inspect staged review batches awaiting approval, executed batches, or undone batches.",
+    purge_ephemeral_cache:
+      "Immediately purge expired or all cached ephemeral email bodies from SQLite.",
+  };
 
-  server.registerTool(
-    "list_folders",
-    {
-      description:
-        "List all selectable IMAP folders and custom Gmail labels for an account (sorted with INBOX first, custom labels next, system folders last) without per-folder STATUS round-trips.",
-      inputSchema: {
-        account_id: z.string().min(1),
+  for (const name of MCP_TOOL_NAMES) {
+    server.registerTool(
+      name,
+      {
+        description: toolDescriptions[name],
+        inputSchema: MCP_TOOL_INPUT_SHAPES[name],
       },
-    },
-    async (args) => callDaemon("list_folders", args)
-  );
-
-  server.registerTool(
-    "imap_count_messages",
-    {
-      description:
-        "Pre-flight Stage 1 count & scope gate using server-side IMAP SEARCH. Always call this before syncing headers; if exceeds_preflight_gate is true, pause and confirm scope/pagination with the user.",
-      inputSchema: {
-        account_id: z.string().min(1),
-        folder: z.string().default("INBOX"),
-        search_criteria: SearchCriteriaSchema,
-      },
-    },
-    async (args) => callDaemon("imap_count_messages", args)
-  );
-
-  server.registerTool(
-    "sync_headers_batch",
-    {
-      description:
-        "Header-only Stage 2 sync (200-1000 messages per batch) capturing RFC 5322 + Gmail X-GM-THRID threading headers and List-Unsubscribe without downloading bodies. Sync Sent folder completely before staging Trash batches.",
-      inputSchema: {
-        account_id: z.string().min(1),
-        folder: z.string().default("INBOX"),
-        batch_size: z.number().int().min(1).max(1000).default(500),
-        cursor_uid: z.number().int().nonnegative().nullable().optional(),
-        search_criteria: SearchCriteriaSchema,
-      },
-    },
-    async (args) => callDaemon("sync_headers_batch", args)
-  );
-
-  server.registerTool(
-    "cluster_senders",
-    {
-      description:
-        "Group and rank senders by message count, total bytes, List-Unsubscribe presence, replied thread counts, and whitelist status.",
-      inputSchema: {
-        account_id: z.string().min(1),
-        folder: z.string().default("INBOX"),
-        min_count: z.number().int().min(1).default(1),
-        status_filter: z
-          .enum([
-            "unprocessed",
-            "clustered",
-            "scored",
-            "staged",
-            "whitelisted",
-            "kept",
-            "executed",
-          ])
-          .optional(),
-        limit: z.number().int().min(1).max(500).default(100),
-      },
-    },
-    async (args) => callDaemon("cluster_senders", args)
-  );
-
-  server.registerTool(
-    "list_cached_messages",
-    {
-      description:
-        "Query synced header metadata from the local SQLite cache (zero IMAP traffic) to retrieve UIDs by sender, domain, subject substring, or triage status before calling evaluate_with_decisions or stage_action_batch.",
-      inputSchema: {
-        account_id: z.string().min(1),
-        folder: z.string().default("INBOX"),
-        sender: z.string().optional(),
-        sender_domain: z.string().optional(),
-        subject_contains: z.string().optional(),
-        status_filter: z
-          .enum([
-            "unprocessed",
-            "clustered",
-            "scored",
-            "staged",
-            "whitelisted",
-            "kept",
-            "executed",
-          ])
-          .optional(),
-        limit: z.number().int().min(1).max(500).default(200),
-        offset: z.number().int().min(0).default(0),
-      },
-    },
-    async (args) => callDaemon("list_cached_messages", args)
-  );
-
-  server.registerTool(
-    "inspect_thread_history",
-    {
-      description:
-        "Inspect the complete chronological conversation chain for a thread_key across Inbox and Sent so you never judge an email solely by its most recent message.",
-      inputSchema: {
-        account_id: z.string().min(1),
-        thread_key: z.string().min(1),
-      },
-    },
-    async (args) => callDaemon("inspect_thread_history", args)
-  );
-
-  server.registerTool(
-    "evaluate_with_decisions",
-    {
-      description:
-        'Tier-1 bulk verification via Google Decisions API (gemini-decision-2) executed locally by the daemon. Declare `act_on` on gating questions to specify which answers support the action (for `noul` questions, answers are `"yes"`/`"no"`).',
-      inputSchema: {
-        account_id: z.string().min(1),
-        folder: z.string().default("INBOX"),
-        uids: z.array(z.number().int().positive()).min(1).max(500),
-        include_body: z.boolean().default(true),
-        max_chars: z.number().int().min(100).max(2000).default(1500),
-        ttl_minutes: z.number().int().min(1).max(2880).default(1440),
-        rubric: z.object({
-          name: z.string().min(1),
-          goal: z.string().min(1),
-          intended_action: z
-            .enum(["trash", "archive", "label", "remove_label", "relabel", "label_and_archive"])
-            .optional(),
-          high_certainty_threshold: z.number().min(0.7).max(1).optional(),
-          low_certainty_threshold: z.number().min(0).max(0.95).optional(),
-          questions: z
-            .array(
-              z.object({
-                id: z.string().min(1),
-                type: z.enum(["noul", "score", "choice"]),
-                instructions: z.string().min(1),
-                criteria: z
-                  .union([
-                    z.array(z.string()),
-                    z.record(z.string(), z.string()),
-                  ])
-                  .optional(),
-                act_on: z.array(z.string().min(1)).optional(),
-              })
-            )
-            .min(1),
-        }),
-      },
-    },
-    async (args) => callDaemon("evaluate_with_decisions", args)
-  );
-
-  server.registerTool(
-    "fetch_ephemeral_snippets",
-    {
-      description:
-        "Fetch sanitized ephemeral previews into SQLite (strictly capped). Pass warm_ui_only: true when pre-loading previews for the Review UI without dumping snippet text into the agent's context window (saves ~99% tokens).",
-      inputSchema: {
-        account_id: z.string().min(1),
-        folder: z.string().default("INBOX"),
-        uids: z.array(z.number().int().positive()).min(1).max(100),
-        max_chars: z.number().int().min(100).max(2000).default(1500),
-        ttl_minutes: z.number().int().min(1).max(2880).default(1440),
-        warm_ui_only: z.boolean().default(false),
-      },
-    },
-    async (args) => callDaemon("fetch_ephemeral_snippets", args)
-  );
-
-  server.registerTool(
-    "manage_sender_rule",
-    {
-      description:
-        "Add, list, or remove agent-created persistent sender rules (cannot remove user-created rules).",
-      inputSchema: {
-        action: z.enum(["add", "remove", "list"]),
-        account_id: z.string().nullable().optional(),
-        rule_id: z.number().int().positive().optional(),
-        pattern: z.string().optional(),
-        rule_type: z
-          .enum(["whitelist", "auto_stage_marketing", "note"])
-          .default("whitelist"),
-        note: z.string().optional(),
-      },
-    },
-    async (args) => callDaemon("manage_sender_rule", args)
-  );
-
-  server.registerTool(
-    "stage_action_batch",
-    {
-      description:
-        "Stage a named Review Batch (trash, archive, label, remove_label, relabel, or label_and_archive; max 1000 items) for human approval in the local Review UI. Supports nested Gmail sub-labels (e.g. 'Kids/Nico', auto-creating missing parent labels). For `relabel`, pass `target_label` and optional `source_label` (defaults to `folder` when synced from a custom label). Supply either explicit `items`, compact `uids`, or a SQLite `query` filter. Never mutates directly; enforces Sent sync and skips whitelisted/kept/protected/replied threads.",
-      inputSchema: {
-        account_id: z.string().min(1),
-        title: z.string().min(1),
-        action_type: z
-          .enum(["trash", "archive", "label", "remove_label", "relabel", "label_and_archive"])
-          .default("trash"),
-        source_label: z.string().nullable().optional(),
-        target_label: z.string().nullable().optional(),
-        summary_reason: z.string().min(1),
-        folder: z.string().default("INBOX"),
-        default_reason: z.string().min(1).optional(),
-        default_confidence: z.number().min(0).max(1).optional(),
-        default_tier: z
-          .enum(["tier1_decisions", "tier2_agent", "rule", "unscored"])
-          .optional(),
-        items: z
-          .array(
-            z.object({
-              uid: z.number().int().positive(),
-              folder: z.string().optional(),
-              confidence: z.number().min(0).max(1).nullable().optional(),
-              tier: z
-                .enum(["tier1_decisions", "tier2_agent", "rule", "unscored"])
-                .optional(),
-              category: z.string().optional(),
-              reason: z.string().min(1),
-            })
-          )
-          .min(1)
-          .max(MAX_BATCH_STAGE_ITEMS)
-          .optional(),
-        uids: z
-          .array(z.number().int().positive())
-          .min(1)
-          .max(MAX_BATCH_STAGE_ITEMS)
-          .optional(),
-        query: z
-          .object({
-            sender: z.string().min(1).optional(),
-            sender_domain: z.string().min(1).optional(),
-            subject_contains: z.string().min(1).optional(),
-            decision_bucket: z.enum(["high_certainty"]).optional(),
-            exclude_uids: z.array(z.number().int().positive()).max(500).optional(),
-            limit: z.number().int().min(1).max(MAX_BATCH_STAGE_ITEMS).default(MAX_BATCH_STAGE_ITEMS),
-          })
-          .optional(),
-      },
-    },
-    async (args) => callDaemon("stage_action_batch", args)
-  );
-
-  server.registerTool(
-    "stage_label_rename",
-    {
-      description:
-        "Stage a whole-label rename or re-parent (e.g. 'Nico' -> 'Kids/Nico') for human approval in the local Review UI. Executes via server-side IMAP RENAME (auto-creating missing parent labels like 'Kids'), moves the entire label and all its messages instantaneously with no leftover empty label, and supports one-click Undo. Never mutates directly.",
-      inputSchema: {
-        account_id: z.string().min(1),
-        source_label: z.string().min(1),
-        target_label: z.string().min(1),
-        title: z.string().min(1).optional(),
-        summary_reason: z.string().min(1).optional(),
-      },
-    },
-    async (args) => callDaemon("stage_label_rename", args)
-  );
-
-  server.registerTool(
-    "get_staged_batches",
-    {
-      description:
-        "Inspect staged review batches awaiting approval, executed batches, or undone batches.",
-      inputSchema: {
-        account_id: z.string().optional(),
-        status: z
-          .enum([
-            "all",
-            "pending",
-            "executing",
-            "executed",
-            "undoing",
-            "undone",
-            "dismissed",
-          ])
-          .optional(),
-      },
-    },
-    async (args) => callDaemon("get_staged_batches", args)
-  );
-
-  server.registerTool(
-    "purge_ephemeral_cache",
-    {
-      description:
-        "Immediately purge expired or all cached ephemeral email bodies from SQLite.",
-      inputSchema: {
-        account_id: z.string().nullable().optional(),
-        mode: z.enum(["expired", "all_bodies"]).default("expired"),
-      },
-    },
-    async (args) => callDaemon("purge_ephemeral_cache", args)
-  );
+      async (args: Record<string, unknown>) =>
+        callDaemon(name, name === "list_accounts" ? {} : args)
+    );
+  }
 
   return server;
 }

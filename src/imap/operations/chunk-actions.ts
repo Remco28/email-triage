@@ -1,0 +1,481 @@
+import type { ImapFlow } from "imapflow";
+import type {
+  AccountRecord,
+  ActionBatchDetail,
+  ActionBatchItemView,
+  BatchItemExecutionState,
+} from "../../shared/types.ts";
+import type { AccountSession } from "../helpers.ts";
+import {
+  fetchLiveLabelPresence,
+  safeArchive,
+  safeCopy,
+  safeGmailLabels,
+  safeMove,
+} from "../primitives.ts";
+
+export interface ChunkResultRow {
+  folder: string;
+  uid: number;
+  state: BatchItemExecutionState;
+  result_uid?: number | null;
+  result_uidvalidity?: number | null;
+  dest_folder?: string | null;
+  had_target_label_before?: boolean;
+  last_error?: string | null;
+}
+
+export interface ChunkActionInput {
+  batch: ActionBatchDetail;
+  account: AccountRecord;
+  client: ImapFlow;
+  session: AccountSession;
+  folder: string;
+  liveUidValidity: number;
+  validChunk: ActionBatchItemView[];
+  uids: number[];
+  uidSeq: string;
+  moveRetryDelaysMs: number[];
+  /** Mutable holder so error recovery still knows pre-mutation label membership if a step throws. */
+  state: {
+    hadBeforeMap: Map<number, boolean> | null;
+  };
+}
+
+export interface ChunkActionOutput {
+  results: ChunkResultRow[];
+  executed: number;
+  skipped: number;
+  failed: number;
+}
+
+/**
+ * Executes a single validated folder chunk for any message-level batch action
+ * (`trash`, `archive`, `label`, `remove_label`, `relabel`, `label_and_archive`).
+ */
+export async function runChunkAction(
+  input: ChunkActionInput
+): Promise<ChunkActionOutput> {
+  const {
+    batch,
+    account,
+    client,
+    session,
+    folder,
+    liveUidValidity,
+    validChunk,
+    uids,
+    uidSeq,
+    moveRetryDelaysMs,
+    state,
+  } = input;
+
+  const results: ChunkResultRow[] = [];
+  let executed = 0;
+  let skipped = 0;
+  let failed = 0;
+
+  const pushMappedMoveResult = (
+    it: ActionBatchItemView,
+    moveRes: { uidMap?: Map<number, number>; uidValidity: number | null },
+    dest: string,
+    hadBefore?: boolean
+  ) => {
+    // R2-11c: If server returned a COPYUID/MOVE map, only mark UIDs present in it as executed!
+    if (
+      moveRes.uidMap &&
+      moveRes.uidMap.size > 0 &&
+      !moveRes.uidMap.has(it.uid)
+    ) {
+      failed++;
+      results.push({
+        folder,
+        uid: it.uid,
+        state: "failed",
+        last_error: `Server COPYUID/MOVE mapping omitted UID ${it.uid} (message may already be absent).`,
+      });
+      return;
+    }
+    results.push({
+      folder,
+      uid: it.uid,
+      state: "executed",
+      result_uid: moveRes.uidMap?.get(it.uid) ?? null,
+      result_uidvalidity: moveRes.uidValidity,
+      dest_folder: dest,
+      ...(hadBefore !== undefined ? { had_target_label_before: hadBefore } : {}),
+    });
+    executed++;
+  };
+
+  const rollbackAddedGmailLabel = async (
+    toAdd: number[],
+    target: string,
+    step2Err: unknown
+  ): Promise<never> => {
+    if (toAdd.length > 0) {
+      try {
+        await safeGmailLabels(
+          client,
+          session,
+          toAdd.join(","),
+          [target],
+          "remove"
+        );
+      } catch {
+        const s2msg =
+          step2Err instanceof Error ? step2Err.message : String(step2Err);
+        throw new Error(
+          `Connection/partial failure after adding Gmail label "${target}" (${s2msg}); state uncertain.`
+        );
+      }
+    }
+    throw step2Err;
+  };
+
+  if (batch.action_type === "trash") {
+    const trashFolder = account.trash_folder!;
+    const moveRes = await safeMove(
+      client,
+      session,
+      uidSeq,
+      trashFolder,
+      moveRetryDelaysMs
+    );
+    for (const it of validChunk) {
+      pushMappedMoveResult(it, moveRes, trashFolder);
+    }
+  } else if (batch.action_type === "archive") {
+    const archiveFolder = account.archive_folder!;
+    if (folder.toLowerCase() === archiveFolder.toLowerCase()) {
+      for (const it of validChunk) {
+        results.push({
+          folder,
+          uid: it.uid,
+          state: "skipped",
+          last_error: `Message is already in "${archiveFolder}".`,
+        });
+        skipped++;
+      }
+    } else {
+      const archRes = await safeArchive(
+        client,
+        session,
+        uids,
+        archiveFolder,
+        moveRetryDelaysMs
+      );
+      for (const it of validChunk) {
+        if (archRes.stuckUids.has(it.uid)) {
+          failed++;
+          results.push({
+            folder,
+            uid: it.uid,
+            state: "failed",
+            last_error: `Message UID ${it.uid} remained in "${folder}" after archive attempt.`,
+          });
+        } else {
+          pushMappedMoveResult(it, archRes, archiveFolder);
+        }
+      }
+    }
+  } else if (batch.action_type === "label") {
+    const target = (batch.target_label || "Triaged").trim();
+    if (session.isGmail) {
+      const hadBeforeMap = await fetchLiveLabelPresence(client, uidSeq, target);
+      state.hadBeforeMap = hadBeforeMap;
+      const toAdd = validChunk
+        .filter((it) => !hadBeforeMap.get(it.uid))
+        .map((it) => it.uid);
+      if (toAdd.length > 0) {
+        await safeGmailLabels(
+          client,
+          session,
+          toAdd.join(","),
+          [target],
+          "add"
+        );
+      }
+      for (const it of validChunk) {
+        results.push({
+          folder,
+          uid: it.uid,
+          state: "executed",
+          result_uid: it.uid,
+          result_uidvalidity: liveUidValidity,
+          dest_folder: folder,
+          had_target_label_before: Boolean(hadBeforeMap.get(it.uid)),
+        });
+        executed++;
+      }
+    } else {
+      if (!session.capabilities.has("UIDPLUS")) {
+        throw new Error(
+          "Generic IMAP label requires UIDPLUS for safe COPYUID Undo."
+        );
+      }
+      const copyRes = await safeCopy(client, uidSeq, target);
+      for (const it of validChunk) {
+        pushMappedMoveResult(it, copyRes, target, false);
+      }
+    }
+  } else if (batch.action_type === "remove_label") {
+    const target = (batch.target_label || "").trim();
+    if (folder.toLowerCase() === target.toLowerCase()) {
+      const allMail = account.archive_folder!;
+      const archRes = await safeArchive(
+        client,
+        session,
+        uids,
+        allMail,
+        moveRetryDelaysMs
+      );
+      for (const it of validChunk) {
+        if (archRes.stuckUids.has(it.uid)) {
+          failed++;
+          results.push({
+            folder,
+            uid: it.uid,
+            state: "failed",
+            last_error: `Message UID ${it.uid} remained in label folder "${folder}" after remove_label attempt.`,
+          });
+        } else {
+          pushMappedMoveResult(it, archRes, allMail, true);
+        }
+      }
+    } else {
+      const hadBeforeMap = await fetchLiveLabelPresence(client, uidSeq, target);
+      state.hadBeforeMap = hadBeforeMap;
+      const toRemove = validChunk
+        .filter((it) => Boolean(hadBeforeMap.get(it.uid)))
+        .map((it) => it.uid);
+      if (toRemove.length > 0) {
+        await safeGmailLabels(
+          client,
+          session,
+          toRemove.join(","),
+          [target],
+          "remove"
+        );
+      }
+      for (const it of validChunk) {
+        results.push({
+          folder,
+          uid: it.uid,
+          state: "executed",
+          result_uid: it.uid,
+          result_uidvalidity: liveUidValidity,
+          dest_folder: folder,
+          had_target_label_before: Boolean(hadBeforeMap.get(it.uid)),
+        });
+        executed++;
+      }
+    }
+  } else if (batch.action_type === "relabel") {
+    const target = (batch.target_label || "").trim();
+    const sourceLabel = (batch.source_label || folder).trim();
+    if (session.isGmail) {
+      const hadBeforeMap = await fetchLiveLabelPresence(client, uidSeq, target);
+      state.hadBeforeMap = hadBeforeMap;
+      const removingFromOwnFolder =
+        folder.toLowerCase() === sourceLabel.toLowerCase();
+
+      if (removingFromOwnFolder) {
+        const toAdd = validChunk
+          .filter((it) => !hadBeforeMap.get(it.uid))
+          .map((it) => it.uid);
+        if (toAdd.length > 0) {
+          await safeGmailLabels(
+            client,
+            session,
+            toAdd.join(","),
+            [target],
+            "add"
+          );
+        }
+        const allMail = account.archive_folder ?? "[Gmail]/All Mail";
+        try {
+          const archRes = await safeArchive(
+            client,
+            session,
+            uids,
+            allMail,
+            moveRetryDelaysMs
+          );
+          for (const it of validChunk) {
+            if (archRes.stuckUids.has(it.uid)) {
+              failed++;
+              results.push({
+                folder,
+                uid: it.uid,
+                state: "failed",
+                last_error: `Message UID ${it.uid} remained in source label folder "${folder}" after relabel attempt.`,
+              });
+            } else {
+              pushMappedMoveResult(
+                it,
+                archRes,
+                allMail,
+                Boolean(hadBeforeMap.get(it.uid))
+              );
+            }
+          }
+        } catch (step2Err) {
+          await rollbackAddedGmailLabel(toAdd, target, step2Err);
+        }
+      } else {
+        const hadSourceMap = await fetchLiveLabelPresence(
+          client,
+          uidSeq,
+          sourceLabel
+        );
+        const eligible = validChunk.filter((it) =>
+          Boolean(hadSourceMap.get(it.uid))
+        );
+        const missingSource = validChunk.filter(
+          (it) => !hadSourceMap.get(it.uid)
+        );
+        for (const it of missingSource) {
+          skipped++;
+          results.push({
+            folder,
+            uid: it.uid,
+            state: "skipped",
+            last_error: `Message does not have source label "${sourceLabel}".`,
+          });
+        }
+        if (eligible.length > 0) {
+          const toAdd = eligible
+            .filter((it) => !hadBeforeMap.get(it.uid))
+            .map((it) => it.uid);
+          if (toAdd.length > 0) {
+            await safeGmailLabels(
+              client,
+              session,
+              toAdd.join(","),
+              [target],
+              "add"
+            );
+          }
+          try {
+            await safeGmailLabels(
+              client,
+              session,
+              eligible.map((it) => it.uid).join(","),
+              [sourceLabel],
+              "remove"
+            );
+          } catch (step2Err) {
+            await rollbackAddedGmailLabel(toAdd, target, step2Err);
+          }
+          for (const it of eligible) {
+            results.push({
+              folder,
+              uid: it.uid,
+              state: "executed",
+              result_uid: it.uid,
+              result_uidvalidity: liveUidValidity,
+              dest_folder: folder,
+              had_target_label_before: Boolean(hadBeforeMap.get(it.uid)),
+            });
+            executed++;
+          }
+        }
+      }
+    } else {
+      const moveRes = await safeMove(
+        client,
+        session,
+        uidSeq,
+        target,
+        moveRetryDelaysMs
+      );
+      for (const it of validChunk) {
+        pushMappedMoveResult(it, moveRes, target, false);
+      }
+    }
+  } else if (batch.action_type === "label_and_archive") {
+    const target = (batch.target_label || "Triaged").trim();
+    if (session.isGmail) {
+      const hadBeforeMap = await fetchLiveLabelPresence(client, uidSeq, target);
+      state.hadBeforeMap = hadBeforeMap;
+      const toAdd = validChunk
+        .filter((it) => !hadBeforeMap.get(it.uid))
+        .map((it) => it.uid);
+      if (toAdd.length > 0) {
+        await safeGmailLabels(
+          client,
+          session,
+          toAdd.join(","),
+          [target],
+          "add"
+        );
+      }
+      const allMail = account.archive_folder ?? "[Gmail]/All Mail";
+      try {
+        if (
+          folder.toLowerCase() === allMail.toLowerCase() ||
+          folder.toLowerCase() === target.toLowerCase()
+        ) {
+          for (const it of validChunk) {
+            results.push({
+              folder,
+              uid: it.uid,
+              state: "executed",
+              result_uid:
+                folder.toLowerCase() === allMail.toLowerCase() ? it.uid : null,
+              result_uidvalidity:
+                folder.toLowerCase() === allMail.toLowerCase()
+                  ? liveUidValidity
+                  : null,
+              dest_folder: allMail,
+              had_target_label_before: Boolean(hadBeforeMap.get(it.uid)),
+            });
+            executed++;
+          }
+        } else {
+          const archRes = await safeArchive(
+            client,
+            session,
+            uids,
+            allMail,
+            moveRetryDelaysMs
+          );
+          for (const it of validChunk) {
+            if (archRes.stuckUids.has(it.uid)) {
+              failed++;
+              results.push({
+                folder,
+                uid: it.uid,
+                state: "failed",
+                last_error: `Message UID ${it.uid} remained in "${folder}" after archive attempt.`,
+              });
+            } else {
+              pushMappedMoveResult(
+                it,
+                archRes,
+                allMail,
+                Boolean(hadBeforeMap.get(it.uid))
+              );
+            }
+          }
+        }
+      } catch (step2Err) {
+        await rollbackAddedGmailLabel(toAdd, target, step2Err);
+      }
+    } else {
+      const moveRes = await safeMove(
+        client,
+        session,
+        uidSeq,
+        target,
+        moveRetryDelaysMs
+      );
+      for (const it of validChunk) {
+        pushMappedMoveResult(it, moveRes, target, false);
+      }
+    }
+  }
+
+  return { results, executed, skipped, failed };
+}
