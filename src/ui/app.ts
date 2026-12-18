@@ -1167,10 +1167,17 @@ function renderHistoryView(): string {
   </div>`;
 }
 
-function render(): void {
+function render(opts?: { scrollSelected?: boolean }): void {
   applyTheme();
   const root = document.getElementById("app");
   if (!root) return;
+
+  // Preserve scroll positions across full re-renders so keyboard navigation doesn't jump to top
+  const prevWinScrollY = window.scrollY;
+  const prevTableScroll =
+    root.querySelector<HTMLElement>(".table-wrap")?.scrollTop ?? 0;
+  const prevRailScroll =
+    root.querySelector<HTMLElement>(".chunk-rail")?.scrollTop ?? 0;
 
   if (!state.sessionToken) {
     root.innerHTML = `
@@ -1250,6 +1257,17 @@ function render(): void {
         : ""
     }
   `;
+
+  if (prevWinScrollY > 0) window.scrollTo(0, prevWinScrollY);
+  const nextTable = root.querySelector<HTMLElement>(".table-wrap");
+  if (nextTable) nextTable.scrollTop = prevTableScroll;
+  const nextRail = root.querySelector<HTMLElement>(".chunk-rail");
+  if (nextRail) nextRail.scrollTop = prevRailScroll;
+
+  if (opts?.scrollSelected) {
+    const selRow = root.querySelector<HTMLElement>(".triage-table tr.selected");
+    selRow?.scrollIntoView({ block: "nearest", behavior: "auto" });
+  }
 }
 
 function showToast(text: string, undoBatchId?: string): void {
@@ -1745,14 +1763,14 @@ document.addEventListener("keydown", async (ev) => {
     const next = rows[Math.min(rows.length - 1, Math.max(0, idx + 1))];
     if (next) {
       state.selectedItemKey = itemSelectionKey(next);
-      render();
+      render({ scrollSelected: true });
     }
   } else if (ev.key === "k" || ev.key === "ArrowUp") {
     ev.preventDefault();
     const prev = rows[Math.max(0, idx - 1)];
     if (prev) {
       state.selectedItemKey = itemSelectionKey(prev);
-      render();
+      render({ scrollSelected: true });
     }
   } else if (ev.key === "x" || ev.key === "X") {
     const cur = rows[idx];

@@ -482,6 +482,8 @@ body {
 
 .triage-table tbody tr {
   cursor: pointer;
+  scroll-margin-top: 44px;
+  scroll-margin-bottom: 16px;
   transition: background-color 0.12s ease-out;
 }
 
