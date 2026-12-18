@@ -308,8 +308,43 @@ export class DecisionsRunner {
     private readonly repo: TriageRepository,
     private readonly secrets: SecretStore,
     private readonly fetchFn: FetchLike = fetch,
-    private readonly concurrency = 6
+    private readonly concurrency = 4
   ) {}
+
+  private async postDecisionWithRetry(
+    apiKey: string,
+    payload: Record<string, unknown>
+  ): Promise<Record<string, unknown>> {
+    const maxRetries = 4;
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      const res = await this.fetchFn(DECISIONS_ENDPOINT, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-goog-api-key": apiKey,
+        },
+        body: JSON.stringify(payload),
+      });
+      if (res.ok) {
+        return (await res.json()) as Record<string, unknown>;
+      }
+      if ((res.status === 429 || res.status === 503) && attempt < maxRetries) {
+        const retryAfterSec = Number(res.headers?.get?.("retry-after") ?? "");
+        const baseMs =
+          Number.isFinite(retryAfterSec) && retryAfterSec > 0
+            ? Math.min(15_000, retryAfterSec * 1000)
+            : 800 * Math.pow(2, attempt);
+        const jitterMs = Math.floor(Math.random() * 350);
+        await new Promise((r) => setTimeout(r, baseMs + jitterMs));
+        continue;
+      }
+      const errText = await res.text();
+      throw new Error(
+        `Decisions API error (${res.status}): ${errText.slice(0, 200)}`
+      );
+    }
+    throw new Error("Decisions API retry loop exhausted.");
+  }
 
   async getApiKey(): Promise<string | null> {
     const stored = await this.secrets.get(GEMINI_API_KEY_SECRET);
@@ -467,6 +502,12 @@ export class DecisionsRunner {
     const results: DecisionItemResult[] = new Array(messages.length);
     let totalTokens = 0;
     let totalCalls = 0;
+    // Deduplicate identical-context messages within one batch (prevents Google's
+    // per-second identical-payload 429 QPS limit on repetitive alerts & cuts API cost)
+    const batchDedup = new Map<
+      string,
+      Promise<ReturnType<typeof parseDecisionResponse>>
+    >();
 
     let cursor = 0;
     const worker = async () => {
@@ -529,39 +570,44 @@ export class DecisionsRunner {
           continue;
         }
 
-        const payload = {
-          model: DEFAULT_MODEL,
-          input: [
-            {
-              type: "text",
-              text: `${input.rubric.goal}\n\n${contextText}`,
-            },
-          ],
-          questions: toApiQuestions(input.rubric.questions),
-        };
+        const dedupKey = JSON.stringify([
+          msg.sender_address,
+          msg.subject,
+          msg.has_list_unsubscribe,
+          msg.folder,
+          thread.message_count,
+          thread.has_user_reply,
+          thread.has_multi_human_exchange,
+          snippet ?? "",
+        ]);
 
-        const res = await this.fetchFn(DECISIONS_ENDPOINT, {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            "x-goog-api-key": apiKey,
-          },
-          body: JSON.stringify(payload),
-        });
-
-        totalCalls++;
-        if (!res.ok) {
-          const errText = await res.text();
-          throw new Error(
-            `Decisions API error (${res.status}): ${errText.slice(0, 200)}`
+        let decisionPromise = batchDedup.get(dedupKey);
+        let reusedFromDedup = true;
+        if (!decisionPromise) {
+          reusedFromDedup = false;
+          const payload = {
+            model: DEFAULT_MODEL,
+            input: [
+              {
+                type: "text",
+                text: `${input.rubric.goal}\n\n${contextText}`,
+              },
+            ],
+            questions: toApiQuestions(input.rubric.questions),
+          };
+          decisionPromise = this.postDecisionWithRetry(apiKey, payload).then(
+            (bodyJson) => parseDecisionResponse(bodyJson, input.rubric.questions)
           );
+          batchDedup.set(dedupKey, decisionPromise);
         }
 
-        const bodyJson = (await res.json()) as Record<string, unknown>;
-        const parsed = parseDecisionResponse(bodyJson, input.rubric.questions);
-        const usedTokens =
-          parsed.inputTokens > 0 ? parsed.inputTokens : estTokens;
-        totalTokens += usedTokens;
+        const parsed = await decisionPromise;
+        if (!reusedFromDedup) {
+          totalCalls++;
+          const usedTokens =
+            parsed.inputTokens > 0 ? parsed.inputTokens : estTokens;
+          totalTokens += usedTokens;
+        }
 
         // Polarity-aware bucketing (F02):
         // - Missing/invalid answers or rubrics without explicit `act_on` ALWAYS escalate (never high_certainty).
