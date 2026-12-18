@@ -103,6 +103,25 @@ interface BatchDetail {
   items: BatchItem[];
 }
 
+type BatchSummary = Omit<BatchDetail, "items">;
+
+interface CachedPreview {
+  plain_snippet: string;
+  sanitized_html: string;
+  blocked_image_count: number;
+  expires_at: string;
+}
+
+interface BatchProgressInfo {
+  batch_id: string;
+  processed: number;
+  total: number;
+  executed: number;
+  skipped: number;
+  failed: number;
+  uncertain: number;
+}
+
 interface SenderRule {
   id: number;
   account_id: string | null;
@@ -148,10 +167,17 @@ interface AppState {
   health: HealthData | null;
   accounts: AccountInfo[];
   selectedAccountId: string | null;
-  batches: BatchDetail[];
+  batches: BatchSummary[];
+  batchDetails: Record<string, BatchDetail>;
+  previewCache: Record<string, CachedPreview>;
+  loadingBatchId: string | null;
   selectedBatchId: string | null;
   selectedItemKey: string | null;
   searchQuery: string;
+  sidebarCollapsed: boolean;
+  headerDetailsOpen: boolean;
+  expandedHistoryBatchId: string | null;
+  batchProgress: Record<string, BatchProgressInfo>;
   rules: SenderRule[];
   loadExternalImages: Record<string, boolean>;
   loadingPreviewKey: string | null;
@@ -181,9 +207,16 @@ const state: AppState = {
   accounts: [],
   selectedAccountId: null,
   batches: [],
+  batchDetails: {},
+  previewCache: {},
+  loadingBatchId: null,
   selectedBatchId: null,
   selectedItemKey: null,
   searchQuery: "",
+  sidebarCollapsed: localStorage.getItem("email-triage:sidebar-collapsed") === "1",
+  headerDetailsOpen: false,
+  expandedHistoryBatchId: null,
+  batchProgress: {},
   rules: [],
   loadExternalImages: {},
   loadingPreviewKey: null,
@@ -236,17 +269,47 @@ function itemConsentKey(
   return `${item.account_id}:${item.folder}:${item.uidvalidity}:${item.uid}`;
 }
 
+function getCachedPreview(item: BatchItem): CachedPreview | null {
+  const key = itemConsentKey(item);
+  const cached = state.previewCache[key];
+  if (cached) {
+    const exp = Date.parse(cached.expires_at);
+    if (!Number.isNaN(exp) && exp <= Date.now()) {
+      delete state.previewCache[key];
+      return null;
+    }
+    return cached;
+  }
+  if (item.has_cached_body && item.sanitized_html !== undefined) {
+    if (item.expires_at) {
+      const exp = Date.parse(item.expires_at);
+      if (!Number.isNaN(exp) && exp <= Date.now()) return null;
+    }
+    return {
+      plain_snippet: item.plain_snippet ?? "",
+      sanitized_html: item.sanitized_html,
+      blocked_image_count: item.blocked_image_count ?? 0,
+      expires_at: item.expires_at ?? "",
+    };
+  }
+  return null;
+}
+
 function isBodyFresh(item: BatchItem): boolean {
-  if (!item.has_cached_body) return false;
-  if (!item.expires_at) return true;
-  const exp = Date.parse(item.expires_at);
-  return Number.isNaN(exp) || exp > Date.now();
+  return getCachedPreview(item) !== null;
 }
 
 function evictExpiredBodiesInState(): boolean {
   let changed = false;
   const now = Date.now();
-  for (const b of state.batches) {
+  for (const [k, v] of Object.entries(state.previewCache)) {
+    const exp = Date.parse(v.expires_at);
+    if (!Number.isNaN(exp) && exp <= now) {
+      delete state.previewCache[k];
+      changed = true;
+    }
+  }
+  for (const b of Object.values(state.batchDetails)) {
     for (const it of b.items) {
       if (it.has_cached_body && it.expires_at) {
         const exp = Date.parse(it.expires_at);
@@ -269,6 +332,11 @@ function clearPrivateState(): void {
   sessionStorage.removeItem("email-triage:session");
   state.accounts = [];
   state.batches = [];
+  state.batchDetails = {};
+  state.previewCache = {};
+  state.loadingBatchId = null;
+  state.expandedHistoryBatchId = null;
+  state.batchProgress = {};
   state.rules = [];
   state.selectedBatchId = null;
   state.selectedItemKey = null;
@@ -318,7 +386,7 @@ function formatRelative(iso: string): string {
   return `${Math.floor(diffSec / 3600)}h ago`;
 }
 
-function actionLabel(batch: BatchDetail): string {
+function actionLabel(batch: Pick<BatchSummary, "action_type" | "source_label" | "target_label">): string {
   switch (batch.action_type) {
     case "trash":
       return "Trash";
@@ -337,7 +405,7 @@ function actionLabel(batch: BatchDetail): string {
   }
 }
 
-function actionVerb(batch: BatchDetail, acct: AccountInfo | null): string {
+function actionVerb(batch: Pick<BatchSummary, "action_type" | "source_label" | "target_label" | "active_count">, acct: AccountInfo | null): string {
   const n = batch.active_count.toLocaleString();
   const trashName = acct?.trash_folder || "Trash";
   switch (batch.action_type) {
@@ -456,7 +524,8 @@ let cachePurgeEpoch = 0;
 
 function purgeCachedBodiesInState(): void {
   cachePurgeEpoch++;
-  for (const b of state.batches) {
+  state.previewCache = {};
+  for (const b of Object.values(state.batchDetails)) {
     for (const it of b.items) {
       it.has_cached_body = false;
       delete it.plain_snippet;
@@ -465,6 +534,119 @@ function purgeCachedBodiesInState(): void {
       delete it.expires_at;
     }
   }
+}
+
+async function ensureBatchDetailLoaded(
+  batchId: string,
+  opts?: { force?: boolean }
+): Promise<BatchDetail | null> {
+  if (!state.sessionToken) return null;
+  if (!opts?.force && state.batchDetails[batchId]) {
+    return state.batchDetails[batchId]!;
+  }
+  const startEpoch = cachePurgeEpoch;
+  state.loadingBatchId = batchId;
+  const res = await api<{ batch: BatchDetail }>(
+    `/api/batches/${encodeURIComponent(batchId)}?include_bodies=0`
+  );
+  if (state.loadingBatchId === batchId) {
+    state.loadingBatchId = null;
+  }
+  if (startEpoch !== cachePurgeEpoch) return null;
+  if (res.ok && res.batch) {
+    state.batchDetails[batchId] = res.batch;
+    // Sync summary fields cleanly
+    const idx = state.batches.findIndex((b) => b.id === batchId);
+    if (idx >= 0) {
+      const { items: _items, ...summary } = res.batch;
+      state.batches[idx] = summary;
+    }
+    return res.batch;
+  }
+  return null;
+}
+
+const inFlightPreviewLoads = new Set<string>();
+
+async function loadCachedPreviewForItem(
+  batch: BatchDetail,
+  item: BatchItem
+): Promise<void> {
+  if (!item.has_cached_body || isBodyFresh(item) || !state.sessionToken) return;
+  const consentKey = itemConsentKey(item);
+  if (inFlightPreviewLoads.has(consentKey)) return;
+  inFlightPreviewLoads.add(consentKey);
+  const startEpoch = cachePurgeEpoch;
+  try {
+    const q = new URLSearchParams({
+      account_id: item.account_id,
+      folder: item.folder,
+      uid: String(item.uid),
+      uidvalidity: String(item.uidvalidity),
+    });
+    const res = await api<{ preview: CachedPreview | null }>(
+      `/api/messages/preview?${q.toString()}`
+    );
+    if (startEpoch !== cachePurgeEpoch) return;
+    if (res.ok && res.preview) {
+      state.previewCache[consentKey] = res.preview;
+      if (
+        state.selectedBatchId === batch.id &&
+        state.selectedItemKey === itemSelectionKey(item)
+      ) {
+        updatePreviewPaneDom(batch, item);
+      }
+    } else if (res.ok && !res.preview) {
+      item.has_cached_body = false;
+    }
+  } finally {
+    inFlightPreviewLoads.delete(consentKey);
+  }
+}
+
+function updatePreviewPaneDom(batch: BatchDetail, item: BatchItem | null): void {
+  const curPane = document.querySelector<HTMLElement>(".preview-pane");
+  if (!curPane) return;
+  const temp = document.createElement("div");
+  temp.innerHTML = renderPreviewPane(batch, item);
+  const nextPane = temp.firstElementChild;
+  if (nextPane) {
+    curPane.replaceWith(nextPane);
+  }
+}
+
+function selectItemInPlace(
+  batch: BatchDetail,
+  item: BatchItem,
+  scrollSelected: boolean
+): void {
+  const nextKey = itemSelectionKey(item);
+  const prevKey = state.selectedItemKey;
+  state.selectedItemKey = nextKey;
+  lastRenderedSelectedKey = nextKey;
+
+  const tbody = document.querySelector<HTMLElement>(".triage-table tbody");
+  if (!tbody) {
+    render({ scrollSelected });
+    return;
+  }
+  if (prevKey && prevKey !== nextKey) {
+    const prevRow = tbody.querySelector<HTMLElement>(
+      `tr[data-select-item-key="${CSS.escape(prevKey)}"]`
+    );
+    prevRow?.classList.remove("selected");
+  }
+  const nextRow = tbody.querySelector<HTMLElement>(
+    `tr[data-select-item-key="${CSS.escape(nextKey)}"]`
+  );
+  if (nextRow) {
+    nextRow.classList.add("selected");
+    if (scrollSelected) {
+      nextRow.scrollIntoView({ block: "nearest", inline: "nearest" });
+    }
+  }
+  updatePreviewPaneDom(batch, item);
+  void loadCachedPreviewForItem(batch, item);
 }
 
 async function refreshAll(): Promise<void> {
@@ -477,7 +659,7 @@ async function refreshAll(): Promise<void> {
   const [healthRes, acctRes, batchRes, ruleRes] = await Promise.all([
     api<HealthData>("/api/health"),
     api<{ accounts: AccountInfo[] }>("/api/accounts"),
-    api<{ batches: BatchDetail[] }>("/api/batches"),
+    api<{ batches: BatchSummary[] }>("/api/batches?summary=1"),
     api<{ rules: SenderRule[] }>("/api/rules"),
   ]);
 
@@ -503,14 +685,43 @@ async function refreshAll(): Promise<void> {
   }
   if (batchRes.ok) {
     state.batches = batchRes.batches;
+    // Prune cached details for batches that no longer exist
+    const validIds = new Set(state.batches.map((b) => b.id));
+    for (const id of Object.keys(state.batchDetails)) {
+      if (!validIds.has(id)) delete state.batchDetails[id];
+    }
   }
   if (ruleRes.ok) {
     state.rules = ruleRes.rules;
   }
 
+  // Determine active batch and load ONLY that batch's item metadata (no bulk HTML bodies!)
+  const pending = getPendingBatches();
+  if (pending.length > 0) {
+    const activeSummary =
+      pending.find((b) => b.id === state.selectedBatchId) ?? pending[0]!;
+    state.selectedBatchId = activeSummary.id;
+    await ensureBatchDetailLoaded(activeSummary.id, { force: true });
+  } else {
+    state.selectedBatchId = null;
+  }
+  if (state.expandedHistoryBatchId && state.batches.some((b) => b.id === state.expandedHistoryBatchId)) {
+    await ensureBatchDetailLoaded(state.expandedHistoryBatchId, { force: true });
+  }
+
+  if (startEpoch !== cachePurgeEpoch) return;
+
   evictExpiredBodiesInState();
   ensureValidSelections();
   render();
+
+  const activeBatch = getSelectedBatch();
+  if (activeBatch && state.selectedItemKey) {
+    const sel = activeBatch.items.find(
+      (i) => itemSelectionKey(i) === state.selectedItemKey
+    );
+    if (sel) void loadCachedPreviewForItem(activeBatch, sel);
+  }
 }
 
 function getSelectedAccount(): AccountInfo | null {
@@ -521,7 +732,7 @@ function getSelectedAccount(): AccountInfo | null {
   );
 }
 
-function getPendingBatches(): BatchDetail[] {
+function getPendingBatches(): BatchSummary[] {
   const acct = getSelectedAccount();
   return state.batches.filter(
     (b) =>
@@ -530,7 +741,7 @@ function getPendingBatches(): BatchDetail[] {
   );
 }
 
-function getHistoryBatches(): BatchDetail[] {
+function getHistoryBatches(): BatchSummary[] {
   const acct = getSelectedAccount();
   return state.batches.filter(
     (b) =>
@@ -545,9 +756,10 @@ function getHistoryBatches(): BatchDetail[] {
 function getSelectedBatch(): BatchDetail | null {
   const pending = getPendingBatches();
   if (pending.length === 0) return null;
-  return (
-    pending.find((b) => b.id === state.selectedBatchId) ?? pending[0] ?? null
-  );
+  const summary =
+    pending.find((b) => b.id === state.selectedBatchId) ?? pending[0] ?? null;
+  if (!summary) return null;
+  return state.batchDetails[summary.id] ?? { ...summary, items: [] };
 }
 
 function getFilteredItems(batch: BatchDetail | null): BatchItem[] {
@@ -600,7 +812,8 @@ function ensureValidSelections(): void {
  * until the user explicitly clicks "Load images".
  */
 function buildIframeSrcdoc(item: BatchItem, loadImages: boolean): string {
-  let html = item.sanitized_html ?? "";
+  const cached = getCachedPreview(item);
+  let html = cached?.sanitized_html ?? item.sanitized_html ?? "";
   if (loadImages) {
     html = html.replace(/\bdata-blocked-src=/gi, "src=");
   }
@@ -726,7 +939,9 @@ function renderPreviewPane(
           ? "Rule"
           : "Tier 1 Decisions";
 
-  const hasFreshBody = isBodyFresh(item);
+  const cachedPreview = getCachedPreview(item);
+  const hasFreshBody = cachedPreview !== null;
+  const blockedCount = cachedPreview?.blocked_image_count ?? item.blocked_image_count ?? 0;
   const srcdoc = hasFreshBody ? buildIframeSrcdoc(item, loadImgs) : "";
 
   const replyMeta = item.has_user_reply
@@ -762,7 +977,7 @@ function renderPreviewPane(
               <span>${
                 loadImgs
                   ? "External images loaded for this preview."
-                  : `External network loads blocked by CSP${(item.blocked_image_count ?? 0) > 0 ? ` (${item.blocked_image_count} image/tracker tag(s) recognized)` : ""}.`
+                  : `External images &amp; trackers blocked${blockedCount > 0 ? ` (${blockedCount} blocked)` : ""}.`
               }</span>
               <button class="btn btn-sm" data-toggle-images="${esc(consentKey)}" type="button">
                 ${loadImgs ? "Block images" : "Load images"}
@@ -771,10 +986,14 @@ function renderPreviewPane(
           <div class="preview-frame-wrap">
             <iframe class="preview-iframe" sandbox="" srcdoc="${esc(srcdoc)}" title="Sanitized email preview"></iframe>
           </div>`
-        : `<div class="empty-state" style="padding:28px 16px;border:1px dashed var(--border-strong);background:var(--bg);">
-            <p style="margin:0;">Body not downloaded or TTL expired.</p>
+        : item.has_cached_body
+          ? `<div class="empty-state" style="padding:28px 16px;border:1px dashed var(--border-strong);background:var(--bg);">
+              <p style="margin:0;">Loading cached email preview...</p>
+            </div>`
+          : `<div class="empty-state" style="padding:28px 16px;border:1px dashed var(--border-strong);background:var(--bg);">
+            <p style="margin:0;">Email body not downloaded yet.</p>
             <button class="btn btn-sm btn-solid" data-fetch-preview="${item.uid}" data-folder="${esc(item.folder)}" ${state.loadingPreviewKey === selKey ? "disabled" : ""} type="button">
-              ${state.loadingPreviewKey === selKey ? "Fetching body..." : "Fetch ephemeral preview"}
+              ${state.loadingPreviewKey === selKey ? "Loading email..." : "Load email"}
             </button>
           </div>`
     }
@@ -821,16 +1040,25 @@ function renderQueueView(acct: AccountInfo | null): string {
   const midPct = Math.max(0, Math.round((100 - highPct) * 10) / 10);
   const isBusy =
     state.busyBatchId === batch.id || batch.status === "executing";
+  const prog = state.batchProgress[batch.id];
+  const execBtnText = isBusy
+    ? prog && prog.total > 0
+      ? `Executing ${prog.processed.toLocaleString()} / ${prog.total.toLocaleString()} (${prog.executed.toLocaleString()} ok${prog.failed > 0 ? `, ${prog.failed} failed` : ""})...`
+      : "Executing on IMAP..."
+    : actionVerb(batch, acct);
 
   const replyBadge = batch.sent_sync_verified
-    ? `<strong class="${batch.replied_thread_count > 0 ? "warn-strong" : ""}">${batch.replied_thread_count} replied thread${batch.replied_thread_count === 1 ? "" : "s"} (Sent verified${batch.sent_synced_at ? ` ${esc(formatRelative(batch.sent_synced_at))}` : ""})</strong>`
-    : `<strong class="warn-strong">Reply check UNVERIFIED (sync Sent first)</strong>`;
+    ? `<strong class="${batch.replied_thread_count > 0 ? "warn-strong" : ""}">${batch.replied_thread_count} replied</strong>`
+    : `<strong class="warn-strong">Sent sync unverified</strong>`;
 
-  return `<div class="workspace-3pane">
-    <aside class="chunk-rail">
+  return `<div class="workspace-3pane${state.sidebarCollapsed ? " sidebar-collapsed" : ""}">
+    ${
+      state.sidebarCollapsed
+        ? ""
+        : `<aside class="chunk-rail">
       <div class="rail-header">
-        <span>Staged batches</span>
-        <span>${pending.length}</span>
+        <span>Staged batches (${pending.length})</span>
+        <button class="sidebar-toggle-btn" data-toggle-sidebar="1" type="button" title="Collapse batch sidebar">«</button>
       </div>
       ${pending
         .map((b) => {
@@ -846,48 +1074,46 @@ function renderQueueView(acct: AccountInfo | null): string {
             </div>
             <div class="chunk-meta">
               <span class="${actionClass(b.action_type)}">${esc(actionLabel(b))}</span>
-              <span>${isRename ? "IMAP RENAME" : `${bHigh}% high`}</span>
+              <span>${isRename ? "IMAP RENAME" : `${bHigh}% AI`}</span>
             </div>
           </button>`;
         })
         .join("")}
     </aside>
 
-    <div class="pane-resizer" data-resize="left" role="separator" aria-orientation="vertical" aria-label="Resize batches sidebar" title="Drag to resize · Double-click to reset"></div>
+    <div class="pane-resizer" data-resize="left" role="separator" aria-orientation="vertical" aria-label="Resize batches sidebar" title="Drag to resize · Double-click to reset"></div>`
+    }
 
     <main class="center-pane">
       <section class="batch-header">
         <div class="batch-header-top">
-          <div>
-            <h2 class="batch-h2">${esc(batch.title)}</h2>
-            <div class="batch-sub">${
-              batch.action_type === "rename_label"
-                ? `Whole-label rename: ${esc(batch.source_label || "?")} → ${esc(batch.target_label || "?")}`
-                : `${esc(batch.primary_sender)} | ${batch.active_count.toLocaleString()} active${batch.excluded_count > 0 ? ` (${batch.excluded_count} excluded)` : ""}`
-            }</div>
+          <div style="display:flex;align-items:center;gap:8px;min-width:0;flex:1;">
+            ${
+              state.sidebarCollapsed
+                ? `<button class="sidebar-toggle-btn" data-toggle-sidebar="1" type="button" title="Show staged batches (${pending.length})">» ${pending.length}</button>`
+                : ""
+            }
+            <div style="min-width:0;flex:1;">
+              <h2 class="batch-h2" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(batch.title)}</h2>
+              <div class="batch-sub">${
+                batch.action_type === "rename_label"
+                  ? `Whole-label rename: ${esc(batch.source_label || "?")} → ${esc(batch.target_label || "?")}`
+                  : `${esc(batch.primary_sender)} · ${batch.active_count.toLocaleString()} active${batch.excluded_count > 0 ? ` (${batch.excluded_count} excluded)` : ""}`
+              }</div>
+            </div>
           </div>
-          <span class="${actionClass(batch.action_type)}" style="font-size:13px;">${esc(actionLabel(batch))}</span>
-        </div>
-
-        <div class="invariants-row">
-          <span>Safety checks: <strong class="${batch.uidvalidity_verified ? "" : "warn-strong"}">${
-            batch.action_type === "rename_label"
-              ? "Server-side IMAP RENAME (no overwrite)"
-              : batch.uidvalidity_verified
-                ? "UIDVALIDITY verified"
-                : "UIDVALIDITY mismatch detected"
-          }</strong></span>
-          ${batch.action_type === "rename_label" ? "" : `<span>${replyBadge}</span>`}
-          <span><strong>Reversible via Undo</strong></span>
-        </div>
-
-        <div class="assessment-block">
-          <strong>Agent assessment:</strong> ${esc(batch.summary_reason)}
+          <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
+            <span class="${actionClass(batch.action_type)}" style="font-size:12.5px;">${esc(actionLabel(batch))}</span>
+            <button class="sidebar-toggle-btn" data-toggle-header-details="1" type="button">${state.headerDetailsOpen ? "Hide details ▴" : "Details ▾"}</button>
+          </div>
         </div>
 
         ${
           batch.action_type === "rename_label"
-            ? ""
+            ? `<div class="assessment-compact">
+                <span class="assessment-preview"><strong>Assessment:</strong> ${esc(batch.summary_reason)}</span>
+                <span><strong>Reversible via Undo</strong></span>
+              </div>`
             : (() => {
                 const unscoredItems = batch.items.filter(
                   (it) => !it.excluded && (it.confidence === null || it.tier === "unscored")
@@ -922,18 +1148,31 @@ function renderQueueView(acct: AccountInfo | null): string {
                   0,
                   Math.round((100 - highPct - unscoredPct) * 10) / 10
                 );
-                return `${
-                  chips.length > 0
-                    ? `<div class="invariants-row" style="margin-top:6px;"><span>Review exceptions:</span>${chips.join(" ")}</div>`
-                    : ""
-                }<div class="certainty-row">
-          <span>Certainty split</span>
-          <div class="certainty-track">
-            <div class="certainty-hi" style="width:${highPct}%;"></div>
-            <div class="certainty-mid" style="width:${tier2Pct}%;"></div>
-          </div>
-          <span><strong>${highPct}%</strong> AI Verified | <strong>${tier2Pct}%</strong> Agent${unscoredPct > 0 ? ` | <strong class="warn-strong">${unscoredPct}%</strong> Unscored` : ""}</span>
-        </div>`;
+                return `<div class="invariants-row">
+                  <span><strong class="${batch.uidvalidity_verified ? "" : "warn-strong"}">${batch.uidvalidity_verified ? "Identity verified" : "Identity mismatch"}</strong></span>
+                  <span>${replyBadge}</span>
+                  <span><strong>Reversible</strong></span>
+                  ${chips.length > 0 ? `<span>|</span>${chips.join(" ")}` : ""}
+                </div>
+                ${
+                  state.headerDetailsOpen
+                    ? `<div class="assessment-block">
+                        <strong>Agent assessment:</strong> ${esc(batch.summary_reason)}
+                        <div class="status-muted" style="margin-top:6px;font-size:11.5px;">Diagnostics: UIDVALIDITY ${batch.uidvalidity_verified ? "verified" : "MISMATCH"} · Sent ${batch.sent_sync_verified ? `verified (${esc(batch.sent_synced_at ? formatRelative(batch.sent_synced_at) : "ok")})` : "UNVERIFIED"} · Revision <code>${esc(batch.approval_revision.slice(0, 12))}</code></div>
+                      </div>
+                      <div class="certainty-row">
+                        <span>Certainty split</span>
+                        <div class="certainty-track">
+                          <div class="certainty-hi" style="width:${highPct}%;"></div>
+                          <div class="certainty-mid" style="width:${tier2Pct}%;"></div>
+                        </div>
+                        <span><strong>${highPct}%</strong> AI Verified · <strong>${tier2Pct}%</strong> Agent${unscoredPct > 0 ? ` · <strong class="warn-strong">${unscoredPct}%</strong> Unscored` : ""}</span>
+                      </div>`
+                    : `<div class="assessment-compact">
+                        <span class="assessment-preview"><strong>Assessment:</strong> ${esc(batch.summary_reason)}</span>
+                        <span style="white-space:nowrap;"><strong>${highPct}%</strong> AI${unscoredPct > 0 ? ` · <strong class="warn-strong">${unscoredPct}%</strong> Unscored` : ""}</span>
+                      </div>`
+                }`;
               })()
         }
       </section>
@@ -954,7 +1193,7 @@ function renderQueueView(acct: AccountInfo | null): string {
           state.searchQuery.trim()
             ? `<span class="warn-strong" style="font-size:12px;">Showing ${rows.length.toLocaleString()} of ${batch.total_count.toLocaleString()} — approval applies to all ${batch.active_count.toLocaleString()} active</span>
                <button class="row-btn" data-quick-filter="" type="button">Clear filter</button>`
-            : `<span class="status-muted">Sorted: unscored / lowest certainty first (${rows.length.toLocaleString()} shown)</span>`
+            : `<span class="status-muted">${state.loadingBatchId === batch.id ? "Loading batch..." : `${rows.length.toLocaleString()} messages · unscored / lowest confidence first`}</span>`
         }
       </div>
 
@@ -963,10 +1202,9 @@ function renderQueueView(acct: AccountInfo | null): string {
           <thead>
             <tr>
               <th>Subject</th>
-              <th>Date</th>
-              <th>Certainty</th>
-              <th>Tier</th>
-              <th>Action</th>
+              <th style="width:74px;">Date</th>
+              <th style="width:128px;">Confidence</th>
+              <th style="width:82px;">Action</th>
             </tr>
           </thead>
           <tbody>
@@ -982,23 +1220,22 @@ function renderQueueView(acct: AccountInfo | null): string {
                   isUnscored
                     ? "Unscored"
                     : r.tier === "tier2_agent"
-                      ? "Agent Assessed"
+                      ? "Agent"
                       : r.tier === "rule"
                         ? "Rule"
-                        : "AI Verified";
+                        : "AI";
                 return `<tr class="${isSel ? "selected " : ""}${r.excluded ? "excluded" : ""}" data-select-item-key="${esc(rKey)}">
                   <td class="subj-cell">
-                    <div>${esc(r.subject)}</div>
+                    <div class="subj-line" title="${esc(r.subject)}">${esc(r.subject)}</div>
                     <div class="subj-meta">${esc(r.sender_address)} · ${esc(r.folder)}</div>
                   </td>
                   <td style="white-space:nowrap;">${esc(formatDateShort(r.sent_at))}</td>
-                  <td>
+                  <td style="white-space:nowrap;">
                     <span class="score-cell">
                       <span class="score-num${isWarn ? " warn" : ""}">${isUnscored ? "Unscored" : `${pct}%`}</span>
-                      ${isUnscored ? "" : `<span class="score-meter"><span class="score-fill${isWarn ? " warn" : ""}" style="width:${pct}%;"></span></span>`}
+                      <span class="status-muted" style="font-size:11px;">${isUnscored ? "" : esc(tierShort)}</span>
                     </span>
                   </td>
-                  <td style="white-space:nowrap;">${esc(tierShort)}</td>
                   <td style="white-space:nowrap;">
                     <button class="row-btn" data-exclude-item="${r.uid}" data-folder="${esc(r.folder)}" data-excluded="${r.excluded ? "0" : "1"}" type="button">
                       ${r.excluded ? "Restore" : "Exclude"}
@@ -1027,7 +1264,7 @@ function renderQueueView(acct: AccountInfo | null): string {
           <button class="btn btn-sm" data-dismiss-batch="${esc(batch.id)}" ${isBusy ? "disabled" : ""} type="button">Dismiss batch</button>
         </div>
         <button class="btn ${batch.action_type === "trash" ? "btn-trash" : "btn-solid"}" data-execute-batch="${esc(batch.id)}" ${isBusy || (batch.action_type !== "rename_label" && (batch.active_count === 0 || (Boolean(state.searchQuery.trim()) && rows.length === 0))) ? "disabled" : ""} type="button" title="${Boolean(state.searchQuery.trim()) && rows.length === 0 ? "Clear filter before approving" : ""}">
-          ${isBusy ? "Executing on IMAP..." : esc(actionVerb(batch, acct))}
+          ${esc(execBtnText)}
         </button>
       </div>
     </main>
@@ -1309,20 +1546,54 @@ function renderHistoryView(): string {
                     b.action_type === "rename_label"
                       ? `${b.source_label || "?"} → ${b.target_label || "?"}`
                       : "";
+                  const hasIssues = b.failed_count > 0 || b.uncertain_count > 0;
+                  const isExpanded = state.expandedHistoryBatchId === b.id;
+                  const expandedDetail = isExpanded ? state.batchDetails[b.id] : null;
+                  const issueItems = expandedDetail
+                    ? expandedDetail.items.filter(
+                        (it) =>
+                          it.execution_state === "failed" ||
+                          it.execution_state === "uncertain" ||
+                          (it.execution_state === "skipped" && !it.excluded)
+                      )
+                    : [];
                   return `<tr>
                     <td style="white-space:nowrap;">${esc(b.executed_at ? formatRelative(b.executed_at) : formatRelative(b.created_at))}</td>
                     <td style="font-weight:600;">${esc(b.title)}</td>
                     <td class="${actionClass(b.action_type)}">${esc(actionLabel(b))}</td>
                     <td>${esc(renameSummary || summary || `${b.total_count} total`)}</td>
                     <td>${esc(b.status)}</td>
-                    <td>
+                    <td style="white-space:nowrap;">
+                      ${
+                        b.action_type !== "rename_label" && b.total_count > 0
+                          ? `<button class="row-btn" data-inspect-history="${esc(b.id)}" type="button" style="${hasIssues ? "border-color:var(--warn);color:var(--warn);" : ""}margin-right:6px;">${isExpanded ? "Hide" : hasIssues ? `Inspect (${b.failed_count + b.uncertain_count})` : "Details"}</button>`
+                          : ""
+                      }
                       ${
                         canUndo
                           ? `<button class="row-btn" data-undo-batch="${esc(b.id)}" ${state.busyBatchId === b.id ? "disabled" : ""} type="button">${state.busyBatchId === b.id ? "Undoing..." : "Undo batch"}</button>`
                           : `<span class="status-muted">${b.status === "undone" ? "Undone" : b.status === "dismissed" ? "Dismissed" : "No reversible items"}</span>`
                       }
                     </td>
-                  </tr>`;
+                  </tr>${
+                    isExpanded
+                      ? `<tr class="history-detail-row"><td colspan="6">${
+                          !expandedDetail
+                            ? `<span class="status-muted">Loading batch items...</span>`
+                            : issueItems.length === 0
+                              ? `<span class="status-muted">All ${expandedDetail.executed_count} executed items succeeded with 0 failed/uncertain items (${expandedDetail.excluded_count} excluded by user).</span>`
+                              : `<div class="history-issue-list">${issueItems
+                                  .slice(0, 100)
+                                  .map(
+                                    (it) => `<div class="history-issue-item">
+                                      <div><strong>UID ${it.uid}</strong> (${esc(it.execution_state)}) — ${esc(it.subject)} <span class="status-muted">(${esc(it.sender_address)})</span></div>
+                                      <div class="status-muted">${esc(it.last_error || "No error detail")}</div>
+                                    </div>`
+                                  )
+                                  .join("")}${issueItems.length > 100 ? `<div class="status-muted">… and ${issueItems.length - 100} more</div>` : ""}</div>`
+                        }</td></tr>`
+                      : ""
+                  }`;
                 })
                 .join("")}
             </tbody>
@@ -1522,12 +1793,59 @@ document.addEventListener("click", async (ev) => {
     return;
   }
 
+  const toggleSidebarBtn = target.closest<HTMLElement>("[data-toggle-sidebar]");
+  if (toggleSidebarBtn) {
+    state.sidebarCollapsed = !state.sidebarCollapsed;
+    localStorage.setItem(
+      "email-triage:sidebar-collapsed",
+      state.sidebarCollapsed ? "1" : "0"
+    );
+    render();
+    return;
+  }
+
+  const toggleDetailsBtn = target.closest<HTMLElement>(
+    "[data-toggle-header-details]"
+  );
+  if (toggleDetailsBtn) {
+    state.headerDetailsOpen = !state.headerDetailsOpen;
+    render();
+    return;
+  }
+
+  const inspectHistBtn = target.closest<HTMLElement>("[data-inspect-history]");
+  if (inspectHistBtn) {
+    const id = inspectHistBtn.dataset["inspectHistory"]!;
+    if (state.expandedHistoryBatchId === id) {
+      state.expandedHistoryBatchId = null;
+      render();
+      return;
+    }
+    state.expandedHistoryBatchId = id;
+    render();
+    await ensureBatchDetailLoaded(id, { force: true });
+    render();
+    return;
+  }
+
   const batchBtn = target.closest<HTMLElement>("[data-select-batch]");
   if (batchBtn) {
-    state.selectedBatchId = batchBtn.dataset["selectBatch"] ?? null;
+    const nextId = batchBtn.dataset["selectBatch"] ?? null;
+    state.selectedBatchId = nextId;
     state.selectedItemKey = null;
     ensureValidSelections();
     render();
+    if (nextId) {
+      const detail = await ensureBatchDetailLoaded(nextId);
+      if (detail && state.selectedBatchId === nextId) {
+        ensureValidSelections();
+        render();
+        const sel = detail.items.find(
+          (i) => itemSelectionKey(i) === state.selectedItemKey
+        );
+        if (sel) void loadCachedPreviewForItem(detail, sel);
+      }
+    }
     return;
   }
 
@@ -1575,7 +1893,15 @@ document.addEventListener("click", async (ev) => {
   if (toggleImg) {
     const key = toggleImg.dataset["toggleImages"]!;
     state.loadExternalImages[key] = !state.loadExternalImages[key];
-    render();
+    const batch = getSelectedBatch();
+    const sel = batch?.items.find(
+      (i) => itemSelectionKey(i) === state.selectedItemKey
+    );
+    if (batch && sel) {
+      updatePreviewPaneDom(batch, sel);
+    } else {
+      render();
+    }
     return;
   }
 
@@ -1584,25 +1910,43 @@ document.addEventListener("click", async (ev) => {
     const uid = Number(fetchPrev.dataset["fetchPreview"]);
     const folder = fetchPrev.dataset["folder"] || "INBOX";
     if (!state.selectedAccountId) return;
+    const batch = getSelectedBatch();
+    const item = batch?.items.find((i) => i.folder === folder && i.uid === uid) ?? null;
     state.loadingPreviewKey = `${folder}:${uid}`;
-    render();
-    await api("/api/messages/preview", {
-      method: "POST",
-      body: JSON.stringify({
-        account_id: state.selectedAccountId,
-        folder,
-        uid,
-      }),
-    });
+    if (batch && item) updatePreviewPaneDom(batch, item);
+    else render();
+    const prevRes = await api<{ preview: CachedPreview | null }>(
+      "/api/messages/preview",
+      {
+        method: "POST",
+        body: JSON.stringify({
+          account_id: state.selectedAccountId,
+          folder,
+          uid,
+        }),
+      }
+    );
     state.loadingPreviewKey = null;
-    await refreshAll();
+    if (prevRes.ok && prevRes.preview && item) {
+      item.has_cached_body = true;
+      state.previewCache[itemConsentKey(item)] = prevRes.preview;
+    }
+    if (batch && item) updatePreviewPaneDom(batch, item);
+    else await refreshAll();
     return;
   }
 
   const row = target.closest<HTMLElement>("[data-select-item-key]");
   if (row && !target.closest("button")) {
-    state.selectedItemKey = row.dataset["selectItemKey"] ?? null;
-    render();
+    const key = row.dataset["selectItemKey"] ?? null;
+    const batch = getSelectedBatch();
+    const item = key && batch ? batch.items.find((i) => itemSelectionKey(i) === key) : null;
+    if (batch && item) {
+      selectItemInPlace(batch, item, false);
+    } else {
+      state.selectedItemKey = key;
+      render();
+    }
     return;
   }
 
@@ -1636,6 +1980,7 @@ document.addEventListener("click", async (ev) => {
       }),
     });
     state.busyBatchId = null;
+    delete state.batchProgress[batchId];
     if (!res.ok) {
       showToast(`Execution error: ${res.error}`);
     } else if (targetBatch?.action_type === "rename_label") {
@@ -1679,6 +2024,7 @@ document.addEventListener("click", async (ev) => {
       body: "{}",
     });
     state.busyBatchId = null;
+    delete state.batchProgress[batchId];
     if (!res.ok) {
       showToast(`Undo error: ${res.error}`);
     } else {
@@ -1830,9 +2176,11 @@ document.addEventListener("change", (ev) => {
     state.selectedAccountId = target.value;
     state.selectedBatchId = null;
     state.selectedItemKey = null;
+    state.expandedHistoryBatchId = null;
     state.loadExternalImages = {};
     ensureValidSelections();
     render();
+    void refreshAll();
   }
 });
 
@@ -1964,15 +2312,13 @@ document.addEventListener("keydown", async (ev) => {
     ev.preventDefault();
     const next = rows[Math.min(rows.length - 1, Math.max(0, idx + 1))];
     if (next) {
-      state.selectedItemKey = itemSelectionKey(next);
-      render({ scrollSelected: true });
+      selectItemInPlace(batch, next, true);
     }
   } else if (ev.key === "k" || ev.key === "ArrowUp") {
     ev.preventDefault();
     const prev = rows[Math.max(0, idx - 1)];
     if (prev) {
-      state.selectedItemKey = itemSelectionKey(prev);
-      render({ scrollSelected: true });
+      selectItemInPlace(batch, prev, true);
     }
   } else if (ev.key === "x" || ev.key === "X") {
     const cur = rows[idx];
@@ -2001,17 +2347,24 @@ document.addEventListener("keydown", async (ev) => {
     if (cur && !isBodyFresh(cur) && state.selectedAccountId) {
       ev.preventDefault();
       state.loadingPreviewKey = itemSelectionKey(cur);
-      render();
-      await api("/api/messages/preview", {
-        method: "POST",
-        body: JSON.stringify({
-          account_id: state.selectedAccountId,
-          folder: cur.folder,
-          uid: cur.uid,
-        }),
-      });
+      updatePreviewPaneDom(batch, cur);
+      const prevRes = await api<{ preview: CachedPreview | null }>(
+        "/api/messages/preview",
+        {
+          method: "POST",
+          body: JSON.stringify({
+            account_id: state.selectedAccountId,
+            folder: cur.folder,
+            uid: cur.uid,
+          }),
+        }
+      );
       state.loadingPreviewKey = null;
-      await refreshAll();
+      if (prevRes.ok && prevRes.preview) {
+        cur.has_cached_body = true;
+        state.previewCache[itemConsentKey(cur)] = prevRes.preview;
+      }
+      updatePreviewPaneDom(batch, cur);
     }
   }
 });
@@ -2058,6 +2411,21 @@ function connectEvents(): void {
         void refreshAll();
       });
     }
+    es.addEventListener("batch_progress", (ev) => {
+      try {
+        const data = JSON.parse((ev as MessageEvent).data) as BatchProgressInfo;
+        if (!data?.batch_id) return;
+        state.batchProgress[data.batch_id] = data;
+        const btn = document.querySelector<HTMLButtonElement>(
+          `[data-execute-batch="${CSS.escape(data.batch_id)}"]`
+        );
+        if (btn && data.total > 0) {
+          btn.textContent = `Executing ${data.processed.toLocaleString()} / ${data.total.toLocaleString()} (${data.executed.toLocaleString()} ok${data.failed > 0 ? `, ${data.failed} failed` : ""})...`;
+        }
+      } catch {
+        // ignore malformed SSE progress frame
+      }
+    });
     es.addEventListener("cache_purged", () => {
       // R2-14b: Immediately evict cached previews from browser memory & invalidate overlapping fetches
       purgeCachedBodiesInState();

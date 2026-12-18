@@ -124,7 +124,18 @@ export interface ImapEngineInterface {
 
   executeActionBatch(
     batchId: string | ActionBatchDetail,
-    opts?: { expectedRevision?: string }
+    opts?: {
+      expectedRevision?: string;
+      onProgress?: (progress: {
+        batch_id: string;
+        processed: number;
+        total: number;
+        executed: number;
+        skipped: number;
+        failed: number;
+        uncertain: number;
+      }) => void;
+    }
   ): Promise<ImapBatchExecutionResult>;
 
   undoActionBatch(

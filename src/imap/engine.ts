@@ -1569,7 +1569,18 @@ export class ImapEngine implements ImapEngineInterface {
 
   async executeActionBatch(
     batchOrId: string | ActionBatchDetail,
-    opts?: { expectedRevision?: string }
+    opts?: {
+      expectedRevision?: string;
+      onProgress?: (progress: {
+        batch_id: string;
+        processed: number;
+        total: number;
+        executed: number;
+        skipped: number;
+        failed: number;
+        uncertain: number;
+      }) => void;
+    }
   ): Promise<ImapBatchExecutionResult> {
     const batchId = typeof batchOrId === "string" ? batchOrId : batchOrId.id;
     const preDetail = this.repo.getActionBatchDetail(batchId);
@@ -2690,6 +2701,19 @@ export class ImapEngine implements ImapEngineInterface {
               } catch {
                 // Already released during reconnect reconcile
               }
+              opts?.onProgress?.({
+                batch_id: batchId,
+                processed:
+                  executedCount +
+                  failedCount +
+                  uncertainCount +
+                  Math.max(0, skippedCount - excludedItems.length),
+                total: activeItems.length,
+                executed: executedCount,
+                skipped: Math.max(0, skippedCount - excludedItems.length),
+                failed: failedCount,
+                uncertain: uncertainCount,
+              });
             }
           }
         }

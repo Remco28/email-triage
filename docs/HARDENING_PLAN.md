@@ -80,7 +80,7 @@
 - **Fix:**
   1. Add `listActionBatchSummaries()` in `TriageRepository` returning metadata/counts only (`GET /api/batches?summary=1` or default summary list + `GET /api/batches/:id` for selected batch items without full HTML bodies + `GET /api/batches/:id/items/:uid/preview` on selection).
   2. Scope SSE refresh events so a background sync doesn't re-fetch every historical batch.
-- **Status:** [ ] Pending (Next up — Milestone C)
+- **Status:** [x] Done (`listActionBatchSummaries()` + `GET /api/batches?summary=1` + `GET /api/batches/:id?include_bodies=0` + `GET /api/messages/preview` cache-only endpoint; UI loads only the active batch and 1 email preview on demand)
 
 ### C2. Surgical DOM Updates & Laptop Viewport Density
 - **Problem:** `J`/`K` navigation triggers full `innerHTML` replacement (130–206 ms at 1,000 rows), and 1366×768 shows only ~2 visible email rows.
@@ -88,7 +88,7 @@
   1. Update only previous/next `.selected` row class + preview pane on `J`/`K` navigation (no full table rebuild).
   2. Tighten batch header chrome (collapsible assessment, single-line safety bar, combined Certainty/Source column, collapsible batch sidebar) targeting **8+ visible rows at 1366×768**.
   3. Human-friendly wording with expandable diagnostics, plus live chunk execution progress (`Archiving — 650 of 1,000`) and expandable failed/uncertain item drill-down in History.
-- **Status:** [ ] Pending (Milestone C)
+- **Status:** [x] Done (surgical `selectItemInPlace` DOM toggle on `J`/`K` & row click, collapsible batch sidebar + collapsible assessment/diagnostics header, compact 4-column table, live `batch_progress` SSE updates, and History inline failed/uncertain item drill-down)
 
 ### C3. Incremental Structural Extraction
 - **Fix:** After Milestones A–C2 are green and verified, incrementally extract `src/imap/engine.ts` (`operations/trash.ts`, `archive.ts`, `label.ts`, `relabel.ts`, `rename.ts`, `undo.ts`), `src/db/repository.ts`, and shared MCP Zod schemas (`src/mcp/schemas.ts`) without changing behavior.

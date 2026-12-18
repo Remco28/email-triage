@@ -197,6 +197,18 @@ export interface ActionBatchDetail extends ActionBatchRecord {
   items: ActionBatchItemView[];
 }
 
+export type ActionBatchSummary = Omit<ActionBatchDetail, "items">;
+
+export interface BatchExecutionProgress {
+  batch_id: string;
+  processed: number;
+  total: number;
+  executed: number;
+  skipped: number;
+  failed: number;
+  uncertain: number;
+}
+
 export interface SyncMetricsRecord {
   account_id: string;
   window_date: string;

@@ -936,17 +936,22 @@ export async function startDaemon(opts?: DaemonOptions): Promise<RunningDaemon> 
         if (req.method === "GET" && path === "/api/batches") {
           const accountId = url.searchParams.get("account_id") || undefined;
           const status = url.searchParams.get("status") as BatchStatus | null;
-          const batches = repo.listActionBatches(
-            accountId,
-            status ?? undefined
-          );
+          const summaryOnly =
+            url.searchParams.get("summary") === "1" ||
+            url.searchParams.get("summary") === "true";
+          const batches = summaryOnly
+            ? repo.listActionBatchSummaries(accountId, status ?? undefined)
+            : repo.listActionBatches(accountId, status ?? undefined);
           return jsonResponse({ ok: true, batches });
         }
 
         const batchDetailMatch = path.match(/^\/api\/batches\/([^/]+)$/);
         if (req.method === "GET" && batchDetailMatch) {
           const batchId = decodeURIComponent(batchDetailMatch[1]!);
-          const batch = repo.getActionBatchDetail(batchId);
+          const includeBodies =
+            url.searchParams.get("include_bodies") !== "0" &&
+            url.searchParams.get("include_bodies") !== "false";
+          const batch = repo.getActionBatchDetail(batchId, { includeBodies });
           if (!batch) return errorResponse("Batch not found.", 404);
           return jsonResponse({ ok: true, batch });
         }
@@ -1027,6 +1032,9 @@ export async function startDaemon(opts?: DaemonOptions): Promise<RunningDaemon> 
           server.timeout(req, 0);
           const result = await imap.executeActionBatch(batchId, {
             expectedRevision,
+            onProgress: (progress) => {
+              broadcast("batch_progress", progress);
+            },
           });
           const updated = repo.getActionBatchDetail(batchId);
           broadcast("batch_executed", { batch_id: batchId, result });
@@ -1063,7 +1071,25 @@ export async function startDaemon(opts?: DaemonOptions): Promise<RunningDaemon> 
           return jsonResponse({ ok: true });
         }
 
-        // ---------- On-Demand Email Preview Fetch ----------
+        // ---------- On-Demand Email Preview Fetch (Cache Read + Live IMAP Fetch) ----------
+        if (req.method === "GET" && path === "/api/messages/preview") {
+          const accountId = url.searchParams.get("account_id") || "";
+          const folder = url.searchParams.get("folder") || "INBOX";
+          const uid = Number(url.searchParams.get("uid") || "0");
+          const uvParam = url.searchParams.get("uidvalidity");
+          const uidvalidity = uvParam ? Number(uvParam) : undefined;
+          if (!accountId || !Number.isInteger(uid) || uid <= 0) {
+            return errorResponse("account_id and positive integer uid are required.", 400);
+          }
+          const preview = repo.getEphemeralBody(
+            accountId,
+            folder,
+            uid,
+            uidvalidity && Number.isFinite(uidvalidity) ? uidvalidity : undefined
+          );
+          return jsonResponse({ ok: true, preview });
+        }
+
         if (req.method === "POST" && path === "/api/messages/preview") {
           const body = (await req.json()) as {
             account_id?: string;

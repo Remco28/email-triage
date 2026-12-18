@@ -12,6 +12,7 @@ import {
   type ActionBatchItemRecord,
   type ActionBatchItemView,
   type ActionBatchRecord,
+  type ActionBatchSummary,
   type ActionType,
   type AuthType,
   type BatchItemExecutionState,
@@ -2097,6 +2098,218 @@ export class TriageRepository {
     tx();
   }
 
+  /**
+   * Lightweight batch list returning metadata, counts, and approval_revision WITHOUT
+   * loading per-item rows or cached HTML bodies (scales smoothly to 20,000+ staged messages).
+   */
+  listActionBatchSummaries(
+    accountId?: string | null,
+    status?: BatchStatus
+  ): ActionBatchSummary[] {
+    const where: string[] = [];
+    const params: Array<string> = [];
+    if (accountId) {
+      where.push("b.account_id = ?");
+      params.push(accountId);
+    }
+    if (status) {
+      where.push("b.status = ?");
+      params.push(status);
+    }
+    const clause = where.length ? `WHERE ${where.join(" AND ")}` : "";
+
+    const batchRows = this.db
+      .query(
+        `SELECT
+          b.*,
+          COUNT(bi.uid) AS total_count,
+          COALESCE(SUM(CASE WHEN bi.excluded = 0 THEN 1 ELSE 0 END), 0) AS active_count,
+          COALESCE(SUM(CASE WHEN bi.excluded = 1 THEN 1 ELSE 0 END), 0) AS excluded_count,
+          COALESCE(SUM(CASE WHEN bi.execution_state = 'executed' THEN 1 ELSE 0 END), 0) AS executed_count,
+          COALESCE(SUM(CASE WHEN bi.execution_state = 'failed' THEN 1 ELSE 0 END), 0) AS failed_count,
+          COALESCE(SUM(CASE WHEN bi.execution_state = 'skipped' THEN 1 ELSE 0 END), 0) AS skipped_count,
+          COALESCE(SUM(CASE WHEN bi.execution_state = 'uncertain' THEN 1 ELSE 0 END), 0) AS uncertain_count,
+          COALESCE(SUM(CASE WHEN bi.confidence < 0 OR bi.tier = 'unscored' THEN 1 ELSE 0 END), 0) AS unscored_count,
+          COALESCE(SUM(CASE WHEN bi.confidence >= 0.9 AND bi.tier = 'tier1_decisions' THEN 1 ELSE 0 END), 0) AS high_certainty_count
+        FROM action_batches b
+        LEFT JOIN action_batch_items bi ON bi.batch_id = b.id
+        ${clause}
+        GROUP BY b.id
+        ORDER BY b.created_at DESC`
+      )
+      .all(...params) as Array<Record<string, unknown>>;
+
+    if (batchRows.length === 0) return [];
+
+    // Pre-fetch per-account Sent sync status and folder UIDVALIDITY maps once
+    const sentStatusByAccount = new Map<
+      string,
+      ReturnType<TriageRepository["getSentSyncStatus"]>
+    >();
+    const folderUvByAccount = new Map<string, Map<string, number>>();
+    for (const r of batchRows) {
+      const aid = String(r["account_id"]);
+      if (!sentStatusByAccount.has(aid)) {
+        sentStatusByAccount.set(aid, this.getSentSyncStatus(aid));
+        folderUvByAccount.set(
+          aid,
+          new Map(
+            this.listFolderStates(aid).map((fs) => [fs.folder, fs.uidvalidity])
+          )
+        );
+      }
+    }
+
+    const batchIds = batchRows.map((r) => String(r["id"]));
+    const idPlaceholders = batchIds.map(() => "?").join(", ");
+
+    // Top sender + distinct sender count per batch in a single grouped query
+    const senderRows = this.db
+      .query(
+        `SELECT bi.batch_id, COALESCE(m.sender_address, 'unknown') AS sender_address, COUNT(*) AS cnt
+         FROM action_batch_items bi
+         LEFT JOIN messages m
+           ON m.account_id = bi.account_id AND m.folder = bi.folder AND m.uid = bi.uid AND m.uidvalidity = bi.uidvalidity
+         WHERE bi.batch_id IN (${idPlaceholders})
+         GROUP BY bi.batch_id, COALESCE(m.sender_address, 'unknown')
+         ORDER BY bi.batch_id, cnt DESC`
+      )
+      .all(...batchIds) as Array<{
+      batch_id: string;
+      sender_address: string;
+      cnt: number;
+    }>;
+    const sendersByBatch = new Map<
+      string,
+      Array<{ sender_address: string; cnt: number }>
+    >();
+    for (const sr of senderRows) {
+      const list = sendersByBatch.get(sr.batch_id) ?? [];
+      list.push({ sender_address: sr.sender_address, cnt: sr.cnt });
+      sendersByBatch.set(sr.batch_id, list);
+    }
+
+    // Check UIDVALIDITY per batch & compute approval_revision for pending batches cleanly
+    const uvMismatchRows = this.db
+      .query(
+        `SELECT DISTINCT bi.batch_id, bi.account_id, bi.folder, bi.uidvalidity
+         FROM action_batch_items bi
+         WHERE bi.batch_id IN (${idPlaceholders})`
+      )
+      .all(...batchIds) as Array<{
+      batch_id: string;
+      account_id: string;
+      folder: string;
+      uidvalidity: number;
+    }>;
+    const uvFailedBatches = new Set<string>();
+    for (const ur of uvMismatchRows) {
+      const liveUv = folderUvByAccount.get(ur.account_id)?.get(ur.folder);
+      if (liveUv !== undefined && liveUv !== ur.uidvalidity) {
+        uvFailedBatches.add(ur.batch_id);
+      }
+    }
+
+    // Active fingerprint rows ONLY for pending/executing batches (so historical executed batches do zero work)
+    const pendingIds = batchRows
+      .filter((r) => {
+        const st = String(r["status"]);
+        return st === "pending" || st === "executing";
+      })
+      .map((r) => String(r["id"]));
+    const activeItemsByBatch = new Map<string, string[]>();
+    if (pendingIds.length > 0) {
+      const pHolders = pendingIds.map(() => "?").join(", ");
+      const fpRows = this.db
+        .query(
+          `SELECT batch_id, folder, uidvalidity, uid
+           FROM action_batch_items
+           WHERE batch_id IN (${pHolders}) AND excluded = 0 AND execution_state = 'pending'`
+        )
+        .all(...pendingIds) as Array<{
+        batch_id: string;
+        folder: string;
+        uidvalidity: number;
+        uid: number;
+      }>;
+      for (const fr of fpRows) {
+        const arr = activeItemsByBatch.get(fr.batch_id) ?? [];
+        arr.push(`${fr.folder}:${fr.uidvalidity}:${fr.uid}`);
+        activeItemsByBatch.set(fr.batch_id, arr);
+      }
+    }
+
+    return batchRows.map((bRow) => {
+      const id = String(bRow["id"]);
+      const aid = String(bRow["account_id"]);
+      const actionType = String(bRow["action_type"]) as ActionType;
+      const sourceLabel = (bRow["source_label"] as string | null) ?? null;
+      const targetLabel = (bRow["target_label"] as string | null) ?? null;
+      const totalCount = Number(bRow["total_count"] ?? 0);
+      const highCertainty = Number(bRow["high_certainty_count"] ?? 0);
+      const unscoredCount = Number(bRow["unscored_count"] ?? 0);
+      const escalated = Math.max(0, totalCount - highCertainty - unscoredCount);
+
+      const senders = sendersByBatch.get(id) ?? [];
+      let primarySender =
+        actionType === "rename_label"
+          ? `${sourceLabel ?? "?"} → ${targetLabel ?? "?"}`
+          : "multiple senders";
+      if (senders.length === 1) {
+        primarySender = senders[0]!.sender_address;
+      } else if (senders.length > 1) {
+        primarySender = `${senders[0]!.sender_address} (+${senders.length - 1} more)`;
+      }
+
+      const activeFp = (activeItemsByBatch.get(id) ?? []).sort();
+      const approvalRevision = createHash("sha256")
+        .update(
+          JSON.stringify({
+            id,
+            action_type: actionType,
+            source_label: sourceLabel,
+            target_label: targetLabel,
+            active: activeFp,
+          })
+        )
+        .digest("hex")
+        .slice(0, 24);
+
+      const sentStatus = sentStatusByAccount.get(aid)!;
+
+      return {
+        id,
+        account_id: aid,
+        title: String(bRow["title"]),
+        action_type: actionType,
+        source_label: sourceLabel,
+        target_label: targetLabel,
+        summary_reason: String(bRow["summary_reason"]),
+        status: String(bRow["status"]) as BatchStatus,
+        created_by: String(bRow["created_by"]) as "user" | "agent",
+        created_at: String(bRow["created_at"]),
+        executed_at: (bRow["executed_at"] as string | null) ?? null,
+        undone_at: (bRow["undone_at"] as string | null) ?? null,
+        total_count: totalCount,
+        active_count: Number(bRow["active_count"] ?? 0),
+        excluded_count: Number(bRow["excluded_count"] ?? 0),
+        executed_count: Number(bRow["executed_count"] ?? 0),
+        failed_count: Number(bRow["failed_count"] ?? 0),
+        skipped_count: Number(bRow["skipped_count"] ?? 0),
+        uncertain_count: Number(bRow["uncertain_count"] ?? 0),
+        high_certainty_count: highCertainty,
+        escalated_count: escalated,
+        unscored_count: unscoredCount,
+        replied_thread_count: 0,
+        primary_sender: primarySender,
+        approval_revision: approvalRevision,
+        uidvalidity_verified: !uvFailedBatches.has(id),
+        sent_sync_verified: sentStatus.verified,
+        sent_synced_at: sentStatus.syncedAt,
+      };
+    });
+  }
+
   listActionBatches(
     accountId?: string | null,
     status?: BatchStatus
@@ -2123,7 +2336,11 @@ export class TriageRepository {
       .filter((b): b is ActionBatchDetail => b !== null);
   }
 
-  getActionBatchDetail(batchId: string): ActionBatchDetail | null {
+  getActionBatchDetail(
+    batchId: string,
+    opts?: { includeBodies?: boolean }
+  ): ActionBatchDetail | null {
+    const includeBodies = opts?.includeBodies ?? true;
     const bRow = this.db
       .query("SELECT * FROM action_batches WHERE id = ?")
       .get(batchId) as Record<string, unknown> | null;
@@ -2144,7 +2361,16 @@ export class TriageRepository {
       undone_at: (bRow["undone_at"] as string | null) ?? null,
     };
 
-    // UIDVALIDITY-guarded joins (F14) so reused UIDs never attach mismatched headers or bodies
+    // UIDVALIDITY-guarded joins (F14) so reused UIDs never attach mismatched headers or bodies.
+    // When includeBodies=false, return only has_cached_body boolean + expires_at without transferring HTML!
+    const bodySelect = includeBodies
+      ? `eb.plain_snippet AS eb_plain_snippet,
+          eb.sanitized_html AS eb_sanitized_html,
+          eb.blocked_image_count AS eb_blocked_image_count,
+          eb.expires_at AS eb_expires_at`
+      : `CASE WHEN eb.uid IS NOT NULL THEN 1 ELSE 0 END AS eb_has_cached,
+          eb.expires_at AS eb_expires_at`;
+
     const itemRows = this.db
       .query(
         `SELECT
@@ -2155,10 +2381,7 @@ export class TriageRepository {
           m.sent_at AS m_sent_at,
           m.size_bytes AS m_size_bytes,
           m.thread_key AS m_thread_key,
-          eb.plain_snippet AS eb_plain_snippet,
-          eb.sanitized_html AS eb_sanitized_html,
-          eb.blocked_image_count AS eb_blocked_image_count,
-          eb.expires_at AS eb_expires_at
+          ${bodySelect}
         FROM action_batch_items bi
         LEFT JOIN messages m
           ON m.account_id = bi.account_id AND m.folder = bi.folder AND m.uid = bi.uid AND m.uidvalidity = bi.uidvalidity
@@ -2230,8 +2453,9 @@ export class TriageRepository {
       if (hasUserReply) repliedCount++;
       senderCounts.set(senderAddr, (senderCounts.get(senderAddr) ?? 0) + 1);
 
-      const hasCached =
-        r["eb_plain_snippet"] !== null && r["eb_plain_snippet"] !== undefined;
+      const hasCached = includeBodies
+        ? r["eb_plain_snippet"] !== null && r["eb_plain_snippet"] !== undefined
+        : Boolean(r["eb_has_cached"]);
 
       return {
         batch_id: batchId,
@@ -2266,14 +2490,16 @@ export class TriageRepository {
         has_user_reply: hasUserReply,
         thread_message_count: threadInfo?.count ?? 1,
         has_cached_body: hasCached,
-        ...(hasCached
+        ...(includeBodies && hasCached
           ? {
               plain_snippet: String(r["eb_plain_snippet"]),
               sanitized_html: String(r["eb_sanitized_html"]),
               blocked_image_count: Number(r["eb_blocked_image_count"] ?? 0),
               expires_at: String(r["eb_expires_at"]),
             }
-          : {}),
+          : hasCached && r["eb_expires_at"]
+            ? { expires_at: String(r["eb_expires_at"]) }
+            : {}),
       };
     });
 

@@ -220,6 +220,44 @@ describe("Milestone 5: End-to-End Daemon + UI API + Undo + Clean Install Footpri
       batch: { approval_revision: string };
     };
 
+    // 5b. Verify C1 summary-only batch list, include_bodies=0 detail, and on-demand cached preview read
+    const sumRes = await fetch(`${daemon.url}/api/batches?summary=1`, {
+      headers: humanHeaders,
+    });
+    expect(sumRes.status).toBe(200);
+    const sumJson = (await sumRes.json()) as {
+      ok: boolean;
+      batches: Array<{ id: string; approval_revision: string; active_count: number; items?: unknown }>;
+    };
+    const summaryRow = sumJson.batches.find((b) => b.id === batchId)!;
+    expect(summaryRow.items).toBeUndefined();
+    expect(summaryRow.active_count).toBe(3);
+    expect(summaryRow.approval_revision).toBe(exclJson.batch.approval_revision);
+
+    const lightDetailRes = await fetch(
+      `${daemon.url}/api/batches/${batchId}?include_bodies=0`,
+      { headers: humanHeaders }
+    );
+    expect(lightDetailRes.status).toBe(200);
+    const lightDetailJson = (await lightDetailRes.json()) as {
+      ok: boolean;
+      batch: { items: Array<{ uid: number; has_cached_body: boolean; sanitized_html?: string }> };
+    };
+    const item1Light = lightDetailJson.batch.items.find((i) => i.uid === 1)!;
+    expect(item1Light.has_cached_body).toBe(true);
+    expect(item1Light.sanitized_html).toBeUndefined();
+
+    const cachedPrevRes = await fetch(
+      `${daemon.url}/api/messages/preview?account_id=${encodeURIComponent(accountId)}&folder=INBOX&uid=1`,
+      { headers: humanHeaders }
+    );
+    expect(cachedPrevRes.status).toBe(200);
+    const cachedPrevJson = (await cachedPrevRes.json()) as {
+      ok: boolean;
+      preview: { sanitized_html: string } | null;
+    };
+    expect(cachedPrevJson.preview?.sanitized_html).toBeTruthy();
+
     // 6. User clicks Approve & Move to Trash in UI (bound to exact reviewed revision)
     const execRes = await fetch(`${daemon.url}/api/batches/${batchId}/execute`, {
       method: "POST",
