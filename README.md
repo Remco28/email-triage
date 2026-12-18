@@ -8,9 +8,11 @@ Ask your AI assistant to sort your inbox. **You decide what moves.** Email Triag
 
 https://github.com/user-attachments/assets/60e921bc-ca9b-473e-b093-903236e921af
 
-[Download the MP4](https://raw.githubusercontent.com/Remco28/email-triage/main/docs/media/email-triage.mp4) · [English captions](docs/media/email-triage.en.srt)
+[Watch with captions and chapters](https://remco28.github.io/email-triage/) · [Download the MP4](https://raw.githubusercontent.com/Remco28/email-triage/main/docs/media/email-triage.mp4) · [English captions](docs/media/email-triage.en.srt)
 
 The mailbox is fictional. The review screen, confidence scores, and Undo demonstration are real. We still have no idea why Pants Warehouse emails Pat so often.
+
+**[Try Pat’s inbox](https://remco28.github.io/email-triage/#demo)** in your browser. Adjust the confidence threshold, exclude a message, approve a batch, then undo it. The simulation uses preset scores and requires no account or installation. [Estimate scoring costs with Murray](https://remco28.github.io/email-triage/#cost).
 
 [Get started](#get-started) · [How scoring works](#how-scoring-works) · [Privacy and permissions](#privacy-and-permissions) · [Install and remove shortcuts](#install-and-remove-shortcuts)
 
