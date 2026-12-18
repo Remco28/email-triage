@@ -144,6 +144,8 @@ export class MockImapServer {
   public readonly mailboxes = new Map<string, MockMailbox>();
   public readonly capabilities: string[];
   public readonly rejectCommands = new Set<string>();
+  public rejectNextMoveCount = 0;
+  public totalMoveAttempts = 0;
   public totalConnectionsOpened = 0;
   public currentConnections = 0;
   public maxConcurrentConnections = 0;
@@ -596,6 +598,14 @@ export class MockImapServer {
 
     if (upper.startsWith("UID COPY ") || upper.startsWith("UID MOVE ")) {
       const isMove = upper.startsWith("UID MOVE ");
+      if (isMove) {
+        this.totalMoveAttempts++;
+      }
+      if (isMove && this.rejectNextMoveCount > 0) {
+        this.rejectNextMoveCount--;
+        send(`${tag} NO [TRYAGAIN] Mock transient MOVE throttle`);
+        return;
+      }
       if (isMove && this.rejectCommands.has("MOVE")) {
         send(`${tag} NO Mock MOVE rejected`);
         return;

@@ -221,8 +221,24 @@ export class ImapEngine implements ImapEngineInterface {
       preflightThreshold?: number;
       bandwidthWarnBytes?: number;
       bandwidthPauseBytes?: number;
+      chunkDelayMs?: number;
+      moveRetryDelaysMs?: number[];
     }
   ) {}
+
+  private getChunkDelayMs(): number {
+    if (typeof this.opts?.chunkDelayMs === "number") {
+      return Math.max(0, this.opts.chunkDelayMs);
+    }
+    return this.opts?.allowInsecureLocalTest ? 0 : 250;
+  }
+
+  private getMoveRetryDelaysMs(): number[] {
+    if (Array.isArray(this.opts?.moveRetryDelaysMs)) {
+      return this.opts.moveRetryDelaysMs;
+    }
+    return this.opts?.allowInsecureLocalTest ? [10, 20] : [1500, 4000];
+  }
 
   private getSession(accountId: string): AccountSession {
     let s = this.sessions.get(accountId);
@@ -425,20 +441,58 @@ export class ImapEngine implements ImapEngineInterface {
     destination: string
   ): Promise<{ uidMap?: Map<number, number>; uidValidity: number | null }> {
     if (session.capabilities.has("MOVE")) {
-      const res = await client.messageMove(uidSeq, destination, { uid: true });
-      if (!res || typeof res !== "object") {
-        throw new Error(
-          `IMAP UID MOVE to "${destination}" was rejected by server.`
-        );
+      const retryDelays = this.getMoveRetryDelaysMs();
+      const targetUids = uidSeq
+        .split(",")
+        .map((s) => Number(s.trim()))
+        .filter((n) => Number.isInteger(n) && n > 0);
+
+      for (let attempt = 0; attempt <= retryDelays.length; attempt++) {
+        const res = await client.messageMove(uidSeq, destination, { uid: true });
+        if (res && typeof res === "object") {
+          const uv =
+            "uidValidity" in res && res.uidValidity !== undefined
+              ? Number(res.uidValidity)
+              : null;
+          return {
+            uidMap:
+              "uidMap" in res
+                ? (res.uidMap as Map<number, number> | undefined)
+                : undefined,
+            uidValidity: uv && Number.isFinite(uv) ? uv : null,
+          };
+        }
+
+        // ImapFlow.messageMove catches IMAP NO (e.g. Gmail transient throttle/[TRYAGAIN])
+        // and returns false. Only retry if the connection is still usable AND live UID SEARCH
+        // proves EVERY target UID is still untouched in the source folder (zero double-moves).
+        if (
+          attempt < retryDelays.length &&
+          client.usable &&
+          targetUids.length > 0
+        ) {
+          await sleep(retryDelays[attempt]!);
+          if (!client.usable) break;
+          const stillPresent = await client.search(
+            { uid: uidSeq },
+            { uid: true }
+          );
+          if (Array.isArray(stillPresent)) {
+            const presentSet = new Set(stillPresent);
+            if (
+              presentSet.size === targetUids.length &&
+              targetUids.every((u) => presentSet.has(u))
+            ) {
+              continue;
+            }
+          }
+        }
+        break;
       }
-      const uv =
-        "uidValidity" in res && res.uidValidity !== undefined
-          ? Number(res.uidValidity)
-          : null;
-      return {
-        uidMap: "uidMap" in res ? (res.uidMap as Map<number, number> | undefined) : undefined,
-        uidValidity: uv && Number.isFinite(uv) ? uv : null,
-      };
+
+      throw new Error(
+        `IMAP UID MOVE to "${destination}" was rejected by server.`
+      );
     }
 
     // Explicit safe fallback ONLY when UIDPLUS is supported (never rely on ImapFlow's unsafe move.js fallback!)
@@ -1665,10 +1719,17 @@ export class ImapEngine implements ImapEngineInterface {
           byFolder.set(it.folder, arr);
         }
 
+        const chunkDelayMs = this.getChunkDelayMs();
+        let processedChunks = 0;
+
         for (const [folder, folderItems] of byFolder.entries()) {
           const chunks = chunkArray(folderItems, IMAP_MUTATION_CHUNK_SIZE);
 
           for (const chunk of chunks) {
+            if (processedChunks > 0 && chunkDelayMs > 0) {
+              await sleep(chunkDelayMs);
+            }
+            processedChunks++;
             // Reconnect cleanly before starting a new chunk if connection dropped
             const liveClient = await this.ensureConnected(session, freshAccount);
             const lock = await liveClient.getMailboxLock(folder);
@@ -2429,10 +2490,17 @@ export class ImapEngine implements ImapEngineInterface {
           byDest.set(dest, arr);
         }
 
+        const undoChunkDelayMs = this.getChunkDelayMs();
+        let undoProcessedChunks = 0;
+
         for (const [sourceFolder, items] of byDest.entries()) {
           const chunks = chunkArray(items, IMAP_MUTATION_CHUNK_SIZE);
 
           for (const chunk of chunks) {
+            if (undoProcessedChunks > 0 && undoChunkDelayMs > 0) {
+              await sleep(undoChunkDelayMs);
+            }
+            undoProcessedChunks++;
             let liveClient: ImapFlow;
             try {
               liveClient = await this.ensureConnected(session, freshAccount);

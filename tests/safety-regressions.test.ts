@@ -2247,4 +2247,133 @@ describe("Safety Regressions: Preview CSP, Sanitizer, Bounded Fetch, Vault & Ins
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  test("Bulk MOVE pacing & retry: transient NO auto-recovers via UID SEARCH, permanent failure resets triage_status from staged without touching uncertain", async () => {
+    const tmpDir = makeTempDir("email-triage-move-retry-");
+    const db = openDatabase(join(tmpDir, "test.db"));
+    const repo = new TriageRepository(db);
+    const secrets = new MemorySecretStore();
+    const srv = new MockImapServer("u@gmail.com", "pw", {
+      capabilities: ["IMAP4rev1", "UIDPLUS", "MOVE", "SPECIAL-USE", "X-GM-EXT-1"],
+      createDefaultGmailFolders: true,
+    });
+    for (let i = 1; i <= 4; i++) {
+      srv.addEmail("INBOX", {
+        flags: [],
+        gmLabels: ["\\Inbox"],
+        gmMsgid: `gm-retry-${i}`,
+        from: "news@seekingalpha.com",
+        to: ["u@gmail.com"],
+        subject: `Newsletter ${i}`,
+        date: "Thu, 18 Dec 2026 08:00:00 +0000",
+        messageId: `<retry-${i}@seekingalpha.com>`,
+        textBody: `Body ${i}`,
+      });
+    }
+    await srv.start();
+
+    const engine = new ImapEngine(repo, secrets, {
+      rejectUnauthorized: false,
+      allowInsecureLocalTest: true,
+      chunkDelayMs: 5,
+      moveRetryDelaysMs: [5, 10],
+    });
+
+    try {
+      const acct = repo.createAccount({
+        id: "acct-retry",
+        label: "RetryGmail",
+        provider_kind: "gmail",
+        username: "u@gmail.com",
+        imap_host: "127.0.0.1",
+        imap_port: srv.port,
+        use_tls: false,
+        auth_type: "app_password",
+        secret_ref: accountSecretKey("acct-retry"),
+        trash_folder: "[Gmail]/Trash",
+        sent_folder: "[Gmail]/Sent Mail",
+        archive_folder: "[Gmail]/All Mail",
+      });
+      await secrets.set(acct.secret_ref, "pw");
+      await engine.syncHeadersBatch(acct.id, "INBOX");
+      await engine.syncHeadersBatch(acct.id, "[Gmail]/Sent Mail");
+
+      // 1. Transient 1-time NO [TRYAGAIN] on UID MOVE -> UID SEARCH verifies still present -> auto-retries & succeeds
+      srv.rejectNextMoveCount = 1;
+      const b1 = repo.stageActionBatch({
+        account_id: acct.id,
+        title: "Transient retry batch",
+        action_type: "trash",
+        summary_reason: "Test retry",
+        items: [
+          { uid: 1, confidence: 0.99, reason: "Promo" },
+          { uid: 2, confidence: 0.99, reason: "Promo" },
+        ],
+        require_sent_sync: true,
+      });
+      const exec1 = await engine.executeActionBatch(b1.batch!.id);
+      expect(exec1.executed_count).toBe(2);
+      expect(exec1.failed_count).toBe(0);
+      expect(srv.totalMoveAttempts).toBe(2);
+      expect(srv.mailboxes.get("[Gmail]/Trash")!.messages.length).toBe(2);
+      expect(repo.getMessage(acct.id, "INBOX", 1)?.triage_status).toBe("executed");
+
+      // 2. Permanent MOVE rejection -> fails cleanly AND resets triage_status from 'staged' back to 'unprocessed' (so it is re-stageable)
+      srv.rejectCommands.add("MOVE");
+      const b2 = repo.stageActionBatch({
+        account_id: acct.id,
+        title: "Permanent fail batch",
+        action_type: "trash",
+        summary_reason: "Test fail reset",
+        items: [{ uid: 3, confidence: 0.99, reason: "Promo" }],
+        require_sent_sync: true,
+      });
+      expect(repo.getMessage(acct.id, "INBOX", 3)?.triage_status).toBe("staged");
+      const exec2 = await engine.executeActionBatch(b2.batch!.id);
+      expect(exec2.executed_count).toBe(0);
+      expect(exec2.failed_count).toBe(1);
+      expect(repo.getMessage(acct.id, "INBOX", 3)?.triage_status).toBe("unprocessed");
+
+      // Re-staging UID 3 via query now succeeds once MOVE works again
+      srv.rejectCommands.delete("MOVE");
+      const stageable = repo.findStageableMessages(acct.id, {
+        folder: "INBOX",
+        sender: "news@seekingalpha.com",
+        limit: 10,
+      });
+      expect(stageable.messages.map((m) => m.uid)).toContain(3);
+
+      // 3. Startup reconciliation heals legacy stranded failed-while-staged rows, while leaving 'uncertain' items untouched
+      const b3 = repo.stageActionBatch({
+        account_id: acct.id,
+        title: "Uncertain vs failed heal",
+        action_type: "trash",
+        summary_reason: "Test startup heal",
+        items: [
+          { uid: 3, confidence: 0.99, reason: "Promo" },
+          { uid: 4, confidence: 0.99, reason: "Promo" },
+        ],
+        require_sent_sync: true,
+      });
+      // Simulate legacy DB state: UID 3 failed while still 'staged'; UID 4 uncertain while still 'staged'
+      db.query(
+        "UPDATE action_batches SET status = 'executed', executed_at = '2026-12-18T00:00:00Z' WHERE id = ?"
+      ).run(b3.batch!.id);
+      db.query(
+        "UPDATE action_batch_items SET execution_state = 'failed' WHERE batch_id = ? AND uid = 3"
+      ).run(b3.batch!.id);
+      db.query(
+        "UPDATE action_batch_items SET execution_state = 'uncertain' WHERE batch_id = ? AND uid = 4"
+      ).run(b3.batch!.id);
+
+      repo.reconcileInterruptedBatchesOnStartup();
+      expect(repo.getMessage(acct.id, "INBOX", 3)?.triage_status).toBe("unprocessed");
+      expect(repo.getMessage(acct.id, "INBOX", 4)?.triage_status).toBe("staged");
+    } finally {
+      await engine.closeAll();
+      await srv.stop();
+      db.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

@@ -2121,6 +2121,26 @@ export class TriageRepository {
        WHERE account_id = (SELECT account_id FROM action_batches WHERE id = ?)
          AND folder = ? AND uid = ?`
     );
+    const resetFailedMsg = this.db.query(
+      `UPDATE messages
+       SET triage_status = CASE WHEN decision_score IS NOT NULL THEN 'scored' ELSE 'unprocessed' END,
+           staged_at = NULL,
+           updated_at = ?
+       WHERE account_id = (SELECT account_id FROM action_batches WHERE id = ?)
+         AND folder = ? AND uid = ?
+         AND triage_status = 'staged'
+         AND NOT EXISTS (
+           SELECT 1 FROM action_batch_items bi2
+           JOIN action_batches b2 ON b2.id = bi2.batch_id
+           WHERE bi2.account_id = messages.account_id
+             AND bi2.folder = messages.folder
+             AND bi2.uid = messages.uid
+             AND (
+               (b2.status IN ('pending', 'executing') AND bi2.excluded = 0 AND bi2.execution_state IN ('pending', 'in_flight'))
+               OR (b2.status IN ('executed', 'undoing') AND bi2.execution_state IN ('in_flight', 'uncertain'))
+             )
+         )`
+    );
 
     const tx = this.db.transaction(() => {
       for (const r of itemResults) {
@@ -2141,10 +2161,78 @@ export class TriageRepository {
         );
         if (r.state === "executed") {
           updMsg.run(ts, batchId, r.folder, r.uid);
+        } else if (r.state === "failed") {
+          resetFailedMsg.run(ts, batchId, r.folder, r.uid);
         }
       }
     });
     tx();
+  }
+
+  private resetStrandedFailedStagedMessages(ts: string, batchId?: string): number {
+    if (batchId) {
+      const res = this.db
+        .query(
+          `UPDATE messages
+           SET triage_status = CASE WHEN decision_score IS NOT NULL THEN 'scored' ELSE 'unprocessed' END,
+               staged_at = NULL,
+               updated_at = ?
+           WHERE account_id = (SELECT account_id FROM action_batches WHERE id = ?)
+             AND triage_status = 'staged'
+             AND EXISTS (
+               SELECT 1 FROM action_batch_items bi
+               WHERE bi.batch_id = ?
+                 AND bi.account_id = messages.account_id
+                 AND bi.folder = messages.folder
+                 AND bi.uid = messages.uid
+                 AND bi.execution_state = 'failed'
+             )
+             AND NOT EXISTS (
+               SELECT 1 FROM action_batch_items bi2
+               JOIN action_batches b2 ON b2.id = bi2.batch_id
+               WHERE bi2.account_id = messages.account_id
+                 AND bi2.folder = messages.folder
+                 AND bi2.uid = messages.uid
+                 AND (
+                   (b2.status IN ('pending', 'executing') AND bi2.excluded = 0 AND bi2.execution_state IN ('pending', 'in_flight'))
+                   OR (b2.status IN ('executed', 'undoing') AND bi2.execution_state IN ('in_flight', 'uncertain'))
+                 )
+             )`
+        )
+        .run(ts, batchId, batchId);
+      return Number(res.changes ?? 0);
+    }
+
+    const res = this.db
+      .query(
+        `UPDATE messages
+         SET triage_status = CASE WHEN decision_score IS NOT NULL THEN 'scored' ELSE 'unprocessed' END,
+             staged_at = NULL,
+             updated_at = ?
+         WHERE triage_status = 'staged'
+           AND EXISTS (
+             SELECT 1 FROM action_batch_items bi
+             JOIN action_batches b ON b.id = bi.batch_id
+             WHERE b.status = 'executed'
+               AND bi.account_id = messages.account_id
+               AND bi.folder = messages.folder
+               AND bi.uid = messages.uid
+               AND bi.execution_state = 'failed'
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM action_batch_items bi2
+             JOIN action_batches b2 ON b2.id = bi2.batch_id
+             WHERE bi2.account_id = messages.account_id
+               AND bi2.folder = messages.folder
+               AND bi2.uid = messages.uid
+               AND (
+                 (b2.status IN ('pending', 'executing') AND bi2.excluded = 0 AND bi2.execution_state IN ('pending', 'in_flight'))
+                 OR (b2.status IN ('executed', 'undoing') AND bi2.execution_state IN ('in_flight', 'uncertain'))
+               )
+           )`
+      )
+      .run(ts);
+    return Number(res.changes ?? 0);
   }
 
   finalizeBatchExecution(batchId: string): void {
@@ -2164,6 +2252,7 @@ export class TriageRepository {
           "UPDATE action_batches SET status = 'executed', executed_at = COALESCE(executed_at, ?) WHERE id = ?"
         )
         .run(ts, batchId);
+      this.resetStrandedFailedStagedMessages(ts, batchId);
     });
     tx();
   }
@@ -2290,6 +2379,9 @@ export class TriageRepository {
             .run(b.id);
         }
       }
+      // Heal any messages still marked 'staged' after a cleanly failed execution
+      // (while leaving 'uncertain', 'in_flight', 'kept', 'whitelisted', and active batches untouched).
+      this.resetStrandedFailedStagedMessages(nowIso());
     });
     tx();
     return reconciled;
