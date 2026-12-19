@@ -388,10 +388,21 @@ export function sanitizeEmailBodyForReader(input: {
       return "";
     });
 
-  // Neutralize dangerous href/action URLs
+  // Neutralize dangerous, relative, or loopback href/action URLs
+  const isLoopbackUrl = (u: string) =>
+    /^(?:https?:)?\/\/(?:localhost|127(?:\.\d{1,3}){3}|0\.0\.0\.0|\[::1\])(?::\d+)?(?:[/?#]|$)/i.test(
+      u
+    );
   safe = safe.replace(
-    /\s+(href|action|xlink:href)\s*=\s*("|\')?\s*(javascript:|vbscript:|data:text\/html)[^"'\s>]*\2?/gi,
-    ' $1="#"'
+    /\s+(href|action|xlink:href)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi,
+    (_m, attr: string, d1: string | undefined, d2: string | undefined, d3: string | undefined) => {
+      const val = (d1 ?? d2 ?? d3 ?? "").trim();
+      const allowed =
+        (/^https?:\/\//i.test(val) && !isLoopbackUrl(val)) ||
+        /^mailto:/i.test(val) ||
+        /^#/.test(val);
+      return allowed ? ` ${attr}="${escapeHtml(val)}"` : ` ${attr}="#"`;
+    }
   );
 
   // Ensure links open safely in a new tab
@@ -445,8 +456,9 @@ export function sanitizeEmailBodyForReader(input: {
     }
 
     if (/^https?:\/\//i.test(src) || /^\/\//.test(src)) {
-      externalImageCount++;
       const normalized = src.startsWith("//") ? `https:${src}` : src;
+      if (isLoopbackUrl(normalized)) return "";
+      externalImageCount++;
       return `<img data-blocked-src="${escapeHtml(normalized)}"${cleanedAttrs}>`;
     }
 

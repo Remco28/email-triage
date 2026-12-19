@@ -1302,8 +1302,8 @@ function buildReaderSrcdoc(
     html = html.replace(/\bdata-blocked-src=/gi, "src=");
   }
   const csp = imagesEnabled
-    ? "default-src 'none'; style-src 'unsafe-inline'; img-src data: https: http:; font-src data:;"
-    : "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:;";
+    ? "default-src 'none'; script-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; style-src 'unsafe-inline'; img-src data: https: http:; font-src data:;"
+    : "default-src 'none'; script-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:;";
 
   return `<!DOCTYPE html>
 <html>
@@ -1803,7 +1803,7 @@ function renderReaderView(batch: BatchDetail, acct: AccountInfo | null): string 
               <div class="reader-frame-wrap">
                 ${
                   curBody
-                    ? `<iframe class="reader-iframe" sandbox="allow-popups allow-popups-to-escape-sandbox" srcdoc="${esc(buildReaderSrcdoc(curBody, imagesEnabled))}" title="Full email reader"></iframe>`
+                    ? `<iframe class="reader-iframe" sandbox="allow-same-origin allow-popups allow-popups-to-escape-sandbox" srcdoc="${esc(buildReaderSrcdoc(curBody, imagesEnabled))}" title="Full email reader"></iframe>`
                     : isLoadingBody
                       ? `<div class="empty-state" style="margin:auto;"><h3>Loading full email...</h3><p>Fetching HTML &amp; inline images safely over IMAP.</p></div>`
                       : curErr
@@ -1939,7 +1939,7 @@ function renderShuffleView(acct: AccountInfo | null): string {
                 <div class="reader-frame-wrap">
                   ${
                     body
-                      ? `<iframe class="reader-iframe" sandbox="allow-popups allow-popups-to-escape-sandbox" srcdoc="${esc(buildReaderSrcdoc(body, imagesEnabled))}" title="Shuffle full email reader"></iframe>`
+                      ? `<iframe class="reader-iframe" sandbox="allow-same-origin allow-popups allow-popups-to-escape-sandbox" srcdoc="${esc(buildReaderSrcdoc(body, imagesEnabled))}" title="Shuffle full email reader"></iframe>`
                       : isLoadingBody
                         ? `<div class="empty-state" style="margin:auto;"><h3>Loading full email...</h3><p>Fetching HTML &amp; inline images safely over IMAP.</p></div>`
                         : err
@@ -2951,6 +2951,36 @@ function render(opts?: { scrollSelected?: boolean }): void {
       root.querySelector<HTMLElement>(".reader-issue-row.selected");
     selRow?.scrollIntoView({ block: "nearest", behavior: "auto" });
   }
+
+  bindReaderIframeKeyBridge(root);
+}
+
+/**
+ * Bridges keyboard shortcuts from inside the script-free Reader/Shuffle iframe back to the
+ * parent UI so clicking/scrolling inside the email body never breaks D/X/J/K/E/L/N/R/Esc.
+ * Native scrolling (Space, PageUp/Down, ArrowUp/Down) and Ctrl/Cmd+C remain untouched.
+ */
+function bindReaderIframeKeyBridge(root: HTMLElement): void {
+  const iframe = root.querySelector<HTMLIFrameElement>("iframe.reader-iframe");
+  if (!iframe) return;
+
+  const attach = () => {
+    try {
+      const doc = iframe.contentDocument;
+      if (!doc) return;
+      const marked = doc as Document & { __triageKeysBound?: boolean };
+      if (marked.__triageKeysBound) return;
+      marked.__triageKeysBound = true;
+      doc.addEventListener("keydown", (ev) => {
+        void handleGlobalKeydown(ev, true);
+      });
+    } catch {
+      // ignore if browser restricts access
+    }
+  };
+
+  iframe.addEventListener("load", attach);
+  attach();
 }
 
 function showToast(text: string, undoBatchId?: string): void {
@@ -3811,9 +3841,16 @@ document.addEventListener("submit", async (ev) => {
 });
 
 // Keyboard Triage Shortcuts (Queue, Reader, Shuffle, and Searchable Label Popover)
-document.addEventListener("keydown", async (ev) => {
+async function handleGlobalKeydown(
+  ev: KeyboardEvent,
+  fromEmailIframe = false
+): Promise<void> {
   if (!state.sessionToken) return;
-  const activeEl = document.activeElement as HTMLElement | null;
+  if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
+
+  const activeEl = fromEmailIframe
+    ? null
+    : (document.activeElement as HTMLElement | null);
   const activeTag = activeEl?.tagName.toLowerCase();
 
   // Keyboard navigation inside Searchable Label Popover input
@@ -3892,6 +3929,7 @@ document.addEventListener("keydown", async (ev) => {
     const batch = state.batchDetails[state.readerBatchId];
     if (ev.key === "Escape") {
       ev.preventDefault();
+      if (fromEmailIframe) window.focus();
       state.readerBatchId = null;
       render();
       return;
@@ -3902,7 +3940,17 @@ document.addEventListener("keydown", async (ev) => {
       batch.items.findIndex((it) => itemSelectionKey(it) === state.selectedItemKey)
     );
     const cur = batch.items[curIdx];
-    if (ev.key === "j" || ev.key === "ArrowDown" || ev.key === "ArrowRight") {
+    const isNextKey =
+      ev.key === "j" ||
+      ev.key === "J" ||
+      ev.key === "ArrowRight" ||
+      (!fromEmailIframe && ev.key === "ArrowDown");
+    const isPrevKey =
+      ev.key === "k" ||
+      ev.key === "K" ||
+      ev.key === "ArrowLeft" ||
+      (!fromEmailIframe && ev.key === "ArrowUp");
+    if (isNextKey) {
       ev.preventDefault();
       const next = batch.items[Math.min(batch.items.length - 1, curIdx + 1)];
       if (next) {
@@ -3911,7 +3959,7 @@ document.addEventListener("keydown", async (ev) => {
         render({ scrollSelected: true });
         void fetchReaderBodyForTarget(next);
       }
-    } else if (ev.key === "k" || ev.key === "ArrowUp" || ev.key === "ArrowLeft") {
+    } else if (isPrevKey) {
       ev.preventDefault();
       const prev = batch.items[Math.max(0, curIdx - 1)];
       if (prev) {
@@ -3920,13 +3968,23 @@ document.addEventListener("keydown", async (ev) => {
         render({ scrollSelected: true });
         void fetchReaderBodyForTarget(prev);
       }
-    } else if ((ev.key === "x" || ev.key === "X") && cur && cur.execution_state === "pending") {
+    } else if (
+      (ev.key === "x" || ev.key === "X") &&
+      cur &&
+      cur.execution_state === "pending"
+    ) {
       ev.preventDefault();
+      if (fromEmailIframe) window.focus();
       document
         .querySelector<HTMLButtonElement>("[data-reader-keep]")
         ?.click();
-    } else if ((ev.key === "d" || ev.key === "D") && cur && cur.execution_state === "pending") {
+    } else if (
+      (ev.key === "d" || ev.key === "D") &&
+      cur &&
+      cur.execution_state === "pending"
+    ) {
       ev.preventDefault();
+      if (fromEmailIframe) window.focus();
       document
         .querySelector<HTMLButtonElement>("[data-reader-trash-now]")
         ?.click();
@@ -3938,32 +3996,38 @@ document.addEventListener("keydown", async (ev) => {
   if (state.tab === "shuffle") {
     if (ev.key === "Escape" && state.labelPopoverOpen) {
       ev.preventDefault();
+      if (fromEmailIframe) window.focus();
       state.labelPopoverOpen = false;
       render();
       return;
     }
     if (ev.key === "r" || ev.key === "R") {
       ev.preventDefault();
+      if (fromEmailIframe) window.focus();
       void fetchNextShuffle();
       return;
     }
     if (!state.shuffleMessage || state.busySingleAction) return;
     if (ev.key === "n" || ev.key === "N" || ev.key === "ArrowRight") {
       ev.preventDefault();
+      if (fromEmailIframe) window.focus();
       state.shuffleStats.revisited++;
       void fetchNextShuffle();
     } else if (ev.key === "e" || ev.key === "E") {
       ev.preventDefault();
+      if (fromEmailIframe) window.focus();
       document
         .querySelector<HTMLButtonElement>('[data-shuffle-action="archive"]')
         ?.click();
     } else if (ev.key === "d" || ev.key === "D") {
       ev.preventDefault();
+      if (fromEmailIframe) window.focus();
       document
         .querySelector<HTMLButtonElement>('[data-shuffle-action="trash"]')
         ?.click();
     } else if (ev.key === "l" || ev.key === "L") {
       ev.preventDefault();
+      if (fromEmailIframe) window.focus();
       document
         .querySelector<HTMLButtonElement>("[data-toggle-label-popover]")
         ?.click();
@@ -4021,6 +4085,10 @@ document.addEventListener("keydown", async (ev) => {
       await fetchLivePreviewForItem(batch, cur);
     }
   }
+}
+
+document.addEventListener("keydown", (ev) => {
+  void handleGlobalKeydown(ev, false);
 });
 
 // Evict expired previews on tab focus & periodic tick (F24a)

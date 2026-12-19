@@ -28,8 +28,11 @@ describe("Reader sanitizer", () => {
           <div class="card" onclick="steal()">
             <a href="https://chartr.co/story">Read story</a>
             <a href="javascript:alert(1)">Bad link</a>
+            <a href="/api/shutdown">Local path link</a>
+            <a href="http://127.0.0.1:4827/api/health">Loopback link</a>
             <img src="cid:hero@chartr.co" alt="Chart" width="600" height="300">
             <img src="https://cdn.chartr.co/espresso.png" alt="Espresso" width="600">
+            <img src="http://localhost:4827/api/health" alt="Loopback img" width="200">
             <img src="https://list-manage.com/track/open?u=123&id=456" width="1" height="1">
             <img src="https://cdn.example/hidden.gif" style="display:none;width:1px;height:1px">
             <iframe src="https://evil.example/frame"></iframe>
@@ -51,6 +54,9 @@ describe("Reader sanitizer", () => {
     expect(res.sanitized_html).not.toContain("<iframe");
     expect(res.sanitized_html).not.toContain("onclick=");
     expect(res.sanitized_html).not.toContain("javascript:");
+    expect(res.sanitized_html).not.toContain("/api/shutdown");
+    expect(res.sanitized_html).not.toContain("127.0.0.1");
+    expect(res.sanitized_html).not.toContain("localhost");
     expect(res.sanitized_html).toContain('target="_blank" rel="noopener noreferrer"');
     expect(res.sanitized_html).toContain('src="data:image/png;base64,iVBORw0KGgo="');
     expect(res.sanitized_html).toContain('data-blocked-src="https://cdn.chartr.co/espresso.png"');
