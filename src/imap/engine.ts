@@ -29,6 +29,7 @@ import {
   parseRawHeaders,
   requireLiveUidValidity,
   sleep,
+  withTimeout,
   type AccountSession,
 } from "./helpers.ts";
 import { executeActionBatchOperation } from "./operations/execute.ts";
@@ -71,8 +72,80 @@ export class ImapEngine implements ImapEngineInterface {
       bandwidthPauseBytes?: number;
       chunkDelayMs?: number;
       moveRetryDelaysMs?: number[];
+      idleDisconnectMs?: number;
+      wakeProbeIdleMs?: number;
+      wakeProbeTimeoutMs?: number;
+      logoutTimeoutMs?: number;
     }
   ) {}
+
+  private getIdleDisconnectMs(): number {
+    if (typeof this.opts?.idleDisconnectMs === "number") {
+      return Math.max(0, this.opts.idleDisconnectMs);
+    }
+    return 120_000;
+  }
+
+  private getWakeProbeIdleMs(): number {
+    if (typeof this.opts?.wakeProbeIdleMs === "number") {
+      return Math.max(0, this.opts.wakeProbeIdleMs);
+    }
+    return 15_000;
+  }
+
+  private getWakeProbeTimeoutMs(): number {
+    if (typeof this.opts?.wakeProbeTimeoutMs === "number") {
+      return Math.max(200, this.opts.wakeProbeTimeoutMs);
+    }
+    return 5_000;
+  }
+
+  private getLogoutTimeoutMs(): number {
+    if (typeof this.opts?.logoutTimeoutMs === "number") {
+      return Math.max(200, this.opts.logoutTimeoutMs);
+    }
+    return 3_000;
+  }
+
+  private clearIdleTimer(session: AccountSession): void {
+    if (session.idleTimer) {
+      clearTimeout(session.idleTimer);
+      session.idleTimer = null;
+    }
+  }
+
+  private scheduleIdleDisconnect(session: AccountSession): void {
+    this.clearIdleTimer(session);
+    const idleMs = this.getIdleDisconnectMs();
+    if (idleMs <= 0 || !session.client || this.closingAccounts.has(session.accountId)) {
+      return;
+    }
+    const timer = setTimeout(() => {
+      session.idleTimer = null;
+      if (session.activeOps > 0 || !session.client) return;
+      const stale = session.client;
+      session.client = null;
+      void this.safeCloseClient(stale);
+    }, idleMs);
+    (timer as { unref?: () => void }).unref?.();
+    session.idleTimer = timer;
+  }
+
+  private async safeCloseClient(client: ImapFlow): Promise<void> {
+    try {
+      await withTimeout(
+        client.logout(),
+        this.getLogoutTimeoutMs(),
+        "IMAP LOGOUT"
+      );
+    } catch {
+      try {
+        client.close();
+      } catch {
+        // ignore
+      }
+    }
+  }
 
   private getChunkDelayMs(): number {
     if (typeof this.opts?.chunkDelayMs === "number") {
@@ -95,6 +168,9 @@ export class ImapEngine implements ImapEngineInterface {
         accountId,
         client: null,
         queue: Promise.resolve(),
+        activeOps: 0,
+        lastActivityAt: 0,
+        idleTimer: null,
         capabilities: new Set(),
         isGmail: false,
       };
@@ -117,10 +193,20 @@ export class ImapEngine implements ImapEngineInterface {
       );
     }
     const session = this.getSession(accountId);
-    const run = session.queue.then(
-      () => fn(session),
-      () => fn(session)
-    );
+    const wrapped = async () => {
+      this.clearIdleTimer(session);
+      session.activeOps++;
+      try {
+        return await fn(session);
+      } finally {
+        session.activeOps = Math.max(0, session.activeOps - 1);
+        session.lastActivityAt = Date.now();
+        if (session.activeOps === 0 && session.client) {
+          this.scheduleIdleDisconnect(session);
+        }
+      }
+    };
+    const run = session.queue.then(wrapped, wrapped);
     session.queue = run.then(
       () => undefined,
       () => undefined
@@ -134,7 +220,30 @@ export class ImapEngine implements ImapEngineInterface {
     secretOverride?: string
   ): Promise<ImapFlow> {
     if (session.client && session.client.usable) {
-      return session.client;
+      const idleGapMs =
+        session.lastActivityAt > 0 ? Date.now() - session.lastActivityAt : 0;
+      const wakeProbeThreshold = this.getWakeProbeIdleMs();
+      if (idleGapMs < wakeProbeThreshold) {
+        return session.client;
+      }
+      // After an idle gap or system sleep/wake, verify the socket is alive with a bounded NOOP
+      try {
+        await withTimeout(
+          session.client.noop(),
+          this.getWakeProbeTimeoutMs(),
+          "IMAP NOOP liveness check"
+        );
+        session.lastActivityAt = Date.now();
+        return session.client;
+      } catch {
+        // Half-open or dropped post-sleep socket — force-close and reconnect cleanly
+        try {
+          session.client.close();
+        } catch {
+          // ignore
+        }
+        session.client = null;
+      }
     }
 
     if (session.client) {
@@ -196,6 +305,7 @@ export class ImapEngine implements ImapEngineInterface {
 
     await client.connect();
     session.client = client;
+    session.lastActivityAt = Date.now();
     session.capabilities = new Set(Array.from(client.capabilities.keys()));
     // Require advertised X-GM-EXT-1 capability for Gmail-specific mutations
     session.isGmail = session.capabilities.has("X-GM-EXT-1");
@@ -950,125 +1060,218 @@ export class ImapEngine implements ImapEngineInterface {
         };
       }
 
-      const client = await this.ensureConnected(session, account);
-      const lock = await client.getMailboxLock(folder);
-      let bytesDownloaded = 0;
-      let fetchedBodies = 0;
+      const stillMissing = new Set<number>(missingUids);
+      let totalBytesDownloaded = 0;
       let paused = false;
+      let lastErr: unknown;
 
-      try {
-        // F14: Verify live mailbox UIDVALIDITY before fetching bodies!
-        const liveUidValidity = requireLiveUidValidity(client);
-        const fsRes = this.repo.upsertFolderState({
-          account_id: accountId,
-          folder,
-          uidvalidity: liveUidValidity,
-        });
-        if (fsRes.uidvalidityChanged) {
-          // Stale UIDs were invalidated; do not pair replacement messages with old headers
-          return {
-            snippets: [],
-            bytes_downloaded: 0,
-            daily_bytes_remaining: Math.max(
-              0,
-              pauseLimit - startMetrics.bytes_downloaded
-            ),
-            paused_for_bandwidth: false,
-          };
-        }
-
+      for (let attempt = 0; attempt <= BACKOFF_MS.length; attempt++) {
+        if (stillMissing.size === 0) break;
+        const currentMetrics = this.repo.getTodayMetrics(accountId);
         const remainingBudget = Math.max(
           0,
-          pauseLimit - startMetrics.bytes_downloaded
+          pauseLimit - currentMetrics.bytes_downloaded
         );
         if (remainingBudget <= 0) {
-          return {
-            snippets,
-            bytes_downloaded: 0,
-            daily_bytes_remaining: 0,
-            paused_for_bandwidth: true,
-          };
-        }
-
-        // Fetch bounded prefix per message (MAX_BODY_FETCH_BYTES = 64 KiB) to avoid pulling giant attachments!
-        // R2-08: Also cap the number of UIDs sent in one FETCH to fit remainingBudget so ImapFlow
-        // does not drain extra responses beyond the daily pause limit.
-        const perMsgCap = Math.max(
-          1024,
-          Math.min(MAX_BODY_FETCH_BYTES, remainingBudget)
-        );
-        const maxMsgsForBudget = Math.max(
-          1,
-          Math.floor(remainingBudget / perMsgCap)
-        );
-        const fetchUids = missingUids.slice(0, maxMsgsForBudget);
-        if (fetchUids.length < missingUids.length) {
           paused = true;
+          break;
         }
-        const seq = fetchUids.join(",");
 
-        for await (const msg of client.fetch(
-          seq,
-          {
-            uid: true,
-            source: { start: 0, maxLength: perMsgCap },
-          },
-          { uid: true }
-        )) {
-          const rawBuf = Buffer.isBuffer(msg.source)
-            ? msg.source
-            : Buffer.alloc(0);
-          bytesDownloaded += rawBuf.length;
-          fetchedBodies++;
+        let bytesDownloaded = 0;
+        let fetchedBodies = 0;
+        let lock: Awaited<ReturnType<ImapFlow["getMailboxLock"]>> | null = null;
 
-          let parsedHtml: string | null = null;
-          let parsedText: string | null = null;
-          try {
-            const parsed = await simpleParser(rawBuf);
-            parsedHtml = typeof parsed.html === "string" ? parsed.html : null;
-            parsedText = typeof parsed.text === "string" ? parsed.text : null;
-          } catch {
-            parsedText = rawBuf.toString("utf8");
-          }
+        try {
+          const client = await this.ensureConnected(session, account);
+          lock = await client.getMailboxLock(folder);
 
-          const sanitized = sanitizeEmailBody({
-            html: parsedHtml,
-            text: parsedText,
-            maxChars,
-          });
-
-          const saved = this.repo.upsertEphemeralBody({
+          // F14: Verify live mailbox UIDVALIDITY before fetching bodies!
+          const liveUidValidity = requireLiveUidValidity(client);
+          const fsRes = this.repo.upsertFolderState({
             account_id: accountId,
             folder,
-            uid: msg.uid,
             uidvalidity: liveUidValidity,
-            plain_snippet: sanitized.plain_snippet,
-            sanitized_html: sanitized.sanitized_html,
-            blocked_image_count: sanitized.blocked_image_count,
-            ttl_minutes: ttlMinutes,
           });
-          snippets.push(saved);
+          if (fsRes.uidvalidityChanged) {
+            // Stale UIDs were invalidated; do not pair replacement messages with old headers
+            return {
+              snippets: [],
+              bytes_downloaded: totalBytesDownloaded,
+              daily_bytes_remaining: Math.max(
+                0,
+                pauseLimit - currentMetrics.bytes_downloaded
+              ),
+              paused_for_bandwidth: false,
+            };
+          }
 
-          if (startMetrics.bytes_downloaded + bytesDownloaded >= pauseLimit) {
+          // Fetch bounded prefix per message (MAX_BODY_FETCH_BYTES = 64 KiB) to avoid pulling giant attachments!
+          // R2-08: Also cap the number of UIDs sent in one FETCH to fit remainingBudget so ImapFlow
+          // does not drain extra responses beyond the daily pause limit.
+          const perMsgCap = Math.max(
+            1024,
+            Math.min(MAX_BODY_FETCH_BYTES, remainingBudget)
+          );
+          const maxMsgsForBudget = Math.max(
+            1,
+            Math.floor(remainingBudget / perMsgCap)
+          );
+          const targetList = Array.from(stillMissing);
+          const fetchUids = targetList.slice(0, maxMsgsForBudget);
+          if (fetchUids.length < targetList.length) {
             paused = true;
-            break;
+          }
+          const seq = fetchUids.join(",");
+
+          const parseAndSanitize = async (rawBuf: Buffer) => {
+            let parsedHtml: string | null = null;
+            let parsedText: string | null = null;
+            try {
+              const parsed = await simpleParser(rawBuf);
+              parsedHtml = typeof parsed.html === "string" ? parsed.html : null;
+              parsedText = typeof parsed.text === "string" ? parsed.text : null;
+            } catch {
+              parsedText = rawBuf.toString("utf8");
+            }
+            return sanitizeEmailBody({
+              html: parsedHtml,
+              text: parsedText,
+              maxChars,
+            });
+          };
+
+          const singleRetryQueue: number[] = [];
+
+          for await (const msg of client.fetch(
+            seq,
+            {
+              uid: true,
+              source: { start: 0, maxLength: perMsgCap },
+            },
+            { uid: true }
+          )) {
+            const rawBuf = Buffer.isBuffer(msg.source)
+              ? msg.source
+              : Buffer.alloc(0);
+            bytesDownloaded += rawBuf.length;
+            fetchedBodies++;
+
+            const sanitized = await parseAndSanitize(rawBuf);
+
+            // Interactive single-email "Load email" fallback: if a 64 KiB prefix was consumed
+            // by large headers/leading MIME parts and produced an empty body, retry once with 256 KiB.
+            const extendedCap = 256 * 1024;
+            if (
+              uids.length === 1 &&
+              sanitized.plain_snippet === "(Empty message body)" &&
+              rawBuf.length >= perMsgCap &&
+              perMsgCap < extendedCap &&
+              currentMetrics.bytes_downloaded + bytesDownloaded + extendedCap <=
+                pauseLimit
+            ) {
+              singleRetryQueue.push(msg.uid);
+              continue;
+            }
+
+            const saved = this.repo.upsertEphemeralBody({
+              account_id: accountId,
+              folder,
+              uid: msg.uid,
+              uidvalidity: liveUidValidity,
+              plain_snippet: sanitized.plain_snippet,
+              sanitized_html: sanitized.sanitized_html,
+              blocked_image_count: sanitized.blocked_image_count,
+              ttl_minutes: ttlMinutes,
+            });
+            snippets.push(saved);
+            stillMissing.delete(msg.uid);
+
+            if (currentMetrics.bytes_downloaded + bytesDownloaded >= pauseLimit) {
+              paused = true;
+              break;
+            }
+          }
+
+          if (singleRetryQueue.length > 0 && !paused) {
+            const extendedCap = Math.min(
+              256 * 1024,
+              Math.max(
+                perMsgCap,
+                pauseLimit - (currentMetrics.bytes_downloaded + bytesDownloaded)
+              )
+            );
+            for await (const msg of client.fetch(
+              singleRetryQueue.join(","),
+              {
+                uid: true,
+                source: { start: 0, maxLength: extendedCap },
+              },
+              { uid: true }
+            )) {
+              const rawBuf = Buffer.isBuffer(msg.source)
+                ? msg.source
+                : Buffer.alloc(0);
+              bytesDownloaded += rawBuf.length;
+              fetchedBodies++;
+              const sanitized = await parseAndSanitize(rawBuf);
+              const saved = this.repo.upsertEphemeralBody({
+                account_id: accountId,
+                folder,
+                uid: msg.uid,
+                uidvalidity: liveUidValidity,
+                plain_snippet: sanitized.plain_snippet,
+                sanitized_html: sanitized.sanitized_html,
+                blocked_image_count: sanitized.blocked_image_count,
+                ttl_minutes: ttlMinutes,
+              });
+              snippets.push(saved);
+              stillMissing.delete(msg.uid);
+            }
+          }
+
+          lastErr = undefined;
+          break;
+        } catch (err) {
+          lastErr = err;
+          if (attempt < BACKOFF_MS.length && isRetryableImapError(err)) {
+            if (session.client) {
+              try {
+                session.client.close();
+              } catch {
+                // ignore
+              }
+              session.client = null;
+            }
+            await sleep(BACKOFF_MS[attempt]!);
+            continue;
+          }
+          throw err;
+        } finally {
+          if (lock) {
+            try {
+              lock.release();
+            } catch {
+              // ignore release on dropped socket
+            }
+          }
+          if (bytesDownloaded > 0 || fetchedBodies > 0) {
+            totalBytesDownloaded += bytesDownloaded;
+            this.repo.recordMetrics(accountId, {
+              bytes_downloaded: bytesDownloaded,
+              bodies_fetched: fetchedBodies,
+            });
           }
         }
-      } finally {
-        lock.release();
-        // Always record transferred bytes even if the fetch loop failed mid-way!
-        if (bytesDownloaded > 0 || fetchedBodies > 0) {
-          this.repo.recordMetrics(accountId, {
-            bytes_downloaded: bytesDownloaded,
-            bodies_fetched: fetchedBodies,
-          });
-        }
+      }
+
+      if (lastErr) {
+        throw lastErr;
       }
 
       const updatedMetrics = this.repo.getTodayMetrics(accountId);
       return {
         snippets,
-        bytes_downloaded: bytesDownloaded,
+        bytes_downloaded: totalBytesDownloaded,
         daily_bytes_remaining: Math.max(
           0,
           pauseLimit - updatedMetrics.bytes_downloaded
@@ -1137,26 +1340,23 @@ export class ImapEngine implements ImapEngineInterface {
   }
 
   /**
-   * F21: Serializes account disconnect through the per-account queue so in-flight operations drain cleanly.
+   * F21: Serializes account disconnect through the per-account queue so in-flight operations drain cleanly,
+   * while bounding LOGOUT so a dead post-sleep TCP socket can never hang shutdown forever.
    */
   async closeAccount(accountId: string): Promise<void> {
-    if (!this.sessions.has(accountId)) return;
+    const existing = this.sessions.get(accountId);
+    if (!existing) return;
+    this.clearIdleTimer(existing);
     this.closingAccounts.add(accountId);
     try {
       await this.enqueue(
         accountId,
         async (s) => {
+          this.clearIdleTimer(s);
           if (s.client) {
-            try {
-              await s.client.logout();
-            } catch {
-              try {
-                s.client.close();
-              } catch {
-                // ignore
-              }
-            }
+            const client = s.client;
             s.client = null;
+            await this.safeCloseClient(client);
           }
         },
         true
@@ -1170,5 +1370,24 @@ export class ImapEngine implements ImapEngineInterface {
   async closeAll(): Promise<void> {
     const ids = Array.from(this.sessions.keys());
     await Promise.all(ids.map((id) => this.closeAccount(id)));
+  }
+
+  /**
+   * Immediate non-blocking socket teardown used as a last-resort safety net during daemon shutdown
+   * if an in-flight IMAP operation is wedged on a dead post-sleep TCP socket.
+   */
+  forceCloseAll(): void {
+    for (const s of this.sessions.values()) {
+      this.clearIdleTimer(s);
+      if (s.client) {
+        try {
+          s.client.close();
+        } catch {
+          // ignore
+        }
+        s.client = null;
+      }
+    }
+    this.sessions.clear();
   }
 }

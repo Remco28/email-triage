@@ -177,6 +177,7 @@ interface AppState {
   batches: BatchSummary[];
   batchDetails: Record<string, BatchDetail>;
   previewCache: Record<string, CachedPreview>;
+  previewErrors: Record<string, string>;
   loadingBatchId: string | null;
   selectedBatchId: string | null;
   selectedItemKey: string | null;
@@ -218,6 +219,7 @@ const state: AppState = {
   batches: [],
   batchDetails: {},
   previewCache: {},
+  previewErrors: {},
   loadingBatchId: null,
   selectedBatchId: null,
   selectedItemKey: null,
@@ -644,10 +646,19 @@ async function api<T>(
   if (state.sessionToken) {
     headers["authorization"] = `Bearer ${state.sessionToken}`;
   }
-  const res = await fetch(path, {
-    ...init,
-    headers,
-  });
+  let res: Response;
+  try {
+    res = await fetch(path, {
+      ...init,
+      headers,
+    });
+  } catch {
+    return {
+      ok: false,
+      status: 0,
+      error: "Cannot reach local Email Triage server. Check that it is running.",
+    } as { ok: boolean; status?: number; error?: string } & T;
+  }
   if (res.status === 401 && path !== "/api/auth/unlock") {
     clearPrivateState();
     render();
@@ -669,6 +680,7 @@ let cachePurgeEpoch = 0;
 function purgeCachedBodiesInState(): void {
   cachePurgeEpoch++;
   state.previewCache = {};
+  state.previewErrors = {};
   for (const b of Object.values(state.batchDetails)) {
     for (const it of b.items) {
       it.has_cached_body = false;
@@ -770,6 +782,7 @@ async function fetchLivePreviewForItem(
   const consentKey = itemConsentKey(item);
 
   state.loadingPreviewKey = consentKey;
+  delete state.previewErrors[consentKey];
   const preMatch = getMatchingCurrentSelection(
     expectedBatchId,
     expectedAccountId,
@@ -779,17 +792,18 @@ async function fetchLivePreviewForItem(
   );
   if (preMatch) updatePreviewPaneDom(preMatch.batch, preMatch.item);
 
-  const prevRes = await api<{ preview: CachedPreview | null }>(
-    "/api/messages/preview",
-    {
-      method: "POST",
-      body: JSON.stringify({
-        account_id: expectedAccountId,
-        folder: expectedFolder,
-        uid: expectedUid,
-      }),
-    }
-  );
+  const prevRes = await api<{
+    preview: CachedPreview | null;
+    paused_for_bandwidth?: boolean;
+    not_found_in_folder?: boolean;
+  }>("/api/messages/preview", {
+    method: "POST",
+    body: JSON.stringify({
+      account_id: expectedAccountId,
+      folder: expectedFolder,
+      uid: expectedUid,
+    }),
+  });
 
   if (state.loadingPreviewKey === consentKey) {
     state.loadingPreviewKey = null;
@@ -798,6 +812,7 @@ async function fetchLivePreviewForItem(
 
   if (prevRes.ok && prevRes.preview) {
     state.previewCache[consentKey] = prevRes.preview;
+    delete state.previewErrors[consentKey];
     const liveBatch = state.batchDetails[expectedBatchId];
     const liveItem = liveBatch?.items.find(
       (i) =>
@@ -807,6 +822,16 @@ async function fetchLivePreviewForItem(
         i.uidvalidity === expectedUidValidity
     );
     if (liveItem) liveItem.has_cached_body = true;
+  } else if (!prevRes.ok) {
+    const errMsg = prevRes.error || `Could not load email (HTTP ${prevRes.status ?? "?"}).`;
+    state.previewErrors[consentKey] = errMsg;
+    showToast(`Preview load failed: ${errMsg}`);
+  } else if (prevRes.paused_for_bandwidth) {
+    state.previewErrors[consentKey] =
+      "Daily IMAP bandwidth limit (1,500 MB / 24h) reached — preview downloads are paused.";
+  } else {
+    state.previewErrors[consentKey] =
+      `Message is no longer in "${expectedFolder}" on the server (it may already have been moved or deleted elsewhere).`;
   }
 
   const postMatch = getMatchingCurrentSelection(
@@ -1282,9 +1307,19 @@ function renderPreviewPane(
               <p style="margin:0;">Loading cached email preview...</p>
             </div>`
           : `<div class="empty-state" style="padding:28px 16px;border:1px dashed var(--border-strong);background:var(--bg);">
-            <p style="margin:0;">Email body not downloaded yet.</p>
+            ${
+              state.previewErrors[consentKey]
+                ? `<p class="warn-strong" style="margin:0;max-width:360px;">${esc(state.previewErrors[consentKey])}</p>`
+                : `<p style="margin:0;">Email body not downloaded yet.</p>`
+            }
             <button class="btn btn-sm btn-solid" data-fetch-preview="${item.uid}" data-folder="${esc(item.folder)}" ${state.loadingPreviewKey === consentKey ? "disabled" : ""} type="button">
-              ${state.loadingPreviewKey === consentKey ? "Loading email..." : "Load email"}
+              ${
+                state.loadingPreviewKey === consentKey
+                  ? "Loading email..."
+                  : state.previewErrors[consentKey]
+                    ? "Retry load"
+                    : "Load email"
+              }
             </button>
           </div>`
     }

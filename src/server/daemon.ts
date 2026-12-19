@@ -398,7 +398,25 @@ export async function startDaemon(opts?: DaemonOptions): Promise<RunningDaemon> 
           await new Promise((r) => setTimeout(r, 25));
         }
       };
-      await Promise.all([imap?.closeAll(), waitInFlight()]);
+      const closeImapBounded = async () => {
+        if (!imap) return;
+        let timer: ReturnType<typeof setTimeout> | null = null;
+        try {
+          await Promise.race([
+            imap.closeAll(),
+            new Promise<void>((resolve) => {
+              timer = setTimeout(() => {
+                imap.forceCloseAll?.();
+                resolve();
+              }, 8_000);
+              (timer as { unref?: () => void }).unref?.();
+            }),
+          ]);
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
+      };
+      await Promise.all([closeImapBounded(), waitInFlight()]);
     } finally {
       server.stop(true);
       try {
@@ -1124,6 +1142,7 @@ export async function startDaemon(opts?: DaemonOptions): Promise<RunningDaemon> 
             ok: true,
             preview: snippet,
             paused_for_bandwidth: res.paused_for_bandwidth,
+            not_found_in_folder: !snippet && !res.paused_for_bandwidth,
           });
         }
 

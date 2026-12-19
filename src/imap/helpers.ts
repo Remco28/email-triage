@@ -5,6 +5,9 @@ export interface AccountSession {
   accountId: string;
   client: ImapFlow | null;
   queue: Promise<unknown>;
+  activeOps: number;
+  lastActivityAt: number;
+  idleTimer: ReturnType<typeof setTimeout> | null;
   capabilities: Set<string>;
   isGmail: boolean;
 }
@@ -35,6 +38,28 @@ export function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
 }
 
+export async function withTimeout<T>(
+  promise: Promise<T>,
+  ms: number,
+  label: string
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error(`${label} timed out after ${ms}ms`)),
+          ms
+        );
+        (timer as { unref?: () => void }).unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 export function isRetryableImapError(err: unknown): boolean {
   const msg = String(err instanceof Error ? err.message : err).toLowerCase();
   return (
@@ -42,9 +67,16 @@ export function isRetryableImapError(err: unknown): boolean {
     msg.includes("too many") ||
     msg.includes("bye") ||
     msg.includes("econnreset") ||
+    msg.includes("epipe") ||
+    msg.includes("etimedout") ||
+    msg.includes("econnaborted") ||
+    msg.includes("ehostunreach") ||
+    msg.includes("enetunreach") ||
     msg.includes("socket") ||
     msg.includes("timed out") ||
+    msg.includes("timeout") ||
     msg.includes("connection closed") ||
+    msg.includes("connection not available") ||
     msg.includes("not connected")
   );
 }

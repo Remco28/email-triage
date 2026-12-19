@@ -224,4 +224,118 @@ describe("Milestone 2: Guardrailed IMAP Engine & HTML Sanitizer", () => {
       db.close();
     }
   });
+
+  test("sleep/wake resilience: idle auto-disconnect, wake NOOP probe reconnect on snippet fetch, and bounded logout timeout", async () => {
+    const srv = new MockImapServer("wake@gmail.com", "pw");
+    const dir = mkdtempSync(join(tmpdir(), "email-triage-wake-"));
+    try {
+      srv.addEmail("INBOX", {
+        gmThrid: "wake-1",
+        flags: [],
+        from: "news@example.com",
+        to: ["wake@gmail.com"],
+        subject: "Wake test email",
+        date: "Thu, 18 Dec 2026 10:00:00 +0000",
+        messageId: "<wake-1@example.com>",
+        textBody: "Hello after sleep/wake!",
+        htmlBody: "<p>Hello after sleep/wake!</p>",
+      });
+      srv.addEmail("INBOX", {
+        gmThrid: "wake-2",
+        flags: [],
+        from: "news@example.com",
+        to: ["wake@gmail.com"],
+        subject: "Second wake test email",
+        date: "Thu, 18 Dec 2026 11:00:00 +0000",
+        messageId: "<wake-2@example.com>",
+        textBody: "Loaded after dropped socket!",
+        htmlBody: "<p>Loaded after dropped socket!</p>",
+      });
+      const port = await srv.start();
+      const db = openDatabase(join(dir, "triage.db"));
+      const repo = new TriageRepository(db);
+      const secrets = new MemorySecretStore();
+      const acct = repo.createAccount({
+        label: "WakeTest",
+        imap_host: "127.0.0.1",
+        imap_port: port,
+        use_tls: false,
+        username: "wake@gmail.com",
+        secret_ref: "acct-wake",
+        provider_kind: "gmail",
+      });
+      await secrets.set(accountSecretKey(acct.id), "pw");
+
+      // 1. Idle auto-disconnect reaps quiet connections so sockets aren't left open across sleep
+      const idleEngine = new ImapEngine(repo, secrets, {
+        rejectUnauthorized: false,
+        allowInsecureLocalTest: true,
+        idleDisconnectMs: 80,
+      });
+      await idleEngine.verifyAndDiscover(acct);
+      expect(idleEngine.getActiveConnectionCount(acct.id)).toBe(1);
+      await new Promise((r) => setTimeout(r, 180));
+      expect(idleEngine.getActiveConnectionCount(acct.id)).toBe(0);
+      await idleEngine.closeAll();
+
+      // 2. Wake NOOP probe + fetchEphemeralSnippets auto-reconnect when cached client is wedged
+      const wakeEngine = new ImapEngine(repo, secrets, {
+        rejectUnauthorized: false,
+        allowInsecureLocalTest: true,
+        idleDisconnectMs: 60_000,
+        wakeProbeIdleMs: 20,
+        wakeProbeTimeoutMs: 120,
+        logoutTimeoutMs: 150,
+      });
+      await wakeEngine.syncHeadersBatch(acct.id, "INBOX", { batch_size: 10 });
+      expect(wakeEngine.getActiveConnectionCount(acct.id)).toBe(1);
+
+      // Simulate a dead half-open post-sleep TCP socket where noop() hangs forever
+      const sessionsMap = (
+        wakeEngine as unknown as {
+          sessions: Map<string, { client: { noop: () => Promise<void>; logout: () => Promise<void>; close: () => void } | null }>;
+        }
+      ).sessions;
+      const staleClient = sessionsMap.get(acct.id)!.client!;
+      let staleClosed = false;
+      const origClose = staleClient.close.bind(staleClient);
+      staleClient.noop = () => new Promise<void>(() => {}); // never resolves
+      staleClient.close = () => {
+        staleClosed = true;
+        origClose();
+      };
+
+      await new Promise((r) => setTimeout(r, 40)); // exceed wakeProbeIdleMs
+      const loaded = await wakeEngine.fetchEphemeralSnippets(
+        acct.id,
+        "INBOX",
+        [1],
+        { max_chars: 500 }
+      );
+      expect(staleClosed).toBe(true);
+      expect(loaded.snippets).toHaveLength(1);
+      expect(loaded.snippets[0]!.plain_snippet).toContain("Hello after sleep/wake!");
+
+      // 3. Bounded logout: if logout() hangs on a dead socket during shutdown, closeAll() finishes promptly via force-close
+      const liveClient = sessionsMap.get(acct.id)!.client!;
+      let forceClosedOnLogout = false;
+      const origClose2 = liveClient.close.bind(liveClient);
+      liveClient.logout = () => new Promise<void>(() => {}); // never resolves
+      liveClient.close = () => {
+        forceClosedOnLogout = true;
+        origClose2();
+      };
+
+      const t0 = Date.now();
+      await wakeEngine.closeAll();
+      const elapsed = Date.now() - t0;
+      expect(forceClosedOnLogout).toBe(true);
+      expect(elapsed).toBeLessThan(1000);
+
+      db.close();
+    } finally {
+      await srv.stop();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

@@ -148,6 +148,8 @@ export interface ImapEngineInterface {
   closeAccount(accountId: string): Promise<void>;
 
   closeAll(): Promise<void>;
+
+  forceCloseAll?(): void;
 }
 
 export interface FolderStatsSummary {
