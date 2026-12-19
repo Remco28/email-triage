@@ -20,6 +20,9 @@ import {
   type SenderCluster,
   type SenderRuleRecord,
   type SenderRuleType,
+  type ShuffleLens,
+  type ShuffleSampleResult,
+  type ShuffleScope,
   type SyncMetricsRecord,
   type ThreadHistory,
   type TriageStatus,
@@ -28,6 +31,7 @@ import {
   finalizeBatchExecutionInDb,
   finalizeBatchUndoInDb,
   markBatchDismissedInDb,
+  markPendingBatchItemsActedInDb,
   reconcileInterruptedBatchesOnStartupInDb,
   recordBatchItemResultsInDb,
   recordUndoItemResultsInDb,
@@ -35,6 +39,7 @@ import {
   toggleBatchItemExcludedInDb,
 } from "./batches/lifecycle.ts";
 import {
+  createDirectSingleActionBatchInDb,
   renameCachedFolderStateInDb,
   stageActionBatchInDb,
   stageLabelRenameInDb,
@@ -1490,6 +1495,244 @@ export class TriageRepository {
 
   markBatchDismissed(batchId: string): boolean {
     return markBatchDismissedInDb(this, batchId);
+  }
+
+  createDirectSingleActionBatch(input: {
+    account_id: string;
+    folder: string;
+    uid: number;
+    action_type: "trash" | "archive" | "label" | "label_and_archive";
+    target_label?: string | null;
+    origin: "reader" | "shuffle";
+  }): ActionBatchDetail {
+    return createDirectSingleActionBatchInDb(this, input);
+  }
+
+  markPendingBatchItemsActed(input: {
+    account_id: string;
+    folder: string;
+    uid: number;
+    uidvalidity: number;
+    exclude_batch_id?: string;
+    reason: string;
+  }): string[] {
+    return markPendingBatchItemsActedInDb(this.db, input);
+  }
+
+  /**
+   * Samples a single random email from the local header cache for Shuffle slow-triage
+   * ($0 AI tokens, 0 IMAP round-trips).
+   */
+  pickShuffleMessage(
+    accountId: string,
+    opts?: {
+      lens?: ShuffleLens;
+      scope?: ShuffleScope;
+      exclude_keys?: string[];
+      now?: Date;
+    }
+  ): ShuffleSampleResult {
+    const account = this.getAccount(accountId);
+    const lens: ShuffleLens = opts?.lens ?? "worth_a_look";
+    const scope: ShuffleScope = opts?.scope ?? "inbox";
+    const now = opts?.now ?? new Date();
+    const excludeSet = new Set(
+      (opts?.exclude_keys ?? []).map((k) => k.trim()).filter(Boolean)
+    );
+
+    const syncedFolders = this.listFolderStates(accountId).map((f) => f.folder);
+    const excludedSystemFolders = new Set<string>([
+      "[gmail]/trash",
+      "[google mail]/trash",
+      "[gmail]/spam",
+      "[google mail]/spam",
+      "trash",
+      "spam",
+      "junk",
+      "deleted items",
+      "deleted messages",
+    ]);
+    if (account?.trash_folder) {
+      excludedSystemFolders.add(account.trash_folder.toLowerCase());
+    }
+    if (account?.sent_folder) {
+      excludedSystemFolders.add(account.sent_folder.toLowerCase());
+    }
+
+    const baseWhere: string[] = [
+      "account_id = ?",
+      "is_from_self = 0",
+      "triage_status != 'executed'",
+    ];
+    const baseParams: Array<string | number> = [accountId];
+
+    let scopeNote = "Inbox (Slow Triage)";
+    if (scope === "inbox") {
+      baseWhere.push("UPPER(folder) = 'INBOX'");
+    } else {
+      const nonSystemSynced = syncedFolders.filter(
+        (f) => !excludedSystemFolders.has(f.toLowerCase())
+      );
+      if (excludedSystemFolders.size > 0) {
+        const ph = Array.from(excludedSystemFolders)
+          .map(() => "?")
+          .join(", ");
+        baseWhere.push(`LOWER(folder) NOT IN (${ph})`);
+        baseParams.push(...Array.from(excludedSystemFolders));
+      }
+      const hasArchive =
+        account?.archive_folder &&
+        syncedFolders.some(
+          (f) => f.toLowerCase() === account.archive_folder!.toLowerCase()
+        );
+      scopeNote = hasArchive
+        ? `All Mail (${nonSystemSynced.length} synced folders)`
+        : nonSystemSynced.length <= 1
+          ? "All synced mail (sync [Gmail]/All Mail for full archive)"
+          : `All synced mail (${nonSystemSynced.length} folders)`;
+    }
+
+    const worthALookClause = `
+      has_list_unsubscribe = 0
+      AND LOWER(sender_address) NOT LIKE 'noreply@%'
+      AND LOWER(sender_address) NOT LIKE 'no-reply@%'
+      AND LOWER(sender_address) NOT LIKE 'donotreply@%'
+      AND LOWER(sender_address) NOT LIKE 'do-not-reply@%'
+      AND LOWER(sender_address) NOT LIKE 'newsletter@%'
+      AND LOWER(sender_address) NOT LIKE 'newsletters@%'
+      AND LOWER(sender_address) NOT LIKE 'marketing@%'
+      AND LOWER(sender_address) NOT LIKE 'promo@%'
+      AND LOWER(sender_address) NOT LIKE 'promotions@%'
+      AND LOWER(sender_address) NOT LIKE 'notifications@%'
+      AND LOWER(sender_address) NOT LIKE 'notification@%'
+      AND LOWER(sender_address) NOT LIKE 'alerts@%'
+      AND LOWER(sender_address) NOT LIKE 'mailer-daemon@%'
+      AND LOWER(sender_address) NOT LIKE 'postmaster@%'
+      AND LOWER(sender_address) NOT LIKE 'bounce%@%'
+      AND LOWER(subject) NOT LIKE '%verification code%'
+      AND LOWER(subject) NOT LIKE '%one-time passcode%'
+      AND LOWER(subject) NOT LIKE '%security code%'
+      AND LOWER(subject) NOT LIKE '%your login code%'
+    `;
+
+    const pad2 = (n: number) => String(n).padStart(2, "0");
+    const currentYear = now.getFullYear();
+    const todayMd = `${pad2(now.getMonth() + 1)}-${pad2(now.getDate())}`;
+
+    const runQuery = (
+      extraWhere: string[],
+      extraParams: Array<string | number>
+    ): MessageRecord[] => {
+      const clause = [...baseWhere, ...extraWhere].join(" AND ");
+      const rows = this.db
+        .query(`SELECT * FROM messages WHERE ${clause}`)
+        .all(...baseParams, ...extraParams) as Array<Record<string, unknown>>;
+
+      // Deduplicate cross-folder Gmail messages by gm_msgid (preferring INBOX copy)
+      const dedup = new Map<string, MessageRecord>();
+      for (const r of rows) {
+        const msg = mapMessageRow(r);
+        const key = msg.gm_msgid ? `gm:${msg.gm_msgid}` : `${msg.folder}:${msg.uid}`;
+        const existing = dedup.get(key);
+        if (!existing || msg.folder.toUpperCase() === "INBOX") {
+          dedup.set(key, msg);
+        }
+      }
+      return Array.from(dedup.values());
+    };
+
+    let candidates: MessageRecord[] = [];
+    let matchNote = "";
+
+    if (lens === "worth_a_look") {
+      candidates = runQuery([worthALookClause], []);
+      matchNote = "Worth a Look · Direct / non-bulk";
+    } else if (lens === "on_this_day") {
+      candidates = runQuery(
+        ["substr(sent_at, 6, 5) = ?", "CAST(substr(sent_at, 1, 4) AS INTEGER) < ?"],
+        [todayMd, currentYear]
+      );
+      if (candidates.length > 0) {
+        const monthShort = now.toLocaleDateString("en-US", {
+          month: "short",
+          day: "numeric",
+        });
+        matchNote = `On This Day · ${monthShort}`;
+      } else {
+        // Widen gracefully to ±3 calendar days around today
+        const windowMds: string[] = [];
+        for (let d = -3; d <= 3; d++) {
+          const dt = new Date(now.getTime() + d * 86_400_000);
+          windowMds.push(`${pad2(dt.getMonth() + 1)}-${pad2(dt.getDate())}`);
+        }
+        const ph = windowMds.map(() => "?").join(", ");
+        candidates = runQuery(
+          [
+            `substr(sent_at, 6, 5) IN (${ph})`,
+            "CAST(substr(sent_at, 1, 4) AS INTEGER) < ?",
+          ],
+          [...windowMds, currentYear]
+        );
+        matchNote = "On This Day · Around this week (±3 days)";
+      }
+    } else if (lens === "five_plus_years") {
+      const fiveYearsAgo = new Date(
+        Date.UTC(
+          now.getUTCFullYear() - 5,
+          now.getUTCMonth(),
+          now.getUTCDate(),
+          23,
+          59,
+          59
+        )
+      ).toISOString();
+      candidates = runQuery(["sent_at <= ?"], [fiveYearsAgo]);
+      matchNote = `5+ Years Ago · ${currentYear - 5} or earlier`;
+    } else {
+      candidates = runQuery([], []);
+      matchNote = "Surprise Me · Random pick";
+    }
+
+    const poolCount = candidates.length;
+    if (poolCount === 0) {
+      return {
+        message: null,
+        pool_count: 0,
+        lens_used: lens,
+        match_note: matchNote,
+        scope_note: scopeNote,
+      };
+    }
+
+    const unseenCandidates = candidates.filter(
+      (m) => !excludeSet.has(`${m.folder}:${m.uid}`)
+    );
+    const pickPool = unseenCandidates.length > 0 ? unseenCandidates : candidates;
+    const chosen = pickPool[Math.floor(Math.random() * pickPool.length)]!;
+
+    const replyInfo = this.getThreadReplyMap(accountId, [chosen.thread_key]).get(
+      chosen.thread_key
+    );
+    const parsedMs = Date.parse(chosen.sent_at);
+    const year = Number.isFinite(parsedMs)
+      ? new Date(parsedMs).getFullYear()
+      : null;
+    const yearsAgo =
+      year !== null ? Math.max(0, currentYear - year) : null;
+
+    return {
+      message: {
+        ...chosen,
+        has_user_reply: Boolean(replyInfo?.hasUserReply),
+        thread_message_count: replyInfo?.count ?? 1,
+        year,
+        years_ago: yearsAgo,
+      },
+      pool_count: poolCount,
+      lens_used: lens,
+      match_note: matchNote,
+      scope_note: scopeNote,
+    };
   }
 
   markBatchExecuted(

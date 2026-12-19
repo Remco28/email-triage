@@ -537,3 +537,66 @@ export function markBatchDismissedInDb(
   });
   return tx();
 }
+
+/**
+ * Marks matching pending items in other open staged batches as skipped after a message has
+ * already been moved/trashed directly from Reader or Shuffle, preventing stale-UID re-execution.
+ */
+export function markPendingBatchItemsActedInDb(
+  db: Database,
+  input: {
+    account_id: string;
+    folder: string;
+    uid: number;
+    uidvalidity: number;
+    exclude_batch_id?: string;
+    reason: string;
+  }
+): string[] {
+  const affectedRows = db
+    .query(
+      `SELECT DISTINCT bi.batch_id
+       FROM action_batch_items bi
+       JOIN action_batches b ON b.id = bi.batch_id
+       WHERE b.status = 'pending'
+         AND bi.account_id = ?
+         AND bi.folder = ?
+         AND bi.uid = ?
+         AND bi.uidvalidity = ?
+         AND bi.execution_state = 'pending'
+         AND (? IS NULL OR bi.batch_id <> ?)`
+    )
+    .all(
+      input.account_id,
+      input.folder,
+      input.uid,
+      input.uidvalidity,
+      input.exclude_batch_id ?? null,
+      input.exclude_batch_id ?? null
+    ) as Array<{ batch_id: string }>;
+
+  if (affectedRows.length === 0) return [];
+
+  db.query(
+    `UPDATE action_batch_items
+     SET execution_state = 'skipped',
+         last_error = ?
+     WHERE account_id = ?
+       AND folder = ?
+       AND uid = ?
+       AND uidvalidity = ?
+       AND execution_state = 'pending'
+       AND batch_id IN (SELECT id FROM action_batches WHERE status = 'pending')
+       AND (? IS NULL OR batch_id <> ?)`
+  ).run(
+    input.reason,
+    input.account_id,
+    input.folder,
+    input.uid,
+    input.uidvalidity,
+    input.exclude_batch_id ?? null,
+    input.exclude_batch_id ?? null
+  );
+
+  return affectedRows.map((r) => r.batch_id);
+}

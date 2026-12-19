@@ -1,0 +1,596 @@
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { TriageRepository } from "../src/db/repository.ts";
+import { openDatabase } from "../src/db/schema.ts";
+import { sanitizeEmailBodyForReader } from "../src/imap/sanitizer.ts";
+import { MemorySecretStore } from "../src/platform/secrets.ts";
+import { startDaemon, type RunningDaemon } from "../src/server/daemon.ts";
+import { MockImapServer } from "./mock-imap-server.ts";
+
+describe("Reader sanitizer", () => {
+  test("preserves safe layout CSS, resolves cid: inline images, strips scripts & trackers, and rewrites external images", () => {
+    const cidMap = new Map<string, string>([
+      ["hero@chartr.co", "data:image/png;base64,iVBORw0KGgo="],
+    ]);
+    const rawHtml = `
+      <html>
+        <head>
+          <style>
+            @import url("https://evil.example/track.css");
+            body { max-width: 640px; margin: 0 auto; background-image: url(https://track.example/bg.png); }
+            .card { padding: 12px; }
+          </style>
+          <script>alert("xss")</script>
+        </head>
+        <body>
+          <div class="card" onclick="steal()">
+            <a href="https://chartr.co/story">Read story</a>
+            <a href="javascript:alert(1)">Bad link</a>
+            <img src="cid:hero@chartr.co" alt="Chart" width="600" height="300">
+            <img src="https://cdn.chartr.co/espresso.png" alt="Espresso" width="600">
+            <img src="https://list-manage.com/track/open?u=123&id=456" width="1" height="1">
+            <img src="https://cdn.example/hidden.gif" style="display:none;width:1px;height:1px">
+            <iframe src="https://evil.example/frame"></iframe>
+          </div>
+        </body>
+      </html>
+    `;
+
+    const res = sanitizeEmailBodyForReader({
+      html: rawHtml,
+      text: "Fallback plain text",
+      cidImages: cidMap,
+    });
+
+    expect(res.sanitized_html).toContain(".card { padding: 12px; }");
+    expect(res.sanitized_html).not.toContain("@import");
+    expect(res.sanitized_html).not.toContain("evil.example");
+    expect(res.sanitized_html).not.toContain("<script");
+    expect(res.sanitized_html).not.toContain("<iframe");
+    expect(res.sanitized_html).not.toContain("onclick=");
+    expect(res.sanitized_html).not.toContain("javascript:");
+    expect(res.sanitized_html).toContain('target="_blank" rel="noopener noreferrer"');
+    expect(res.sanitized_html).toContain('src="data:image/png;base64,iVBORw0KGgo="');
+    expect(res.sanitized_html).toContain('data-blocked-src="https://cdn.chartr.co/espresso.png"');
+    expect(res.sanitized_html).not.toContain("list-manage.com/track/open");
+    expect(res.sanitized_html).not.toContain("hidden.gif");
+    expect(res.inline_image_count).toBe(1);
+    expect(res.external_image_count).toBe(1);
+    expect(res.trackers_blocked).toBeGreaterThanOrEqual(4); // @import + css url + 2 pixel imgs
+  });
+});
+
+describe("Shuffle repository sampling", () => {
+  let tmpDir: string;
+  let db: ReturnType<typeof openDatabase>;
+  let repo: TriageRepository;
+  let accountId: string;
+
+  beforeAll(() => {
+    tmpDir = mkdtempSync(join(tmpdir(), "email-triage-shuffle-db-"));
+    db = openDatabase(join(tmpDir, "test.db"));
+    repo = new TriageRepository(db);
+    const acct = repo.createAccount({
+      label: "Test Gmail",
+      imap_host: "imap.gmail.com",
+      imap_port: 993,
+      use_tls: true,
+      username: "me@gmail.com",
+      auth_type: "app_password",
+      secret_ref: "acct-test",
+    });
+    accountId = acct.id;
+    repo.updateAccountDiscovery(accountId, {
+      provider_kind: "gmail",
+      trash_folder: "[Gmail]/Trash",
+      sent_folder: "[Gmail]/Sent Mail",
+      archive_folder: "[Gmail]/All Mail",
+      last_connected_at: new Date().toISOString(),
+    });
+    repo.upsertFolderState({
+      account_id: accountId,
+      folder: "INBOX",
+      uidvalidity: 100,
+      total_messages: 6,
+    });
+    repo.upsertFolderState({
+      account_id: accountId,
+      folder: "[Gmail]/All Mail",
+      uidvalidity: 200,
+      total_messages: 2,
+    });
+
+    const base = {
+      account_id: accountId,
+      uidvalidity: 100,
+      gm_labels: ["\\Inbox"],
+      in_reply_to: null,
+      references: [],
+      to_addresses: ["me@gmail.com"],
+      cc_addresses: [],
+      size_bytes: 2048,
+      flags: [],
+      triage_status: "unprocessed" as const,
+      decision_score: null,
+      decision_tier: null,
+      decision_reason: null,
+      staged_at: null,
+    };
+
+    repo.upsertMessages([
+      // 1. Direct human email from 2013 on exact day Dec 19
+      {
+        ...base,
+        folder: "INBOX",
+        uid: 1,
+        gm_thrid: "t1",
+        gm_msgid: "gm-1",
+        thread_key: "t1",
+        message_id: "<m1@example.com>",
+        is_from_self: false,
+        sender_address: "alice@friend.com",
+        sender_domain: "friend.com",
+        subject: "Your 100 Trillion Dollar Banknote shipped!",
+        sent_at: "2013-12-19T15:00:00.000Z",
+        has_list_unsubscribe: false,
+      },
+      // 2. Bulk newsletter with List-Unsubscribe (excluded from Worth a Look)
+      {
+        ...base,
+        folder: "INBOX",
+        uid: 2,
+        gm_thrid: "t2",
+        gm_msgid: "gm-2",
+        thread_key: "t2",
+        message_id: "<m2@news.com>",
+        is_from_self: false,
+        sender_address: "editors@chartr.co",
+        sender_domain: "chartr.co",
+        subject: "Weekly Chartr Digest",
+        sent_at: "2024-06-10T10:00:00.000Z",
+        has_list_unsubscribe: true,
+      },
+      // 3. Automated noreply OTP (excluded from Worth a Look)
+      {
+        ...base,
+        folder: "INBOX",
+        uid: 3,
+        gm_thrid: "t3",
+        gm_msgid: "gm-3",
+        thread_key: "t3",
+        message_id: "<m3@bank.com>",
+        is_from_self: false,
+        sender_address: "no-reply@bank.com",
+        sender_domain: "bank.com",
+        subject: "Your verification code is 482910",
+        sent_at: "2025-05-01T10:00:00.000Z",
+        has_list_unsubscribe: false,
+      },
+      // 4. Self-sent message (always excluded from Shuffle)
+      {
+        ...base,
+        folder: "INBOX",
+        uid: 4,
+        gm_thrid: "t4",
+        gm_msgid: "gm-4",
+        thread_key: "t4",
+        message_id: "<m4@gmail.com>",
+        is_from_self: true,
+        sender_address: "me@gmail.com",
+        sender_domain: "gmail.com",
+        subject: "Note to self",
+        sent_at: "2018-04-02T10:00:00.000Z",
+        has_list_unsubscribe: false,
+      },
+      // 5. Duplicate gm_msgid in All Mail (should deduplicate cleanly in scope='all')
+      {
+        ...base,
+        folder: "[Gmail]/All Mail",
+        uid: 50,
+        uidvalidity: 200,
+        gm_thrid: "t1",
+        gm_msgid: "gm-1",
+        thread_key: "t1",
+        message_id: "<m1@example.com>",
+        is_from_self: false,
+        sender_address: "alice@friend.com",
+        sender_domain: "friend.com",
+        subject: "Your 100 Trillion Dollar Banknote shipped!",
+        sent_at: "2013-12-19T15:00:00.000Z",
+        has_list_unsubscribe: false,
+      },
+      // 6. Archive-only memory from 2015
+      {
+        ...base,
+        folder: "[Gmail]/All Mail",
+        uid: 51,
+        uidvalidity: 200,
+        gm_thrid: "t6",
+        gm_msgid: "gm-6",
+        thread_key: "t6",
+        message_id: "<m6@cabin.com>",
+        is_from_self: false,
+        sender_address: "host@catskills.org",
+        sender_domain: "catskills.org",
+        subject: "Catskills Cabin Check-in Guide",
+        sent_at: "2015-12-21T12:00:00.000Z",
+        has_list_unsubscribe: false,
+      },
+    ]);
+  });
+
+  afterAll(() => {
+    db.close();
+    rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  test("Worth a Look filters out bulk, noreply, OTP, and self-sent mail", () => {
+    const res = repo.pickShuffleMessage(accountId, {
+      lens: "worth_a_look",
+      scope: "inbox",
+      now: new Date("2026-12-19T18:00:00.000Z"),
+    });
+    expect(res.pool_count).toBe(1);
+    expect(res.message?.uid).toBe(1);
+    expect(res.message?.year).toBe(2013);
+    expect(res.message?.years_ago).toBe(13);
+  });
+
+  test("On This Day matches exact month-day and widens to ±3 days when exact day is empty", () => {
+    const exact = repo.pickShuffleMessage(accountId, {
+      lens: "on_this_day",
+      scope: "inbox",
+      now: new Date("2026-12-19T18:00:00.000Z"),
+    });
+    expect(exact.pool_count).toBe(1);
+    expect(exact.message?.uid).toBe(1);
+
+    // Dec 20 has no exact-day hit, so ±3 day fallback catches Dec 19 & Dec 21
+    const widened = repo.pickShuffleMessage(accountId, {
+      lens: "on_this_day",
+      scope: "all",
+      now: new Date("2026-12-20T18:00:00.000Z"),
+    });
+    expect(widened.pool_count).toBe(2);
+    expect(widened.match_note).toContain("±3 days");
+  });
+
+  test("5+ Years Ago and Surprise Me respect age filter, deduplication, and exclude_keys", () => {
+    const ancient = repo.pickShuffleMessage(accountId, {
+      lens: "five_plus_years",
+      scope: "all",
+      now: new Date("2026-12-19T18:00:00.000Z"),
+    });
+    // Only uid 1 (deduped with All Mail uid 50) and uid 51 are >=5y old non-self
+    expect(ancient.pool_count).toBe(2);
+
+    const excludingFirst = repo.pickShuffleMessage(accountId, {
+      lens: "five_plus_years",
+      scope: "all",
+      exclude_keys: ["INBOX:1"],
+      now: new Date("2026-12-19T18:00:00.000Z"),
+    });
+    expect(excludingFirst.message?.uid).toBe(51);
+
+    const surprise = repo.pickShuffleMessage(accountId, {
+      lens: "surprise_me",
+      scope: "inbox",
+      now: new Date("2026-12-19T18:00:00.000Z"),
+    });
+    // Excludes self-sent uid 4, includes uids 1, 2, 3
+    expect(surprise.pool_count).toBe(3);
+  });
+});
+
+describe("End-to-End Reader, Shuffle & Searchable Label APIs", () => {
+  let mockImap: MockImapServer;
+  let daemon: RunningDaemon;
+  let tmpDir: string;
+
+  beforeAll(async () => {
+    tmpDir = mkdtempSync(join(tmpdir(), "email-triage-reader-e2e-"));
+    mockImap = new MockImapServer("frank@gmail.com", "app-pw-1234");
+    mockImap.mailboxes.set("Newsletters", {
+      name: "Newsletters",
+      uidValidity: 1010,
+      nextUid: 1,
+      messages: [],
+    });
+    mockImap.mailboxes.set("Kids", {
+      name: "Kids",
+      uidValidity: 1011,
+      nextUid: 1,
+      messages: [],
+    });
+
+    mockImap.addEmail("INBOX", {
+      gmThrid: "n1",
+      flags: [],
+      from: "data@chartr.co",
+      to: ["frank@gmail.com"],
+      subject: "Home Espresso Boom",
+      date: "Thu, 14 Nov 2024 12:00:00 +0000",
+      messageId: "<chartr-1@chartr.co>",
+      listUnsubscribe: "<mailto:unsub@chartr.co>",
+      textBody: "Espresso machines are booming.",
+      htmlBody:
+        '<div><h1>Espresso</h1><img src="https://cdn.chartr.co/hero.png" width="500"><img src="https://track.chartr.co/open.gif" width="1" height="1"></div>',
+    });
+
+    mockImap.addEmail("INBOX", {
+      gmThrid: "n2",
+      flags: [],
+      from: "data@chartr.co",
+      to: ["frank@gmail.com"],
+      subject: "Mechanical Watches Comeback",
+      date: "Thu, 08 Dec 2022 12:00:00 +0000",
+      messageId: "<chartr-2@chartr.co>",
+      listUnsubscribe: "<mailto:unsub@chartr.co>",
+      textBody: "Watches are back.",
+      htmlBody: "<p>Mechanical watches survived.</p>",
+    });
+
+    // Direct order confirmation (normally protected against AI-bulk trash, but human in Shuffle CAN label & archive or trash it!)
+    mockImap.addEmail("INBOX", {
+      gmThrid: "m-banknote",
+      flags: [],
+      from: "seller@rarenotes.com",
+      to: ["frank@gmail.com"],
+      subject: "Order #99812 shipped: 100 Trillion Zimbabwe Dollars",
+      date: "Mon, 18 Mar 2013 16:22:00 +0000",
+      messageId: "<note-2013@rarenotes.com>",
+      textBody: "Your banknote is on its way!",
+      htmlBody: "<p>Your <b>100 Trillion Dollar</b> banknote shipped!</p>",
+    });
+
+    await mockImap.start();
+    daemon = await startDaemon({
+      port: 0,
+      dataDir: join(tmpDir, "data"),
+      secrets: new MemorySecretStore(),
+      rejectUnauthorizedTls: false,
+      allowInsecureLocalImapTest: true,
+      unlockThrottleMs: 10,
+    });
+  });
+
+  afterAll(async () => {
+    await daemon.stop();
+    await mockImap.stop();
+    rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  test("Reader full-body fetch, immediate Trash from Reader with pending-batch sync, Shuffle Label & Archive (creating nested label), Undo, and MCP 403 isolation", async () => {
+    // 1. Unlock human session
+    const unlockRes = await fetch(`${daemon.url}/api/auth/unlock`, {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: daemon.url },
+      body: JSON.stringify({ code: daemon.uiUnlockCode }),
+    });
+    expect(unlockRes.status).toBe(200);
+    const { session_token: humanToken } = (await unlockRes.json()) as {
+      session_token: string;
+    };
+    const humanHeaders = {
+      "content-type": "application/json",
+      authorization: `Bearer ${humanToken}`,
+      origin: daemon.url,
+    };
+    const mcpHeaders = {
+      "content-type": "application/json",
+      authorization: `Bearer ${daemon.mcpToken}`,
+    };
+
+    // 2. Add account
+    const createAcct = await fetch(`${daemon.url}/api/accounts`, {
+      method: "POST",
+      headers: humanHeaders,
+      body: JSON.stringify({
+        label: "Frank Gmail",
+        username: "frank@gmail.com",
+        password: "app-pw-1234",
+        imap_host: "127.0.0.1",
+        imap_port: mockImap.port,
+        use_tls: false,
+        verify: true,
+      }),
+    });
+    expect(createAcct.status).toBe(201);
+    const { account } = (await createAcct.json()) as { account: { id: string } };
+    const accountId = account.id;
+
+    // 3. Sync Sent & INBOX headers via MCP
+    for (const folder of ["[Gmail]/Sent Mail", "INBOX"]) {
+      const syncRes = await fetch(`${daemon.url}/api/mcp/call`, {
+        method: "POST",
+        headers: mcpHeaders,
+        body: JSON.stringify({
+          tool: "sync_headers_batch",
+          arguments: { account_id: accountId, folder, batch_size: 50 },
+        }),
+      });
+      expect(syncRes.status).toBe(200);
+    }
+
+    // 4. MCP token must be FORBIDDEN (403) from all new human UI routes
+    for (const [method, endpoint, body] of [
+      ["GET", `/api/accounts/${accountId}/folders`, undefined],
+      ["POST", "/api/messages/reader", { account_id: accountId, folder: "INBOX", uid: 1 }],
+      ["POST", "/api/shuffle/next", { account_id: accountId, lens: "worth_a_look", scope: "inbox" }],
+      [
+        "POST",
+        "/api/messages/action",
+        { account_id: accountId, folder: "INBOX", uid: 1, action_type: "trash", origin: "reader" },
+      ],
+    ] as const) {
+      const r = await fetch(`${daemon.url}${endpoint}`, {
+        method,
+        headers: mcpHeaders,
+        body: body ? JSON.stringify(body) : undefined,
+      });
+      expect(r.status).toBe(403);
+    }
+
+    // 5. Stage a 2-newsletter Trash batch via MCP
+    const stageRes = await fetch(`${daemon.url}/api/mcp/call`, {
+      method: "POST",
+      headers: mcpHeaders,
+      body: JSON.stringify({
+        tool: "stage_action_batch",
+        arguments: {
+          account_id: accountId,
+          title: "Newsletters: Chartr",
+          action_type: "trash",
+          summary_reason: "Old Chartr digests",
+          items: [
+            { uid: 1, folder: "INBOX", reason: "Newsletter", tier: "tier2_agent", confidence: 0.96 },
+            { uid: 2, folder: "INBOX", reason: "Newsletter", tier: "tier2_agent", confidence: 0.96 },
+          ],
+        },
+      }),
+    });
+    expect(stageRes.status).toBe(200);
+    const stagedData = (await stageRes.json()) as {
+      result: { batch_id: string };
+    };
+    const newsletterBatchId = stagedData.result.batch_id;
+
+    // 6. Open UID 1 in Reader (full HTML + external image rewrite + tracker blocking)
+    const readerRes = await fetch(`${daemon.url}/api/messages/reader`, {
+      method: "POST",
+      headers: humanHeaders,
+      body: JSON.stringify({ account_id: accountId, folder: "INBOX", uid: 1 }),
+    });
+    expect(readerRes.status).toBe(200);
+    const readerJson = (await readerRes.json()) as {
+      ok: boolean;
+      reader: {
+        sanitized_html: string;
+        external_image_count: number;
+        trackers_blocked: number;
+        not_found_in_folder: boolean;
+      };
+    };
+    expect(readerJson.reader.not_found_in_folder).toBe(false);
+    expect(readerJson.reader.external_image_count).toBe(1);
+    expect(readerJson.reader.trackers_blocked).toBe(1);
+    expect(readerJson.reader.sanitized_html).toContain(
+      'data-blocked-src="https://cdn.chartr.co/hero.png"'
+    );
+    expect(readerJson.reader.sanitized_html).not.toContain("open.gif");
+
+    // 7. Trash UID 1 immediately from Reader -> removes from INBOX, marks skipped in source batch!
+    const trashNowRes = await fetch(`${daemon.url}/api/messages/action`, {
+      method: "POST",
+      headers: humanHeaders,
+      body: JSON.stringify({
+        account_id: accountId,
+        folder: "INBOX",
+        uid: 1,
+        action_type: "trash",
+        origin: "reader",
+        source_batch_id: newsletterBatchId,
+      }),
+    });
+    expect(trashNowRes.status).toBe(200);
+    const trashNowJson = (await trashNowRes.json()) as {
+      result: { batch_id: string; executed_count: number };
+      source_batch: { active_count: number; skipped_count: number };
+    };
+    expect(trashNowJson.result.executed_count).toBe(1);
+    expect(trashNowJson.source_batch.active_count).toBe(1);
+    expect(trashNowJson.source_batch.skipped_count).toBe(1);
+    expect(
+      mockImap.mailboxes.get("INBOX")!.messages.map((m) => m.uid)
+    ).not.toContain(1);
+    expect(mockImap.mailboxes.get("[Gmail]/Trash")!.messages.length).toBe(1);
+
+    // Undo that immediate Trash works cleanly
+    const undoTrash = await fetch(
+      `${daemon.url}/api/batches/${trashNowJson.result.batch_id}/undo`,
+      { method: "POST", headers: humanHeaders, body: "{}" }
+    );
+    expect(undoTrash.status).toBe(200);
+    const undoTrashJson = (await undoTrash.json()) as {
+      result: { restored_count: number };
+    };
+    expect(undoTrashJson.result.restored_count).toBe(1);
+
+    // 8. Shuffle "Worth a Look" surfaces UID 3 (2013 banknote, skipping Chartr newsletters!)
+    const shufRes = await fetch(`${daemon.url}/api/shuffle/next`, {
+      method: "POST",
+      headers: humanHeaders,
+      body: JSON.stringify({
+        account_id: accountId,
+        lens: "worth_a_look",
+        scope: "inbox",
+      }),
+    });
+    expect(shufRes.status).toBe(200);
+    const shufJson = (await shufRes.json()) as {
+      pool_count: number;
+      message: { uid: number; year: number; subject: string };
+    };
+    expect(shufJson.pool_count).toBe(1);
+    expect(shufJson.message.uid).toBe(3);
+    expect(shufJson.message.year).toBe(2013);
+
+    // 9. Fetch custom folders for the searchable Label popover
+    const foldersRes1 = await fetch(
+      `${daemon.url}/api/accounts/${accountId}/folders`,
+      { headers: humanHeaders }
+    );
+    expect(foldersRes1.status).toBe(200);
+    const foldersJson1 = (await foldersRes1.json()) as {
+      folders: Array<{ path: string; is_system: boolean }>;
+    };
+    expect(foldersJson1.folders.some((f) => f.path === "Kids")).toBe(true);
+
+    // 10. Apply a brand-new nested label "Kids/Nico" + Archive on UID 3 from Shuffle
+    const labelActRes = await fetch(`${daemon.url}/api/messages/action`, {
+      method: "POST",
+      headers: humanHeaders,
+      body: JSON.stringify({
+        account_id: accountId,
+        folder: "INBOX",
+        uid: 3,
+        action_type: "label_and_archive",
+        target_label: "Kids/Nico",
+        origin: "shuffle",
+      }),
+    });
+    expect(labelActRes.status).toBe(200);
+    const labelActJson = (await labelActRes.json()) as {
+      result: { batch_id: string; executed_count: number };
+    };
+    expect(labelActJson.result.executed_count).toBe(1);
+    expect(
+      mockImap.mailboxes.get("INBOX")!.messages.map((m) => m.uid)
+    ).not.toContain(3);
+
+    // Folder cache invalidated -> "Kids/Nico" appears immediately in /folders!
+    const foldersRes2 = await fetch(
+      `${daemon.url}/api/accounts/${accountId}/folders`,
+      { headers: humanHeaders }
+    );
+    const foldersJson2 = (await foldersRes2.json()) as {
+      folders: Array<{ path: string }>;
+      cached: boolean;
+    };
+    expect(foldersJson2.cached).toBe(false);
+    expect(foldersJson2.folders.some((f) => f.path === "Kids/Nico")).toBe(true);
+
+    // Undo Shuffle's Label & Archive restores UID 3 cleanly!
+    const undoLabel = await fetch(
+      `${daemon.url}/api/batches/${labelActJson.result.batch_id}/undo`,
+      { method: "POST", headers: humanHeaders, body: "{}" }
+    );
+    expect(undoLabel.status).toBe(200);
+    const undoLabelJson = (await undoLabel.json()) as {
+      result: { restored_count: number };
+    };
+    expect(undoLabelJson.result.restored_count).toBe(1);
+  });
+});

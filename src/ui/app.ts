@@ -115,6 +115,57 @@ interface CachedPreview {
   expires_at: string;
 }
 
+interface ReaderBodyData {
+  account_id: string;
+  folder: string;
+  uid: number;
+  uidvalidity: number;
+  plain_text: string;
+  sanitized_html: string;
+  external_image_count: number;
+  trackers_blocked: number;
+  inline_image_count: number;
+  truncated: boolean;
+  attachment_names: string[];
+  bytes_downloaded: number;
+  paused_for_bandwidth: boolean;
+  not_found_in_folder: boolean;
+}
+
+interface ImapFolderOption {
+  path: string;
+  name: string;
+  special_use: string | null;
+  is_system: boolean;
+  cached_total_messages: number | null;
+  last_synced_at: string | null;
+}
+
+type ShuffleLens =
+  | "worth_a_look"
+  | "on_this_day"
+  | "five_plus_years"
+  | "surprise_me";
+
+type ShuffleScope = "inbox" | "all";
+
+interface ShuffleMessage {
+  account_id: string;
+  folder: string;
+  uid: number;
+  uidvalidity: number;
+  sender_address: string;
+  sender_domain: string;
+  subject: string;
+  sent_at: string;
+  size_bytes: number;
+  has_list_unsubscribe: boolean;
+  has_user_reply: boolean;
+  thread_message_count: number;
+  year: number | null;
+  years_ago: number | null;
+}
+
 interface BatchProgressInfo {
   batch_id: string;
   processed: number;
@@ -162,7 +213,7 @@ interface HealthData {
   unlocked?: boolean;
 }
 
-type TabName = "queue" | "mcp" | "accounts" | "history";
+type TabName = "queue" | "shuffle" | "mcp" | "accounts" | "history";
 type McpClientKey = "t3" | "claude" | "codex" | "antigravity";
 
 interface AppState {
@@ -189,6 +240,36 @@ interface AppState {
   rules: SenderRule[];
   loadExternalImages: Record<string, boolean>;
   loadingPreviewKey: string | null;
+  // Reader mode state
+  readerBatchId: string | null;
+  readerCache: Record<string, ReaderBodyData>;
+  readerErrors: Record<string, string>;
+  loadingReaderKey: string | null;
+  readerReadKeys: Record<string, boolean>;
+  readerImagesOff: Record<string, boolean>;
+  busySingleAction: boolean;
+  // Shuffle mode state
+  shuffleLens: ShuffleLens;
+  shuffleScope: ShuffleScope;
+  shuffleMessage: ShuffleMessage | null;
+  shufflePoolCount: number;
+  shuffleMatchNote: string;
+  shuffleScopeNote: string;
+  shuffleLoading: boolean;
+  shuffleSeenKeys: string[];
+  shuffleStats: {
+    revisited: number;
+    archived: number;
+    trashed: number;
+    labeled: number;
+  };
+  // Searchable Label popover state
+  foldersByAccount: Record<string, ImapFolderOption[]>;
+  loadingFoldersAccountId: string | null;
+  labelPopoverOpen: boolean;
+  labelQuery: string;
+  labelHighlightIdx: number;
+  labelAlsoArchive: boolean;
   mcpClient: McpClientKey;
   mcpCopied: boolean;
   busyBatchId: string | null;
@@ -231,6 +312,29 @@ const state: AppState = {
   rules: [],
   loadExternalImages: {},
   loadingPreviewKey: null,
+  readerBatchId: null,
+  readerCache: {},
+  readerErrors: {},
+  loadingReaderKey: null,
+  readerReadKeys: {},
+  readerImagesOff: {},
+  busySingleAction: false,
+  shuffleLens: "worth_a_look",
+  shuffleScope: "inbox",
+  shuffleMessage: null,
+  shufflePoolCount: 0,
+  shuffleMatchNote: "",
+  shuffleScopeNote: "",
+  shuffleLoading: false,
+  shuffleSeenKeys: [],
+  shuffleStats: { revisited: 0, archived: 0, trashed: 0, labeled: 0 },
+  foldersByAccount: {},
+  loadingFoldersAccountId: null,
+  labelPopoverOpen: false,
+  labelQuery: "",
+  labelHighlightIdx: 0,
+  labelAlsoArchive:
+    localStorage.getItem("email-triage:label-also-archive") !== "0",
   mcpClient: "t3",
   mcpCopied: false,
   busyBatchId: null,
@@ -397,6 +501,18 @@ function clearPrivateState(): void {
   state.selectedBatchId = null;
   state.selectedItemKey = null;
   state.loadExternalImages = {};
+  state.readerBatchId = null;
+  state.readerCache = {};
+  state.readerErrors = {};
+  state.loadingReaderKey = null;
+  state.readerReadKeys = {};
+  state.readerImagesOff = {};
+  state.busySingleAction = false;
+  state.shuffleMessage = null;
+  state.shuffleSeenKeys = [];
+  state.foldersByAccount = {};
+  state.labelPopoverOpen = false;
+  state.labelQuery = "";
   if (eventSource) {
     eventSource.close();
     eventSource = null;
@@ -681,6 +797,8 @@ function purgeCachedBodiesInState(): void {
   cachePurgeEpoch++;
   state.previewCache = {};
   state.previewErrors = {};
+  state.readerCache = {};
+  state.readerErrors = {};
   for (const b of Object.values(state.batchDetails)) {
     for (const it of b.items) {
       it.has_cached_body = false;
@@ -1162,6 +1280,707 @@ function buildIframeSrcdoc(item: BatchItem, loadImages: boolean): string {
 </html>`;
 }
 
+// =========================================================
+// Reader Mode, Shuffle & Searchable Label Popover Helpers
+// =========================================================
+
+function readerBodyKey(target: {
+  account_id: string;
+  folder: string;
+  uidvalidity: number;
+  uid: number;
+}): string {
+  return `${target.account_id}:${target.folder}:${target.uidvalidity}:${target.uid}`;
+}
+
+function buildReaderSrcdoc(
+  body: ReaderBodyData,
+  imagesEnabled: boolean
+): string {
+  let html = body.sanitized_html || "";
+  if (imagesEnabled) {
+    html = html.replace(/\bdata-blocked-src=/gi, "src=");
+  }
+  const csp = imagesEnabled
+    ? "default-src 'none'; style-src 'unsafe-inline'; img-src data: https: http:; font-src data:;"
+    : "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:;";
+
+  return `<!DOCTYPE html>
+<html>
+<head>
+<meta http-equiv="Content-Security-Policy" content="${csp}" />
+<meta name="referrer" content="no-referrer" />
+<meta charset="utf-8" />
+<style>
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: #ffffff;
+    color: #141416;
+  }
+  body {
+    padding: 20px 26px 28px;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    font-size: 14.5px;
+    line-height: 1.65;
+    word-wrap: break-word;
+    overflow-wrap: break-word;
+  }
+  img { max-width: 100% !important; height: auto !important; }
+  table { max-width: 100% !important; }
+  a { color: #1d4ed8; }
+  pre { white-space: pre-wrap; word-break: break-word; }
+</style>
+</head>
+<body>${html || `<pre style="white-space:pre-wrap;font-family:inherit;margin:0">${esc(body.plain_text || "(Empty message body)")}</pre>`}</body>
+</html>`;
+}
+
+async function fetchReaderBodyForTarget(
+  target: {
+    account_id: string;
+    folder: string;
+    uidvalidity: number;
+    uid: number;
+  },
+  opts?: { force?: boolean }
+): Promise<void> {
+  if (!state.sessionToken) return;
+  const key = readerBodyKey(target);
+  if (!opts?.force && state.readerCache[key]) return;
+  if (state.loadingReaderKey === key) return;
+
+  const startEpoch = cachePurgeEpoch;
+  state.loadingReaderKey = key;
+  delete state.readerErrors[key];
+  render();
+
+  const res = await api<{ reader?: ReaderBodyData }>("/api/messages/reader", {
+    method: "POST",
+    body: JSON.stringify({
+      account_id: target.account_id,
+      folder: target.folder,
+      uid: target.uid,
+    }),
+  });
+
+  if (state.loadingReaderKey === key) {
+    state.loadingReaderKey = null;
+  }
+  if (startEpoch !== cachePurgeEpoch) return;
+
+  if (res.ok && res.reader) {
+    if (res.reader.paused_for_bandwidth) {
+      state.readerErrors[key] =
+        "Daily IMAP bandwidth limit (1,500 MB / 24h) reached — downloads are paused.";
+    } else if (res.reader.not_found_in_folder) {
+      state.readerErrors[key] =
+        `This email is no longer in "${target.folder}" on the server (it may already have been moved or deleted elsewhere).`;
+    } else {
+      state.readerCache[key] = res.reader;
+      delete state.readerErrors[key];
+    }
+  } else {
+    state.readerErrors[key] =
+      res.error || `Could not load full email (HTTP ${res.status ?? "?"}).`;
+  }
+  render();
+}
+
+function getRecentLabels(accountId: string): string[] {
+  try {
+    const raw = localStorage.getItem(`email-triage:recent-labels:${accountId}`);
+    if (!raw) return [];
+    const arr = JSON.parse(raw);
+    return Array.isArray(arr)
+      ? arr.filter((x): x is string => typeof x === "string" && x.trim().length > 0).slice(0, 5)
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+function recordRecentLabel(accountId: string, label: string): void {
+  const trimmed = label.trim();
+  if (!trimmed) return;
+  const cur = getRecentLabels(accountId).filter(
+    (x) => x.toLowerCase() !== trimmed.toLowerCase()
+  );
+  cur.unshift(trimmed);
+  localStorage.setItem(
+    `email-triage:recent-labels:${accountId}`,
+    JSON.stringify(cur.slice(0, 5))
+  );
+}
+
+async function ensureFoldersLoaded(
+  accountId: string,
+  forceRefresh = false
+): Promise<void> {
+  if (!state.sessionToken || !accountId) return;
+  if (!forceRefresh && state.foldersByAccount[accountId]) return;
+  if (state.loadingFoldersAccountId === accountId) return;
+
+  state.loadingFoldersAccountId = accountId;
+  updateLabelPopoverListDom();
+  const res = await api<{ folders?: ImapFolderOption[] }>(
+    `/api/accounts/${encodeURIComponent(accountId)}/folders${forceRefresh ? "?refresh=1" : ""}`
+  );
+  if (state.loadingFoldersAccountId === accountId) {
+    state.loadingFoldersAccountId = null;
+  }
+  if (res.ok && Array.isArray(res.folders)) {
+    state.foldersByAccount[accountId] = res.folders;
+  }
+  updateLabelPopoverListDom();
+}
+
+interface LabelMenuEntry {
+  value: string;
+  section: "recent" | "all" | "create";
+  tag?: string;
+}
+
+function getFilteredLabelEntries(accountId: string): LabelMenuEntry[] {
+  const folders = (state.foldersByAccount[accountId] ?? []).filter(
+    (f) => !f.is_system && f.path.toLowerCase() !== "inbox"
+  );
+  const allPaths = folders.map((f) => f.path);
+  const recent = getRecentLabels(accountId);
+  const q = state.labelQuery.trim();
+  const qLower = q.toLowerCase();
+
+  const entries: LabelMenuEntry[] = [];
+  const seen = new Set<string>();
+
+  if (!q) {
+    for (const r of recent) {
+      const k = r.toLowerCase();
+      if (seen.has(k)) continue;
+      seen.add(k);
+      entries.push({ value: r, section: "recent", tag: "Recent" });
+    }
+    for (const p of allPaths) {
+      const k = p.toLowerCase();
+      if (seen.has(k)) continue;
+      seen.add(k);
+      entries.push({ value: p, section: "all" });
+    }
+    return entries;
+  }
+
+  // Query mode: recent matches first, then all matching labels
+  for (const r of recent) {
+    if (!r.toLowerCase().includes(qLower)) continue;
+    const k = r.toLowerCase();
+    if (seen.has(k)) continue;
+    seen.add(k);
+    entries.push({ value: r, section: "recent", tag: "Recent" });
+  }
+  for (const p of allPaths) {
+    if (!p.toLowerCase().includes(qLower)) continue;
+    const k = p.toLowerCase();
+    if (seen.has(k)) continue;
+    seen.add(k);
+    entries.push({ value: p, section: "all" });
+  }
+
+  // Offer inline creation if query doesn't exactly match an existing label and isn't INBOX/system
+  const reserved =
+    qLower === "inbox" ||
+    qLower.startsWith("[gmail]") ||
+    qLower.startsWith("[google mail]");
+  if (!reserved && !seen.has(qLower)) {
+    entries.push({ value: q, section: "create", tag: "Create new" });
+  }
+
+  return entries;
+}
+
+function renderLabelPopoverListHtml(accountId: string): string {
+  if (
+    state.loadingFoldersAccountId === accountId &&
+    !state.foldersByAccount[accountId]
+  ) {
+    return `<div style="padding:12px 10px;font-size:12px;" class="status-muted">Loading labels from IMAP...</div>`;
+  }
+  const entries = getFilteredLabelEntries(accountId);
+  if (entries.length === 0) {
+    return `<div style="padding:12px 10px;font-size:12px;" class="status-muted">Type a label name to create one (e.g. <code>Kids/Nico</code>).</div>`;
+  }
+  const clampedIdx = Math.max(
+    0,
+    Math.min(state.labelHighlightIdx, entries.length - 1)
+  );
+  state.labelHighlightIdx = clampedIdx;
+
+  let html = "";
+  let lastSection = "";
+  entries.forEach((entry, idx) => {
+    if (!state.labelQuery.trim() && entry.section !== lastSection) {
+      lastSection = entry.section;
+      const heading =
+        entry.section === "recent" ? "Recent labels" : "All labels";
+      html += `<div class="label-section-hdr">${heading}</div>`;
+    }
+    const labelDisplay =
+      entry.section === "create"
+        ? `+ Create & apply "${esc(entry.value)}"`
+        : esc(entry.value);
+    html += `<button type="button" class="label-option${idx === clampedIdx ? " highlighted" : ""}" data-apply-label="${esc(entry.value)}" data-label-idx="${idx}">
+      <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${labelDisplay}</span>
+      ${entry.tag ? `<span class="label-option-tag">${esc(entry.tag)}</span>` : ""}
+    </button>`;
+  });
+  return html;
+}
+
+function updateLabelPopoverListDom(): void {
+  const listEl = document.getElementById("labelPopoverList");
+  const acct = getSelectedAccount();
+  if (!listEl || !acct) return;
+  listEl.innerHTML = renderLabelPopoverListHtml(acct.id);
+}
+
+function renderLabelPopover(acct: AccountInfo, msg: ShuffleMessage): string {
+  if (!state.labelPopoverOpen) return "";
+  const canArchiveHere =
+    acct.provider_kind !== "gmail" || msg.folder.toLowerCase() === "inbox";
+  const alsoArchive = canArchiveHere && state.labelAlsoArchive;
+  return `<div class="label-popover" id="labelPopover" role="dialog" aria-label="Choose or create label">
+    <div class="label-popover-head">
+      <input class="label-search-input" id="labelSearchInput" type="text" autocomplete="off" spellcheck="false" value="${esc(state.labelQuery)}" placeholder="Search or type new label..." />
+    </div>
+    <div class="label-popover-list" id="labelPopoverList">
+      ${renderLabelPopoverListHtml(acct.id)}
+    </div>
+    <div class="label-popover-foot">
+      ${
+        canArchiveHere
+          ? `<label class="label-mode-toggle">
+              <input type="checkbox" id="labelAlsoArchiveToggle" ${alsoArchive ? "checked" : ""} />
+              <span>Also archive (remove from Inbox)</span>
+            </label>`
+          : `<span class="status-muted">Applies label only (${esc(msg.folder)})</span>`
+      }
+      <button type="button" class="row-btn" data-refresh-labels="1" title="Refresh label list from IMAP">↻</button>
+    </div>
+  </div>`;
+}
+
+async function fetchNextShuffle(opts?: { resetSeen?: boolean }): Promise<void> {
+  const acct = getSelectedAccount();
+  if (!acct || !state.sessionToken) return;
+  if (opts?.resetSeen) {
+    state.shuffleSeenKeys = [];
+  }
+  state.labelPopoverOpen = false;
+  state.shuffleLoading = true;
+  render();
+
+  const res = await api<{
+    message: ShuffleMessage | null;
+    pool_count: number;
+    lens_used: ShuffleLens;
+    match_note: string;
+    scope_note: string;
+  }>("/api/shuffle/next", {
+    method: "POST",
+    body: JSON.stringify({
+      account_id: acct.id,
+      lens: state.shuffleLens,
+      scope: state.shuffleScope,
+      exclude_keys: state.shuffleSeenKeys,
+    }),
+  });
+
+  state.shuffleLoading = false;
+  if (!res.ok) {
+    showToast(`Shuffle failed: ${res.error}`);
+    render();
+    return;
+  }
+
+  state.shuffleMessage = res.message;
+  state.shufflePoolCount = res.pool_count;
+  state.shuffleMatchNote = res.match_note;
+  state.shuffleScopeNote = res.scope_note;
+
+  if (res.message) {
+    const sk = `${res.message.folder}:${res.message.uid}`;
+    if (!state.shuffleSeenKeys.includes(sk)) {
+      state.shuffleSeenKeys.push(sk);
+      if (state.shuffleSeenKeys.length > 120) {
+        state.shuffleSeenKeys = state.shuffleSeenKeys.slice(-120);
+      }
+    }
+    render();
+    void fetchReaderBodyForTarget(res.message);
+  } else {
+    render();
+  }
+}
+
+async function executeSingleMessageAction(input: {
+  account_id: string;
+  folder: string;
+  uid: number;
+  subject: string;
+  action_type: "trash" | "archive" | "label" | "label_and_archive";
+  target_label?: string | null;
+  origin: "reader" | "shuffle";
+  source_batch_id?: string | null;
+}): Promise<boolean> {
+  if (state.busySingleAction) return false;
+  state.busySingleAction = true;
+  state.labelPopoverOpen = false;
+  render();
+
+  const res = await api<{
+    result?: {
+      batch_id: string;
+      executed_count: number;
+      failed_count: number;
+      skipped_count: number;
+      errors: string[];
+    };
+    source_batch?: BatchDetail | null;
+  }>("/api/messages/action", {
+    method: "POST",
+    body: JSON.stringify({
+      account_id: input.account_id,
+      folder: input.folder,
+      uid: input.uid,
+      action_type: input.action_type,
+      target_label: input.target_label ?? null,
+      origin: input.origin,
+      source_batch_id: input.source_batch_id ?? null,
+    }),
+  });
+
+  state.busySingleAction = false;
+
+  if (!res.ok) {
+    showToast(`Action failed: ${res.error}`);
+    render();
+    return false;
+  }
+
+  const r = res.result;
+  if (!r || r.executed_count === 0) {
+    const errMsg = r?.errors?.[0] || "Message could not be updated on IMAP.";
+    showToast(`No change: ${errMsg}`);
+    await refreshAll({ forceActiveDetail: true });
+    return false;
+  }
+
+  if (res.source_batch && input.source_batch_id) {
+    state.batchDetails[input.source_batch_id] = res.source_batch;
+  }
+
+  const shortSubj = (input.subject || "(no subject)").slice(0, 38);
+  const labelText = input.target_label ? `"${input.target_label}"` : "";
+  const msgText =
+    input.action_type === "trash"
+      ? `Moved "${shortSubj}" to Trash.`
+      : input.action_type === "archive"
+        ? `Archived "${shortSubj}" (searchable in All Mail).`
+        : input.action_type === "label_and_archive"
+          ? `Labeled ${labelText} & archived "${shortSubj}".`
+          : `Applied label ${labelText} to "${shortSubj}".`;
+
+  if (input.target_label) {
+    recordRecentLabel(input.account_id, input.target_label);
+    delete state.foldersByAccount[input.account_id];
+  }
+
+  showToast(msgText, r.batch_id);
+  await refreshAll({ forceActiveDetail: true });
+  return true;
+}
+
+function renderReaderView(batch: BatchDetail, acct: AccountInfo | null): string {
+  const items = batch.items;
+  const selectedItem =
+    items.find((it) => itemSelectionKey(it) === state.selectedItemKey) ??
+    items.find((it) => !it.excluded && it.execution_state === "pending") ??
+    items[0] ??
+    null;
+
+  const remainingCount = items.filter(
+    (it) => !it.excluded && it.execution_state === "pending"
+  ).length;
+  const keptCount = items.filter(
+    (it) => it.excluded && it.execution_state === "pending"
+  ).length;
+  const trashedCount = items.filter(
+    (it) => it.execution_state === "skipped"
+  ).length;
+
+  const curKey = selectedItem ? readerBodyKey(selectedItem) : "";
+  const curBody = curKey ? state.readerCache[curKey] ?? null : null;
+  const curErr = curKey ? state.readerErrors[curKey] ?? null : null;
+  const isLoadingBody = curKey !== "" && state.loadingReaderKey === curKey;
+  const imagesEnabled = curKey ? !state.readerImagesOff[curKey] : true;
+
+  const trackerNote = curBody
+    ? `${imagesEnabled ? "Images ON" : "Images OFF"} · ${curBody.trackers_blocked} tracker${curBody.trackers_blocked === 1 ? "" : "s"} blocked`
+    : imagesEnabled
+      ? "Images ON · trackers blocked"
+      : "Images OFF";
+
+  const isAlreadyTrashed = selectedItem?.execution_state === "skipped";
+  const isKept = Boolean(selectedItem?.excluded);
+  const trashName = acct?.trash_folder || "Trash";
+
+  return `<div class="reader-shell">
+    <div class="reader-subbar">
+      <div class="reader-subbar-left">
+        <button class="btn btn-sm" data-close-reader="1" type="button">← Back to Queue</button>
+        <span class="reader-subbar-title" title="${esc(batch.title)}">${esc(batch.title)}</span>
+        <span class="status-muted">${remainingCount} left · ${keptCount} kept${trashedCount > 0 ? ` · ${trashedCount} trashed` : ""}</span>
+      </div>
+      <div class="reader-btn-group">
+        ${
+          selectedItem
+            ? `<button type="button" class="shield-toggle${imagesEnabled ? "" : " images-off"}" data-toggle-reader-images="${esc(curKey)}" title="Toggle remote image loading for this message">● ${esc(trackerNote)}</button>`
+            : ""
+        }
+      </div>
+    </div>
+
+    <div class="reader-grid">
+      <aside class="reader-rail" id="readerRail">
+        <div class="rail-header">
+          <span>Messages (${items.length})</span>
+          <span class="status-muted" style="font-weight:600;">J / K</span>
+        </div>
+        ${items
+          .map((it) => {
+            const k = itemSelectionKey(it);
+            const rKey = readerBodyKey(it);
+            const isSel = selectedItem && itemSelectionKey(selectedItem) === k;
+            const dt = formatDateTableParts(it.sent_at);
+            const trashed = it.execution_state === "skipped";
+            const badge = trashed
+              ? `<span class="reader-tag reader-tag-trashed">TRASHED</span>`
+              : it.excluded
+                ? `<span class="reader-tag reader-tag-kept">KEPT</span>`
+                : state.readerReadKeys[rKey]
+                  ? `<span class="reader-tag reader-tag-read">READ</span>`
+                  : `<span class="status-muted">Unread</span>`;
+            return `<button type="button" class="reader-issue-row${isSel ? " selected" : ""}${trashed ? " trashed" : ""}" data-reader-select="${esc(k)}">
+              <div class="reader-issue-top">
+                <span class="reader-issue-yr">${esc(dt.year)}</span>
+                <span class="reader-issue-md">${esc(dt.monthDay)}</span>
+              </div>
+              <div class="reader-issue-subj">${esc(it.subject || "(no subject)")}</div>
+              <div class="reader-issue-meta">
+                <span class="reader-sender-trunc">${esc(it.sender_address)}</span>
+                ${badge}
+              </div>
+            </button>`;
+          })
+          .join("")}
+      </aside>
+
+      <main class="reader-canvas">
+        ${
+          !selectedItem
+            ? `<div class="empty-state"><h3>No messages in this batch</h3></div>`
+            : `<div class="reader-article-head">
+                <div class="reader-kicker">
+                  <span><strong>${esc(selectedItem.sender_address)}</strong> · ${esc(selectedItem.folder)}</span>
+                  <span><strong>${esc(formatDateFull(selectedItem.sent_at))}</strong>${
+                    curBody?.attachment_names?.length
+                      ? ` · ${curBody.attachment_names.length} attachment${curBody.attachment_names.length === 1 ? "" : "s"} (not downloaded)`
+                      : ""
+                  }</span>
+                </div>
+                <h2 class="reader-h1">${esc(selectedItem.subject || "(no subject)")}</h2>
+              </div>
+
+              <div class="reader-frame-wrap">
+                ${
+                  curBody
+                    ? `<iframe class="reader-iframe" sandbox="allow-popups allow-popups-to-escape-sandbox" srcdoc="${esc(buildReaderSrcdoc(curBody, imagesEnabled))}" title="Full email reader"></iframe>`
+                    : isLoadingBody
+                      ? `<div class="empty-state" style="margin:auto;"><h3>Loading full email...</h3><p>Fetching HTML &amp; inline images safely over IMAP.</p></div>`
+                      : curErr
+                        ? `<div class="empty-state" style="margin:auto;">
+                            <h3 class="warn-strong">Could not load email</h3>
+                            <p style="max-width:440px;">${esc(curErr)}</p>
+                            <button type="button" class="btn btn-sm btn-solid" data-retry-reader="${esc(curKey)}">Retry load</button>
+                          </div>`
+                        : `<div class="empty-state" style="margin:auto;"><p>Preparing reader...</p></div>`
+                }
+              </div>
+
+              <div class="reader-actionbar">
+                <div class="reader-btn-group">
+                  <button type="button" class="btn btn-sm btn-ok" data-reader-keep="${selectedItem.uid}" data-folder="${esc(selectedItem.folder)}" data-excluded="${isKept ? "0" : "1"}" ${isAlreadyTrashed || state.busySingleAction ? "disabled" : ""}>
+                    ${isKept ? "✓ Kept (Restore to batch)" : "Exclude (Keep)"}<span class="kbd-hint">X</span>
+                  </button>
+                  <button type="button" class="btn btn-sm btn-trash" data-reader-trash-now="${selectedItem.uid}" data-folder="${esc(selectedItem.folder)}" ${isAlreadyTrashed || state.busySingleAction ? "disabled" : ""} title="Move this message to ${esc(trashName)} immediately (reversible via Undo)">
+                    ${isAlreadyTrashed ? "Already Trashed" : state.busySingleAction ? "Trashing..." : "Trash this one now"}<span class="kbd-hint">D</span>
+                  </button>
+                </div>
+                <div class="reader-btn-group">
+                  <button type="button" class="btn btn-sm" data-reader-step="-1">← Prev</button>
+                  <button type="button" class="btn btn-sm btn-solid" data-reader-step="1">Next →</button>
+                </div>
+              </div>`
+        }
+      </main>
+    </div>
+  </div>`;
+}
+
+function renderShuffleView(acct: AccountInfo | null): string {
+  if (!acct || state.accounts.length === 0) {
+    return `<div class="page-view">
+      <div class="empty-state" style="border:1px solid var(--border);background:var(--pane);">
+        <h3>Connect an account to use Shuffle</h3>
+        <p style="max-width:460px;margin:0;">Once an account is connected and synced, Shuffle surfaces random emails in full-body view for slow, relaxed triaging.</p>
+        <button class="btn btn-solid" data-nav="accounts" type="button">Open Accounts &amp; Keys</button>
+      </div>
+    </div>`;
+  }
+
+  const todayShort = new Date().toLocaleDateString("en-US", {
+    month: "short",
+    day: "numeric",
+  });
+  const msg = state.shuffleMessage;
+  const msgKey = msg ? readerBodyKey(msg) : "";
+  const body = msgKey ? state.readerCache[msgKey] ?? null : null;
+  const err = msgKey ? state.readerErrors[msgKey] ?? null : null;
+  const isLoadingBody = msgKey !== "" && state.loadingReaderKey === msgKey;
+  const imagesEnabled = msgKey ? !state.readerImagesOff[msgKey] : true;
+
+  const canArchive =
+    Boolean(msg) &&
+    (acct.provider_kind !== "gmail" || msg!.folder.toLowerCase() === "inbox");
+  const trackerNote = body
+    ? `${imagesEnabled ? "Images ON" : "Images OFF"} · ${body.trackers_blocked} tracker${body.trackers_blocked === 1 ? "" : "s"} blocked`
+    : imagesEnabled
+      ? "Images ON · trackers blocked"
+      : "Images OFF";
+
+  const ageLabel =
+    msg?.years_ago !== null && msg?.years_ago !== undefined
+      ? msg.years_ago === 0
+        ? "this year"
+        : msg.years_ago === 1
+          ? "1 year ago"
+          : `${msg.years_ago} years ago`
+      : "";
+
+  return `<div class="shuffle-shell">
+    <div class="shuffle-toolbar">
+      <div class="lens-group">
+        <button type="button" class="lens-btn${state.shuffleLens === "worth_a_look" ? " active" : ""}" data-shuffle-lens="worth_a_look">Worth a Look</button>
+        <button type="button" class="lens-btn${state.shuffleLens === "on_this_day" ? " active" : ""}" data-shuffle-lens="on_this_day">On This Day (${esc(todayShort)})</button>
+        <button type="button" class="lens-btn${state.shuffleLens === "five_plus_years" ? " active" : ""}" data-shuffle-lens="five_plus_years">5+ Years Ago</button>
+        <button type="button" class="lens-btn${state.shuffleLens === "surprise_me" ? " active" : ""}" data-shuffle-lens="surprise_me">Surprise Me</button>
+      </div>
+      <div class="seg-control">
+        <button type="button" class="${state.shuffleScope === "inbox" ? "active" : ""}" data-shuffle-scope="inbox">Inbox (Slow Triage)</button>
+        <button type="button" class="${state.shuffleScope === "all" ? "active" : ""}" data-shuffle-scope="all">All Mail</button>
+      </div>
+    </div>
+
+    <div class="reader-subbar">
+      <div class="reader-subbar-left">
+        <span class="status-muted">${state.shuffleStats.revisited} revisited · ${state.shuffleStats.archived} archived · ${state.shuffleStats.trashed} trashed · ${state.shuffleStats.labeled} labeled</span>
+        ${state.shufflePoolCount > 0 ? `<span class="status-muted">· <strong>${state.shufflePoolCount.toLocaleString()}</strong> in pool</span>` : ""}
+      </div>
+      <div class="reader-btn-group">
+        ${
+          msg
+            ? `<button type="button" class="shield-toggle${imagesEnabled ? "" : " images-off"}" data-toggle-reader-images="${esc(msgKey)}" title="Toggle remote image loading">● ${esc(trackerNote)}</button>`
+            : ""
+        }
+        <button type="button" class="btn btn-sm" data-shuffle-roll="1" ${state.shuffleLoading || state.busySingleAction ? "disabled" : ""}>↻ Roll new card<span class="kbd-hint">R</span></button>
+      </div>
+    </div>
+
+    <div class="shuffle-stage">
+      ${
+        state.shuffleLoading && !msg
+          ? `<div class="empty-state" style="margin:auto;"><h3>Shuffling your mailbox...</h3></div>`
+          : !msg
+            ? `<div class="empty-state" style="margin:auto;max-width:480px;border:1px solid var(--border);background:var(--pane);">
+                <h3>No matching emails in local cache</h3>
+                <p style="margin:0;">${esc(state.shuffleMatchNote || "This lens")} found 0 cached emails in ${esc(state.shuffleScopeNote || state.shuffleScope)}. Try another lens, switch scope, or ask your agent to sync headers first.</p>
+                <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                  ${state.shuffleLens !== "surprise_me" ? `<button type="button" class="btn btn-sm btn-solid" data-shuffle-lens="surprise_me">Try Surprise Me</button>` : ""}
+                  ${state.shuffleScope !== "all" ? `<button type="button" class="btn btn-sm" data-shuffle-scope="all">Switch to All Mail</button>` : ""}
+                </div>
+              </div>`
+            : `<div class="shuffle-card">
+                <div class="shuffle-banner">
+                  <span class="era-stamp">${esc(msg.year ?? "—")}${ageLabel ? ` <span class="era-ago">· ${esc(ageLabel)}</span>` : ""}</span>
+                  <span class="status-muted" style="font-size:12px;">${esc(state.shuffleMatchNote)} · ${esc(msg.folder)}${msg.has_user_reply ? " · Replied thread" : ""}</span>
+                </div>
+
+                <div class="shuffle-meta-strip">
+                  <h2 class="shuffle-subj">${esc(msg.subject || "(no subject)")}</h2>
+                  <div class="shuffle-from">
+                    <span>From: <strong>${esc(msg.sender_address)}</strong></span>
+                    <span><strong>${esc(formatDateFull(msg.sent_at))}</strong>${
+                      body?.attachment_names?.length
+                        ? ` · ${body.attachment_names.length} attachment${body.attachment_names.length === 1 ? "" : "s"} (not downloaded)`
+                        : ""
+                    }</span>
+                  </div>
+                </div>
+
+                <div class="reader-frame-wrap">
+                  ${
+                    body
+                      ? `<iframe class="reader-iframe" sandbox="allow-popups allow-popups-to-escape-sandbox" srcdoc="${esc(buildReaderSrcdoc(body, imagesEnabled))}" title="Shuffle full email reader"></iframe>`
+                      : isLoadingBody
+                        ? `<div class="empty-state" style="margin:auto;"><h3>Loading full email...</h3><p>Fetching HTML &amp; inline images safely over IMAP.</p></div>`
+                        : err
+                          ? `<div class="empty-state" style="margin:auto;">
+                              <h3 class="warn-strong">Could not load email</h3>
+                              <p style="max-width:440px;">${esc(err)}</p>
+                              <div style="display:flex;gap:8px;">
+                                <button type="button" class="btn btn-sm" data-retry-reader="${esc(msgKey)}">Retry load</button>
+                                <button type="button" class="btn btn-sm btn-solid" data-shuffle-next="1">Next random →</button>
+                              </div>
+                            </div>`
+                          : `<div class="empty-state" style="margin:auto;"><p>Loading email...</p></div>`
+                  }
+                </div>
+
+                <div class="reader-actionbar">
+                  <div class="reader-btn-group">
+                    <button type="button" class="btn btn-sm btn-archive" data-shuffle-action="archive" ${!canArchive || state.busySingleAction ? "disabled" : ""} title="${canArchive ? "Archive (remove from Inbox, keep in All Mail)" : `Archive only applies to INBOX messages on Gmail (this is in ${msg.folder})`}">
+                      Archive<span class="kbd-hint">E</span>
+                    </button>
+                    <div class="label-popover-anchor">
+                      <button type="button" class="btn btn-sm" data-toggle-label-popover="1" ${state.busySingleAction ? "disabled" : ""}>
+                        Label…<span class="kbd-hint">L</span>
+                      </button>
+                      ${renderLabelPopover(acct, msg)}
+                    </div>
+                    <button type="button" class="btn btn-sm btn-trash" data-shuffle-action="trash" ${state.busySingleAction ? "disabled" : ""}>
+                      Trash<span class="kbd-hint">D</span>
+                    </button>
+                  </div>
+                  <div class="reader-btn-group">
+                    <button type="button" class="btn btn-sm" data-shuffle-next="keep" ${state.shuffleLoading || state.busySingleAction ? "disabled" : ""}>Keep in Inbox</button>
+                    <button type="button" class="btn btn-sm btn-solid" data-shuffle-next="1" ${state.shuffleLoading || state.busySingleAction ? "disabled" : ""}>Next random →<span class="kbd-hint">N</span></button>
+                  </div>
+                </div>
+              </div>`
+      }
+    </div>
+  </div>`;
+}
+
 function renderLockScreen(): string {
   return `<div class="page-view" style="max-width:460px;margin:48px auto;">
     <section class="section-block" style="border:1px solid var(--border-strong);background:var(--pane);padding:24px;">
@@ -1449,6 +2268,11 @@ function renderQueueView(acct: AccountInfo | null): string {
             </div>
           </div>
           <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
+            ${
+              batch.action_type !== "rename_label" && batch.total_count > 0
+                ? `<button class="btn btn-sm" data-open-reader="${esc(batch.id)}" type="button" title="Read messages in full-body + images view">Open in Reader</button>`
+                : ""
+            }
             <span class="${actionClass(batch.action_type)}" style="font-size:12.5px;">${esc(actionLabel(batch))}</span>
             <button class="sidebar-toggle-btn" data-toggle-header-details="1" type="button">${state.headerDetailsOpen ? "Hide details ▴" : "Details ▾"}</button>
           </div>
@@ -2025,15 +2849,36 @@ function render(opts?: { scrollSelected?: boolean }): void {
 
   const acct = getSelectedAccount();
   const pendingCount = getPendingBatches().length;
-  const showThreePane =
-    state.tab === "queue" && state.accounts.length > 0 && pendingCount > 0;
-  root.classList.toggle("queue-active", showThreePane);
+  const readerBatch =
+    state.tab === "queue" && state.readerBatchId
+      ? getPendingBatches().find((b) => b.id === state.readerBatchId)
+        ? (state.batchDetails[state.readerBatchId] ?? null)
+        : null
+      : null;
+  if (state.readerBatchId && !readerBatch && state.tab === "queue" && state.loadingBatchId !== state.readerBatchId) {
+    state.readerBatchId = null;
+  }
+
+  const lockViewport =
+    (state.tab === "queue" && state.accounts.length > 0 && pendingCount > 0) ||
+    (state.tab === "shuffle" && state.accounts.length > 0);
+  root.classList.toggle("queue-active", lockViewport);
+
+  const prevReaderRailScroll =
+    root.querySelector<HTMLElement>("#readerRail")?.scrollTop ?? 0;
 
   let bodyHtml = "";
-  if (state.tab === "queue") bodyHtml = renderQueueView(acct);
-  else if (state.tab === "mcp") bodyHtml = renderMcpView();
-  else if (state.tab === "accounts") bodyHtml = renderAccountsView();
-  else bodyHtml = renderHistoryView();
+  if (state.tab === "queue") {
+    bodyHtml = readerBatch ? renderReaderView(readerBatch, acct) : renderQueueView(acct);
+  } else if (state.tab === "shuffle") {
+    bodyHtml = renderShuffleView(acct);
+  } else if (state.tab === "mcp") {
+    bodyHtml = renderMcpView();
+  } else if (state.tab === "accounts") {
+    bodyHtml = renderAccountsView();
+  } else {
+    bodyHtml = renderHistoryView();
+  }
 
   root.innerHTML = `
     <header class="topbar">
@@ -2058,6 +2903,7 @@ function render(opts?: { scrollSelected?: boolean }): void {
 
       <nav class="nav-tabs" aria-label="Primary sections">
         <button class="nav-btn${state.tab === "queue" ? " active" : ""}" data-nav="queue" type="button">Review Queue (${pendingCount})</button>
+        <button class="nav-btn${state.tab === "shuffle" ? " active" : ""}" data-nav="shuffle" type="button">Shuffle</button>
         <button class="nav-btn${state.tab === "mcp" ? " active" : ""}" data-nav="mcp" type="button">Connect Agent (MCP)</button>
         <button class="nav-btn${state.tab === "accounts" ? " active" : ""}" data-nav="accounts" type="button">Accounts &amp; Keys</button>
         <button class="nav-btn${state.tab === "history" ? " active" : ""}" data-nav="history" type="button">History &amp; Undo</button>
@@ -2087,18 +2933,22 @@ function render(opts?: { scrollSelected?: boolean }): void {
     }
   `;
 
-  if (!showThreePane && prevWinScrollY > 0) window.scrollTo(0, prevWinScrollY);
+  if (!lockViewport && prevWinScrollY > 0) window.scrollTo(0, prevWinScrollY);
   const nextTable = root.querySelector<HTMLElement>(".table-wrap");
   if (nextTable) nextTable.scrollTop = prevTableScroll;
   const nextRail = root.querySelector<HTMLElement>(".chunk-rail");
   if (nextRail) nextRail.scrollTop = prevRailScroll;
+  const nextReaderRail = root.querySelector<HTMLElement>("#readerRail");
+  if (nextReaderRail) nextReaderRail.scrollTop = prevReaderRailScroll;
   const nextPreview = root.querySelector<HTMLElement>(".preview-pane");
   if (nextPreview) {
     nextPreview.scrollTop = selectionChanged ? 0 : prevPreviewScroll;
   }
 
   if (opts?.scrollSelected) {
-    const selRow = root.querySelector<HTMLElement>(".triage-table tr.selected");
+    const selRow =
+      root.querySelector<HTMLElement>(".triage-table tr.selected") ??
+      root.querySelector<HTMLElement>(".reader-issue-row.selected");
     selRow?.scrollIntoView({ block: "nearest", behavior: "auto" });
   }
 }
@@ -2162,10 +3012,289 @@ document.addEventListener("click", async (ev) => {
     return;
   }
 
+  // Close searchable label popover when clicking outside it
+  if (
+    state.labelPopoverOpen &&
+    !target.closest(".label-popover-anchor")
+  ) {
+    state.labelPopoverOpen = false;
+    render();
+  }
+
   const navBtn = target.closest<HTMLElement>("[data-nav]");
   if (navBtn) {
-    state.tab = navBtn.dataset["nav"] as TabName;
+    const nextTab = navBtn.dataset["nav"] as TabName;
+    state.tab = nextTab;
+    state.labelPopoverOpen = false;
+    if (nextTab !== "queue") {
+      state.readerBatchId = null;
+    }
     render();
+    if (nextTab === "shuffle" && !state.shuffleMessage && !state.shuffleLoading) {
+      void fetchNextShuffle();
+    }
+    return;
+  }
+
+  // ---------- Reader Mode Events ----------
+  const openReaderBtn = target.closest<HTMLElement>("[data-open-reader]");
+  if (openReaderBtn) {
+    const bid = openReaderBtn.dataset["openReader"]!;
+    state.readerBatchId = bid;
+    const detail = await ensureBatchDetailLoaded(bid);
+    if (detail && detail.items.length > 0) {
+      const chosen =
+        detail.items.find((it) => itemSelectionKey(it) === state.selectedItemKey) ??
+        detail.items.find((it) => !it.excluded && it.execution_state === "pending") ??
+        detail.items[0]!;
+      state.selectedItemKey = itemSelectionKey(chosen);
+      state.readerReadKeys[readerBodyKey(chosen)] = true;
+      render({ scrollSelected: true });
+      void fetchReaderBodyForTarget(chosen);
+    } else {
+      render();
+    }
+    return;
+  }
+
+  if (target.closest("[data-close-reader]")) {
+    state.readerBatchId = null;
+    render();
+    return;
+  }
+
+  const readerSelectBtn = target.closest<HTMLElement>("[data-reader-select]");
+  if (readerSelectBtn) {
+    const key = readerSelectBtn.dataset["readerSelect"]!;
+    const batch = state.readerBatchId ? state.batchDetails[state.readerBatchId] : null;
+    const item = batch?.items.find((it) => itemSelectionKey(it) === key) ?? null;
+    if (item) {
+      state.selectedItemKey = key;
+      state.readerReadKeys[readerBodyKey(item)] = true;
+      render({ scrollSelected: true });
+      void fetchReaderBodyForTarget(item);
+    }
+    return;
+  }
+
+  const readerStepBtn = target.closest<HTMLElement>("[data-reader-step]");
+  if (readerStepBtn) {
+    const dir = Number(readerStepBtn.dataset["readerStep"] || "1");
+    const batch = state.readerBatchId ? state.batchDetails[state.readerBatchId] : null;
+    if (batch && batch.items.length > 0) {
+      const curIdx = Math.max(
+        0,
+        batch.items.findIndex((it) => itemSelectionKey(it) === state.selectedItemKey)
+      );
+      const nextIdx = (curIdx + dir + batch.items.length) % batch.items.length;
+      const nextItem = batch.items[nextIdx]!;
+      state.selectedItemKey = itemSelectionKey(nextItem);
+      state.readerReadKeys[readerBodyKey(nextItem)] = true;
+      render({ scrollSelected: true });
+      void fetchReaderBodyForTarget(nextItem);
+    }
+    return;
+  }
+
+  const readerKeepBtn = target.closest<HTMLElement>("[data-reader-keep]");
+  if (readerKeepBtn) {
+    const batch = state.readerBatchId ? state.batchDetails[state.readerBatchId] : null;
+    if (!batch) return;
+    const uid = Number(readerKeepBtn.dataset["readerKeep"]);
+    const folder = readerKeepBtn.dataset["folder"] || "INBOX";
+    const excluded = readerKeepBtn.dataset["excluded"] === "1";
+    const res = await api(
+      `/api/batches/${encodeURIComponent(batch.id)}/items/exclude`,
+      {
+        method: "POST",
+        body: JSON.stringify({ folder, uid, excluded }),
+      }
+    );
+    if (!res.ok) {
+      showToast(res.error ?? "Could not update item exclusion.");
+    } else {
+      showToast(
+        excluded
+          ? "Excluded (kept in inbox) — will be skipped when you approve this batch."
+          : "Restored back into the batch."
+      );
+    }
+    await refreshAll({ forceActiveDetail: true });
+    return;
+  }
+
+  const readerTrashBtn = target.closest<HTMLElement>("[data-reader-trash-now]");
+  if (readerTrashBtn) {
+    const batch = state.readerBatchId ? state.batchDetails[state.readerBatchId] : null;
+    if (!batch) return;
+    const uid = Number(readerTrashBtn.dataset["readerTrashNow"]);
+    const folder = readerTrashBtn.dataset["folder"] || "INBOX";
+    const item = batch.items.find((it) => it.folder === folder && it.uid === uid);
+    if (!item) return;
+
+    const curIdx = batch.items.findIndex(
+      (it) => it.folder === folder && it.uid === uid
+    );
+    const ok = await executeSingleMessageAction({
+      account_id: item.account_id,
+      folder: item.folder,
+      uid: item.uid,
+      subject: item.subject,
+      action_type: "trash",
+      origin: "reader",
+      source_batch_id: batch.id,
+    });
+    if (ok && state.readerBatchId === batch.id) {
+      const updated = state.batchDetails[batch.id];
+      if (updated && updated.items.length > 0) {
+        const nextPending =
+          updated.items
+            .slice(curIdx + 1)
+            .find((it) => !it.excluded && it.execution_state === "pending") ??
+          updated.items.find(
+            (it) => !it.excluded && it.execution_state === "pending"
+          ) ??
+          updated.items[(curIdx + 1) % updated.items.length];
+        if (nextPending) {
+          state.selectedItemKey = itemSelectionKey(nextPending);
+          state.readerReadKeys[readerBodyKey(nextPending)] = true;
+          render({ scrollSelected: true });
+          void fetchReaderBodyForTarget(nextPending);
+        }
+      }
+    }
+    return;
+  }
+
+  const toggleReaderImgBtn = target.closest<HTMLElement>(
+    "[data-toggle-reader-images]"
+  );
+  if (toggleReaderImgBtn) {
+    const key = toggleReaderImgBtn.dataset["toggleReaderImages"]!;
+    state.readerImagesOff[key] = !state.readerImagesOff[key];
+    render();
+    return;
+  }
+
+  const retryReaderBtn = target.closest<HTMLElement>("[data-retry-reader]");
+  if (retryReaderBtn) {
+    if (state.tab === "shuffle" && state.shuffleMessage) {
+      void fetchReaderBodyForTarget(state.shuffleMessage, { force: true });
+    } else if (state.readerBatchId) {
+      const batch = state.batchDetails[state.readerBatchId];
+      const item = batch?.items.find(
+        (it) => itemSelectionKey(it) === state.selectedItemKey
+      );
+      if (item) void fetchReaderBodyForTarget(item, { force: true });
+    }
+    return;
+  }
+
+  // ---------- Shuffle Events ----------
+  const shuffleLensBtn = target.closest<HTMLElement>("[data-shuffle-lens]");
+  if (shuffleLensBtn) {
+    state.shuffleLens = shuffleLensBtn.dataset["shuffleLens"] as ShuffleLens;
+    void fetchNextShuffle({ resetSeen: true });
+    return;
+  }
+
+  const shuffleScopeBtn = target.closest<HTMLElement>("[data-shuffle-scope]");
+  if (shuffleScopeBtn) {
+    state.shuffleScope = shuffleScopeBtn.dataset["shuffleScope"] as ShuffleScope;
+    void fetchNextShuffle({ resetSeen: true });
+    return;
+  }
+
+  if (target.closest("[data-shuffle-roll]")) {
+    void fetchNextShuffle();
+    return;
+  }
+
+  const shuffleNextBtn = target.closest<HTMLElement>("[data-shuffle-next]");
+  if (shuffleNextBtn) {
+    if (state.shuffleMessage) {
+      state.shuffleStats.revisited++;
+    }
+    if (shuffleNextBtn.dataset["shuffleNext"] === "keep") {
+      showToast("Kept in Inbox — dealing next email.");
+    }
+    void fetchNextShuffle();
+    return;
+  }
+
+  const shuffleActionBtn = target.closest<HTMLElement>("[data-shuffle-action]");
+  if (shuffleActionBtn && state.shuffleMessage) {
+    const act = shuffleActionBtn.dataset["shuffleAction"] as "archive" | "trash";
+    const msg = state.shuffleMessage;
+    const ok = await executeSingleMessageAction({
+      account_id: msg.account_id,
+      folder: msg.folder,
+      uid: msg.uid,
+      subject: msg.subject,
+      action_type: act,
+      origin: "shuffle",
+    });
+    if (ok) {
+      state.shuffleStats.revisited++;
+      if (act === "archive") state.shuffleStats.archived++;
+      else state.shuffleStats.trashed++;
+      void fetchNextShuffle();
+    }
+    return;
+  }
+
+  // ---------- Searchable Label Popover Events ----------
+  if (target.closest("[data-toggle-label-popover]")) {
+    ev.stopPropagation();
+    const acct = getSelectedAccount();
+    state.labelPopoverOpen = !state.labelPopoverOpen;
+    state.labelQuery = "";
+    state.labelHighlightIdx = 0;
+    render();
+    if (state.labelPopoverOpen && acct) {
+      void ensureFoldersLoaded(acct.id);
+      const inp = document.getElementById(
+        "labelSearchInput"
+      ) as HTMLInputElement | null;
+      inp?.focus();
+    }
+    return;
+  }
+
+  if (target.closest("[data-refresh-labels]")) {
+    ev.stopPropagation();
+    const acct = getSelectedAccount();
+    if (acct) void ensureFoldersLoaded(acct.id, true);
+    return;
+  }
+
+  const applyLabelBtn = target.closest<HTMLElement>("[data-apply-label]");
+  if (applyLabelBtn && state.shuffleMessage) {
+    ev.stopPropagation();
+    const labelName = (applyLabelBtn.dataset["applyLabel"] ?? "").trim();
+    const acct = getSelectedAccount();
+    const msg = state.shuffleMessage;
+    if (!labelName || !acct) return;
+    const canArchiveHere =
+      acct.provider_kind !== "gmail" || msg.folder.toLowerCase() === "inbox";
+    const alsoArchive = canArchiveHere && state.labelAlsoArchive;
+    const ok = await executeSingleMessageAction({
+      account_id: msg.account_id,
+      folder: msg.folder,
+      uid: msg.uid,
+      subject: msg.subject,
+      action_type: alsoArchive ? "label_and_archive" : "label",
+      target_label: labelName,
+      origin: "shuffle",
+    });
+    if (ok) {
+      state.shuffleStats.revisited++;
+      state.shuffleStats.labeled++;
+      if (alsoArchive) {
+        state.shuffleStats.archived++;
+        void fetchNextShuffle();
+      }
+    }
     return;
   }
 
@@ -2546,21 +3675,41 @@ document.addEventListener("click", async (ev) => {
 });
 
 document.addEventListener("change", (ev) => {
-  const target = ev.target as HTMLSelectElement;
+  const target = ev.target as HTMLInputElement;
+  if (target.id === "labelAlsoArchiveToggle") {
+    state.labelAlsoArchive = target.checked;
+    localStorage.setItem(
+      "email-triage:label-also-archive",
+      target.checked ? "1" : "0"
+    );
+    return;
+  }
   if (target.id === "accountSwitcher") {
     setSelectedAccountId(target.value);
     state.selectedBatchId = null;
     state.selectedItemKey = null;
+    state.readerBatchId = null;
     state.expandedHistoryBatchId = null;
     state.loadExternalImages = {};
+    state.labelPopoverOpen = false;
+    state.shuffleMessage = null;
+    state.shuffleSeenKeys = [];
     ensureValidSelections();
     render();
-    void refreshAll();
+    void refreshAll().then(() => {
+      if (state.tab === "shuffle") void fetchNextShuffle({ resetSeen: true });
+    });
   }
 });
 
 document.addEventListener("input", (ev) => {
   const target = ev.target as HTMLInputElement;
+  if (target.id === "labelSearchInput") {
+    state.labelQuery = target.value;
+    state.labelHighlightIdx = 0;
+    updateLabelPopoverListDom();
+    return;
+  }
   if (target.id === "tableSearch") {
     state.searchQuery = target.value;
     ensureValidSelections();
@@ -2661,20 +3810,167 @@ document.addEventListener("submit", async (ev) => {
   }
 });
 
-// Keyboard Triage Shortcuts (J/K move, X exclude, / search, Space load preview)
+// Keyboard Triage Shortcuts (Queue, Reader, Shuffle, and Searchable Label Popover)
 document.addEventListener("keydown", async (ev) => {
   if (!state.sessionToken) return;
-  const activeTag = document.activeElement?.tagName.toLowerCase();
+  const activeEl = document.activeElement as HTMLElement | null;
+  const activeTag = activeEl?.tagName.toLowerCase();
+
+  // Keyboard navigation inside Searchable Label Popover input
+  if (activeEl?.id === "labelSearchInput" && state.labelPopoverOpen) {
+    const acct = getSelectedAccount();
+    if (ev.key === "Escape") {
+      ev.preventDefault();
+      state.labelPopoverOpen = false;
+      render();
+      return;
+    }
+    if (!acct) return;
+    const entries = getFilteredLabelEntries(acct.id);
+    if (ev.key === "ArrowDown" && entries.length > 0) {
+      ev.preventDefault();
+      state.labelHighlightIdx = (state.labelHighlightIdx + 1) % entries.length;
+      updateLabelPopoverListDom();
+      document
+        .querySelector<HTMLElement>("#labelPopoverList .label-option.highlighted")
+        ?.scrollIntoView({ block: "nearest" });
+      return;
+    }
+    if (ev.key === "ArrowUp" && entries.length > 0) {
+      ev.preventDefault();
+      state.labelHighlightIdx =
+        (state.labelHighlightIdx - 1 + entries.length) % entries.length;
+      updateLabelPopoverListDom();
+      document
+        .querySelector<HTMLElement>("#labelPopoverList .label-option.highlighted")
+        ?.scrollIntoView({ block: "nearest" });
+      return;
+    }
+    if (ev.key === "Enter" && entries.length > 0 && state.shuffleMessage) {
+      ev.preventDefault();
+      const chosen = entries[state.labelHighlightIdx] ?? entries[0];
+      if (!chosen) return;
+      const msg = state.shuffleMessage;
+      const canArchiveHere =
+        acct.provider_kind !== "gmail" || msg.folder.toLowerCase() === "inbox";
+      const alsoArchive = canArchiveHere && state.labelAlsoArchive;
+      const ok = await executeSingleMessageAction({
+        account_id: msg.account_id,
+        folder: msg.folder,
+        uid: msg.uid,
+        subject: msg.subject,
+        action_type: alsoArchive ? "label_and_archive" : "label",
+        target_label: chosen.value,
+        origin: "shuffle",
+      });
+      if (ok) {
+        state.shuffleStats.revisited++;
+        state.shuffleStats.labeled++;
+        if (alsoArchive) {
+          state.shuffleStats.archived++;
+          void fetchNextShuffle();
+        }
+      }
+      return;
+    }
+    return;
+  }
+
   if (
     activeTag === "input" ||
     activeTag === "textarea" ||
     activeTag === "select"
   ) {
     if (ev.key === "Escape") {
-      (document.activeElement as HTMLElement).blur();
+      activeEl?.blur();
     }
     return;
   }
+
+  // Reader mode keyboard shortcuts
+  if (state.tab === "queue" && state.readerBatchId) {
+    const batch = state.batchDetails[state.readerBatchId];
+    if (ev.key === "Escape") {
+      ev.preventDefault();
+      state.readerBatchId = null;
+      render();
+      return;
+    }
+    if (!batch || batch.items.length === 0) return;
+    const curIdx = Math.max(
+      0,
+      batch.items.findIndex((it) => itemSelectionKey(it) === state.selectedItemKey)
+    );
+    const cur = batch.items[curIdx];
+    if (ev.key === "j" || ev.key === "ArrowDown" || ev.key === "ArrowRight") {
+      ev.preventDefault();
+      const next = batch.items[Math.min(batch.items.length - 1, curIdx + 1)];
+      if (next) {
+        state.selectedItemKey = itemSelectionKey(next);
+        state.readerReadKeys[readerBodyKey(next)] = true;
+        render({ scrollSelected: true });
+        void fetchReaderBodyForTarget(next);
+      }
+    } else if (ev.key === "k" || ev.key === "ArrowUp" || ev.key === "ArrowLeft") {
+      ev.preventDefault();
+      const prev = batch.items[Math.max(0, curIdx - 1)];
+      if (prev) {
+        state.selectedItemKey = itemSelectionKey(prev);
+        state.readerReadKeys[readerBodyKey(prev)] = true;
+        render({ scrollSelected: true });
+        void fetchReaderBodyForTarget(prev);
+      }
+    } else if ((ev.key === "x" || ev.key === "X") && cur && cur.execution_state === "pending") {
+      ev.preventDefault();
+      document
+        .querySelector<HTMLButtonElement>("[data-reader-keep]")
+        ?.click();
+    } else if ((ev.key === "d" || ev.key === "D") && cur && cur.execution_state === "pending") {
+      ev.preventDefault();
+      document
+        .querySelector<HTMLButtonElement>("[data-reader-trash-now]")
+        ?.click();
+    }
+    return;
+  }
+
+  // Shuffle mode keyboard shortcuts
+  if (state.tab === "shuffle") {
+    if (ev.key === "Escape" && state.labelPopoverOpen) {
+      ev.preventDefault();
+      state.labelPopoverOpen = false;
+      render();
+      return;
+    }
+    if (ev.key === "r" || ev.key === "R") {
+      ev.preventDefault();
+      void fetchNextShuffle();
+      return;
+    }
+    if (!state.shuffleMessage || state.busySingleAction) return;
+    if (ev.key === "n" || ev.key === "N" || ev.key === "ArrowRight") {
+      ev.preventDefault();
+      state.shuffleStats.revisited++;
+      void fetchNextShuffle();
+    } else if (ev.key === "e" || ev.key === "E") {
+      ev.preventDefault();
+      document
+        .querySelector<HTMLButtonElement>('[data-shuffle-action="archive"]')
+        ?.click();
+    } else if (ev.key === "d" || ev.key === "D") {
+      ev.preventDefault();
+      document
+        .querySelector<HTMLButtonElement>('[data-shuffle-action="trash"]')
+        ?.click();
+    } else if (ev.key === "l" || ev.key === "L") {
+      ev.preventDefault();
+      document
+        .querySelector<HTMLButtonElement>("[data-toggle-label-popover]")
+        ?.click();
+    }
+    return;
+  }
+
   if (state.tab !== "queue") return;
   const batch = getSelectedBatch();
   if (!batch) return;

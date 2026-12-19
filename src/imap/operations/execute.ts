@@ -26,6 +26,7 @@ export async function executeActionBatchOperation(
   batchOrId: string | ActionBatchDetail,
   opts?: {
     expectedRevision?: string;
+    bypassAiProtection?: boolean;
     onProgress?: (progress: {
       batch_id: string;
       processed: number;
@@ -271,6 +272,11 @@ export async function executeActionBatchOperation(
       }
 
       // F03b: Execute-time re-check of whitelist, replied threads & critical protections!
+      // Only a direct 1-message human action (from Reader or Shuffle) may bypass AI-bulk protection guards.
+      const allowDirectHumanSingle =
+        opts?.bypassAiProtection === true &&
+        batch.created_by === "user" &&
+        activeItems.length === 1;
       const allowedItems: ActionBatchItemView[] = [];
       const newlyProtectedResults: Array<{
         folder: string;
@@ -280,6 +286,10 @@ export async function executeActionBatchOperation(
       }> = [];
 
       for (const it of activeItems) {
+        if (allowDirectHumanSingle) {
+          allowedItems.push(it);
+          continue;
+        }
         const msg = ctx.repo.getMessage(freshAccount.id, it.folder, it.uid);
         const isWl = ctx.repo.isSenderWhitelisted(
           freshAccount.id,

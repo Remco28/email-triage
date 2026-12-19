@@ -6,6 +6,15 @@ export interface SanitizedEmailBody {
   blocked_image_count: number;
 }
 
+export interface ReaderEmailBody {
+  plain_text: string;
+  sanitized_html: string;
+  external_image_count: number;
+  trackers_blocked: number;
+  inline_image_count: number;
+  truncated: boolean;
+}
+
 const ENTITY_MAP: Record<string, string> = {
   "&nbsp;": " ",
   "&amp;": "&",
@@ -222,5 +231,249 @@ export function sanitizeEmailBody(input: {
     plain_snippet: safeText,
     sanitized_html: `<pre style="white-space:pre-wrap;font-family:inherit;margin:0">${escapeHtml(safeText)}</pre>`,
     blocked_image_count: 0,
+  };
+}
+
+const KNOWN_TRACKER_URL_RE =
+  /(?:\/track\/open\b|\/wf\/open\b|\/api\/v\d+\/email\/open\b|\/open\.gif\b|\/pixel\.gif\b|\/1x1\.gif\b|\/o\/[a-z0-9_-]{12,}|[?&](?:open|pixel)=1\b|mailtrack\.io\/trace|list-manage\.com\/track\/open|sendgrid\.net\/wf\/open|mandrillapp\.com\/track\/open|customeriomail\.com\/e\/o\/|postmarkapp\.com\/o\/|sparkpostmail\.com\/q\/)/i;
+
+function sanitizeCssForReader(rawCss: string): {
+  css: string;
+  trackersBlocked: number;
+} {
+  let trackersBlocked = 0;
+  let css = rawCss
+    .replace(/<!--|-->/g, "")
+    .replace(/@import\b[^;]*(?:;|$)/gi, () => {
+      trackersBlocked++;
+      return "";
+    })
+    .replace(/url\s*\(\s*(['"]?)\s*(?:https?:|\/\/|javascript:|vbscript:)[^)]*\)/gi, () => {
+      trackersBlocked++;
+      return "none";
+    })
+    .replace(/image-set\s*\([^)]*\)/gi, () => {
+      trackersBlocked++;
+      return "none";
+    })
+    .replace(/expression\s*\([^)]*\)/gi, "")
+    .replace(/-moz-binding\s*:[^;]*(?:;|$)/gi, "")
+    .replace(/behavior\s*:[^;]*(?:;|$)/gi, "")
+    .replace(/position\s*:\s*fixed\b/gi, "position: relative");
+
+  if (css.length > 40_000) {
+    css = css.slice(0, 40_000);
+  }
+  return { css: css.trim(), trackersBlocked };
+}
+
+function isTrackingPixelImg(attrs: string, src: string): boolean {
+  if (KNOWN_TRACKER_URL_RE.test(src)) return true;
+
+  // Explicit width/height 0 or 1 without a normal dimension >= 20
+  const dimMatches = Array.from(
+    attrs.matchAll(/\b(?:width|height)\s*=\s*["']?(\d+)(?:px)?["']?/gi)
+  ).map((m) => Number(m[1]));
+  if (dimMatches.length > 0 && dimMatches.every((n) => n <= 1)) {
+    return true;
+  }
+
+  // Inline style width:1px / height:1px / width:0 / display:none / visibility:hidden
+  const styleMatch = attrs.match(/\bstyle\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
+  if (styleMatch) {
+    const st = styleMatch[1] ?? styleMatch[2] ?? "";
+    if (/\b(?:display\s*:\s*none|visibility\s*:\s*hidden)\b/i.test(st)) {
+      return true;
+    }
+    const cssDims = Array.from(
+      st.matchAll(/\b(?:width|height)\s*:\s*(\d+(?:\.\d+)?)\s*px\b/gi)
+    ).map((m) => Number(m[1]));
+    if (cssDims.length > 0 && cssDims.every((n) => n <= 1)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Full-body HTML sanitizer for Reader & Shuffle views.
+ * Keeps safe layout <style> blocks and inline cid: images, strips scripts/active tags and
+ * 1x1 tracking pixels, and rewrites external images to `data-blocked-src` so the UI iframe
+ * can load real images cleanly when Images ON is enabled (or block them on toggle).
+ */
+export function sanitizeEmailBodyForReader(input: {
+  html?: string | null;
+  text?: string | null;
+  cidImages?: Map<string, string>;
+}): ReaderEmailBody {
+  const MAX_READER_TEXT = 24_000;
+  const MAX_READER_HTML = 512_000;
+  const hasHtml = Boolean(input.html && input.html.trim().length > 0);
+  const hasText = Boolean(input.text && input.text.trim().length > 0);
+
+  let plain = "";
+  if (hasText) {
+    plain = input.text!
+      .replace(/\u200b|\u200c|\u200d|\ufeff|\u034f/g, "")
+      .replace(/[ \t]+/g, " ")
+      .replace(/\n{3,}/g, "\n\n")
+      .trim();
+    if (plain.length > MAX_READER_TEXT) {
+      plain = `${plain.slice(0, MAX_READER_TEXT - 1).trimEnd()}…`;
+    }
+  } else if (hasHtml) {
+    plain = htmlToPlainText(input.html!, MAX_SNIPPET_CHARS);
+  }
+
+  if (!hasHtml) {
+    const safeText = plain || "(Empty message body)";
+    return {
+      plain_text: safeText,
+      sanitized_html: `<pre style="white-space:pre-wrap;font-family:inherit;margin:0;line-height:1.65">${escapeHtml(safeText)}</pre>`,
+      external_image_count: 0,
+      trackers_blocked: 0,
+      inline_image_count: 0,
+      truncated: false,
+    };
+  }
+
+  let externalImageCount = 0;
+  let trackersBlocked = 0;
+  let inlineImageCount = 0;
+
+  // Extract and sanitize safe <style> blocks BEFORE stripping <head>
+  const keptStyles: string[] = [];
+  let safe = input.html!.replace(
+    /<style\b[^>]*>([\s\S]*?)<\/style\s*>/gi,
+    (_m, cssBody: string) => {
+      const cleaned = sanitizeCssForReader(cssBody);
+      trackersBlocked += cleaned.trackersBlocked;
+      if (cleaned.css) {
+        keptStyles.push(`<style>${cleaned.css}</style>`);
+      }
+      return "";
+    }
+  );
+
+  // Strip dangerous / active / network-bearing elements (multi-pass)
+  for (let pass = 0; pass < 5; pass++) {
+    const prev = safe;
+    safe = safe
+      .replace(/<!--[\s\S]*?-->/g, "")
+      .replace(/<script\b[^>]*>[\s\S]*?<\/script\s*>/gi, "")
+      .replace(/<head\b[^>]*>[\s\S]*?<\/head\s*>/gi, "")
+      .replace(/<iframe\b[^>]*>[\s\S]*?<\/iframe\s*>/gi, "")
+      .replace(/<object\b[^>]*>[\s\S]*?<\/object\s*>/gi, "")
+      .replace(/<embed\b[^>]*\/?>/gi, "")
+      .replace(/<form\b[^>]*>[\s\S]*?<\/form\s*>/gi, "")
+      .replace(/<svg\b[^>]*>[\s\S]*?<\/svg\s*>/gi, "")
+      .replace(/<(video|audio)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, "")
+      .replace(
+        /<(video|audio|source|track|input|button|select|textarea|link|meta|base|title)\b[^>]*\/?>/gi,
+        ""
+      )
+      .replace(/<\/?(html|body|picture)\b[^>]*>/gi, "");
+    if (safe === prev) break;
+  }
+
+  safe = safe.replace(/<image\b/gi, "<img");
+
+  // Strip event handlers, untrusted placeholders, srcset/poster/background
+  safe = safe
+    .replace(/\s+on[a-z]+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, "")
+    .replace(/\s+data-blocked-src\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, "")
+    .replace(/\s+(?:srcset|poster|background)\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, () => {
+      trackersBlocked++;
+      return "";
+    });
+
+  // Neutralize dangerous href/action URLs
+  safe = safe.replace(
+    /\s+(href|action|xlink:href)\s*=\s*("|\')?\s*(javascript:|vbscript:|data:text\/html)[^"'\s>]*\2?/gi,
+    ' $1="#"'
+  );
+
+  // Ensure links open safely in a new tab
+  safe = safe.replace(/<a\b([^>]*)>/gi, (_m, attrs: string) => {
+    const cleaned = attrs
+      .replace(/\s+target\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, "")
+      .replace(/\s+rel\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, "");
+    return `<a${cleaned} target="_blank" rel="noopener noreferrer">`;
+  });
+
+  // Strip inline CSS remote url(...) & image-set()
+  safe = safe
+    .replace(/url\s*\(\s*(['"]?)\s*(?:https?:)?\/\/[^)]+\)/gi, () => {
+      trackersBlocked++;
+      return "none";
+    })
+    .replace(/image-set\s*\([^)]*\)/gi, () => {
+      trackersBlocked++;
+      return "none";
+    });
+
+  // Process <img> tags: drop trackers, resolve cid:, preserve data:image, rewrite external to data-blocked-src
+  safe = safe.replace(/<img\b([^>]*)>/gi, (_match, attrs: string) => {
+    const srcMatch = attrs.match(
+      /\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i
+    );
+    if (!srcMatch) return "";
+    const src = (srcMatch[1] ?? srcMatch[2] ?? srcMatch[3] ?? "").trim();
+
+    if (isTrackingPixelImg(attrs, src)) {
+      trackersBlocked++;
+      return "";
+    }
+
+    const cleanedAttrs = attrs
+      .replace(/\bsrc\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "")
+      .replace(/\bsrcset\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "");
+
+    if (/^cid:/i.test(src) && input.cidImages) {
+      const cidKey = src
+        .slice(4)
+        .trim()
+        .replace(/^<|>$/g, "")
+        .toLowerCase();
+      const dataUri = input.cidImages.get(cidKey);
+      if (dataUri) {
+        inlineImageCount++;
+        return `<img src="${escapeHtml(dataUri)}"${cleanedAttrs}>`;
+      }
+      return "";
+    }
+
+    if (/^https?:\/\//i.test(src) || /^\/\//.test(src)) {
+      externalImageCount++;
+      const normalized = src.startsWith("//") ? `https:${src}` : src;
+      return `<img data-blocked-src="${escapeHtml(normalized)}"${cleanedAttrs}>`;
+    }
+
+    if (/^data:image\/(png|jpeg|jpg|gif|webp);base64,[a-z0-9+/=\s]+$/i.test(src)) {
+      inlineImageCount++;
+      return `<img src="${escapeHtml(src)}"${cleanedAttrs}>`;
+    }
+
+    return "";
+  });
+
+  const combined = `${keptStyles.join("\n")}\n${safe.trim()}`.trim();
+  let truncated = false;
+  let finalHtml = combined;
+  if (finalHtml.length > MAX_READER_HTML) {
+    truncated = true;
+    finalHtml = `${finalHtml.slice(0, MAX_READER_HTML)}<p><em>[Long email truncated at 512 KB for reader safety]</em></p>`;
+  }
+
+  return {
+    plain_text: plain || "(Empty message body)",
+    sanitized_html:
+      finalHtml ||
+      `<pre style="white-space:pre-wrap;font-family:inherit;margin:0;line-height:1.65">${escapeHtml(plain || "(Empty message body)")}</pre>`,
+    external_image_count: externalImageCount,
+    trackers_blocked: trackersBlocked,
+    inline_image_count: inlineImageCount,
+    truncated,
   };
 }

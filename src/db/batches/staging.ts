@@ -584,3 +584,126 @@ export function renameCachedFolderStateInDb(
   });
   tx();
 }
+
+/**
+ * Creates a single-message user-initiated ActionBatch for direct Reader / Shuffle actions
+ * (`trash`, `archive`, `label`, `label_and_archive`). Preserves all structural mailbox/label
+ * safety guards while bypassing AI-bulk staging filters because the human explicitly triggered
+ * the action while reading this specific email.
+ */
+export function createDirectSingleActionBatchInDb(
+  repo: BatchStagingRepoDeps,
+  input: {
+    account_id: string;
+    folder: string;
+    uid: number;
+    action_type: "trash" | "archive" | "label" | "label_and_archive";
+    target_label?: string | null;
+    origin: "reader" | "shuffle";
+  }
+): ActionBatchDetail {
+  const account = repo.getAccount(input.account_id);
+  if (!account) {
+    throw new Error(`Account not found: ${input.account_id}`);
+  }
+
+  const folder = input.folder.trim() || "INBOX";
+  const msg = repo.getMessage(input.account_id, folder, input.uid);
+  if (!msg) {
+    throw new Error(
+      `Message UID ${input.uid} in "${folder}" was not found in local cache.`
+    );
+  }
+
+  let targetLabel: string | null = null;
+  if (
+    input.action_type === "label" ||
+    input.action_type === "label_and_archive"
+  ) {
+    const cleaned = (input.target_label ?? "").trim();
+    if (!cleaned) {
+      throw new Error("Please choose or enter a label name.");
+    }
+    if (isReservedSystemLabel(cleaned, account)) {
+      throw new Error(
+        `Forbidden label "${cleaned}": cannot target INBOX, a system folder, or a malformed path.`
+      );
+    }
+    targetLabel = cleaned;
+  }
+
+  if (input.action_type === "trash" && !account.trash_folder) {
+    throw new Error(
+      `Cannot Trash for "${account.label}": no Trash folder was discovered on this IMAP server.`
+    );
+  }
+
+  if (
+    account.provider_kind === "gmail" &&
+    (input.action_type === "archive" ||
+      input.action_type === "label_and_archive") &&
+    folder.toLowerCase() !== "inbox"
+  ) {
+    throw new Error(
+      `On Gmail, Archive only applies to INBOX messages (this message is in "${folder}"). Use "Label" instead.`
+    );
+  }
+
+  const batchId = randomUUID();
+  const createdAt = nowIso();
+  const prefix = input.origin === "reader" ? "Reader" : "Shuffle";
+  const shortSubj =
+    (msg.subject || "(no subject)").trim().slice(0, 68);
+  const title = `${prefix}: ${shortSubj}`;
+  const actionSummary =
+    input.action_type === "trash"
+      ? "Trashed single email directly from"
+      : input.action_type === "archive"
+        ? "Archived single email directly from"
+        : input.action_type === "label_and_archive"
+          ? `Labeled "${targetLabel}" & archived directly from`
+          : `Labeled "${targetLabel}" directly from`;
+  const summaryReason = `${actionSummary} ${prefix}.`;
+
+  const tx = repo.db.transaction(() => {
+    repo.db
+      .query(
+        `INSERT INTO action_batches (
+          id, account_id, title, action_type, source_label, target_label, allow_expired_auth_cleanup,
+          summary_reason, status, created_by, created_at
+        ) VALUES (?, ?, ?, ?, NULL, ?, 0, ?, 'pending', 'user', ?)`
+      )
+      .run(
+        batchId,
+        input.account_id,
+        title,
+        input.action_type,
+        targetLabel,
+        summaryReason,
+        createdAt
+      );
+
+    repo.db
+      .query(
+        `INSERT INTO action_batch_items (
+          batch_id, account_id, folder, uid, uidvalidity, confidence, tier, category, reason,
+          excluded, execution_state, original_folder, message_id, gm_msgid
+        ) VALUES (?, ?, ?, ?, ?, 1.0, 'rule', ?, ?, 0, 'pending', ?, ?, ?)`
+      )
+      .run(
+        batchId,
+        input.account_id,
+        msg.folder,
+        msg.uid,
+        msg.uidvalidity,
+        input.origin,
+        summaryReason,
+        msg.folder,
+        msg.message_id,
+        msg.gm_msgid
+      );
+  });
+  tx();
+
+  return repo.getActionBatchDetail(batchId)!;
+}

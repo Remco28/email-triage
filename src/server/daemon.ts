@@ -14,7 +14,7 @@ import { TriageRepository } from "../db/repository.ts";
 import { openDatabase } from "../db/schema.ts";
 import { DecisionsRunner, type FetchLike } from "../decisions/client.ts";
 import { ConflictError, ImapEngine } from "../imap/engine.ts";
-import type { ImapEngineInterface } from "../imap/types.ts";
+import type { ImapEngineInterface, ImapFolderInfo } from "../imap/types.ts";
 import { invokeMcpTool } from "../mcp/tools.ts";
 import {
   accountSecretKey,
@@ -34,6 +34,8 @@ import {
   type AuthType,
   type BatchStatus,
   type SenderRuleType,
+  type ShuffleLens,
+  type ShuffleScope,
 } from "../shared/types.ts";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -306,6 +308,11 @@ export async function startDaemon(opts?: DaemonOptions): Promise<RunningDaemon> 
   let imap!: ImapEngineInterface;
   let decisions!: DecisionsRunner;
   let janitor!: EphemeralJanitor;
+  const folderListCache = new Map<
+    string,
+    { fetchedAt: number; provider_kind: string; folders: ImapFolderInfo[] }
+  >();
+  const FOLDER_CACHE_TTL_MS = 60_000;
 
   const acquireDataDirLock = (port: number) => {
     const payload = JSON.stringify({ pid: process.pid, port, started_at: new Date().toISOString() });
@@ -891,8 +898,48 @@ export async function startDaemon(opts?: DaemonOptions): Promise<RunningDaemon> 
           const account = repo.getAccount(accountId);
           if (!account) return errorResponse("Account not found.", 404);
           const verification = await imap.verifyAndDiscover(account);
+          folderListCache.delete(accountId);
           broadcast("accounts_updated", { account_id: accountId });
           return jsonResponse({ ok: true, verification });
+        }
+
+        const acctFoldersMatch = path.match(
+          /^\/api\/accounts\/([^/]+)\/folders$/
+        );
+        if (req.method === "GET" && acctFoldersMatch) {
+          const accountId = decodeURIComponent(acctFoldersMatch[1]!);
+          const account = repo.getAccount(accountId);
+          if (!account) return errorResponse("Account not found.", 404);
+          const forceRefresh =
+            url.searchParams.get("refresh") === "1" ||
+            url.searchParams.get("refresh") === "true";
+          const cached = folderListCache.get(accountId);
+          if (
+            !forceRefresh &&
+            cached &&
+            Date.now() - cached.fetchedAt < FOLDER_CACHE_TTL_MS
+          ) {
+            return jsonResponse({
+              ok: true,
+              account_id: accountId,
+              provider_kind: cached.provider_kind,
+              folders: cached.folders,
+              cached: true,
+            });
+          }
+          const res = await imap.listFolders(accountId);
+          folderListCache.set(accountId, {
+            fetchedAt: Date.now(),
+            provider_kind: res.provider_kind,
+            folders: res.folders,
+          });
+          return jsonResponse({
+            ok: true,
+            account_id: res.account_id,
+            provider_kind: res.provider_kind,
+            folders: res.folders,
+            cached: false,
+          });
         }
 
         const acctDelMatch = path.match(/^\/api\/accounts\/([^/]+)$/);
@@ -920,6 +967,7 @@ export async function startDaemon(opts?: DaemonOptions): Promise<RunningDaemon> 
             }
             await secrets.delete(account.secret_ref);
             repo.deleteAccount(accountId);
+            folderListCache.delete(accountId);
             broadcast("accounts_updated", { account_id: accountId });
             return jsonResponse({ ok: true });
           } finally {
@@ -1068,6 +1116,15 @@ export async function startDaemon(opts?: DaemonOptions): Promise<RunningDaemon> 
             },
           });
           const updated = repo.getActionBatchDetail(batchId);
+          if (
+            updated &&
+            (updated.action_type === "rename_label" ||
+              updated.action_type === "label" ||
+              updated.action_type === "relabel" ||
+              updated.action_type === "label_and_archive")
+          ) {
+            folderListCache.delete(updated.account_id);
+          }
           broadcast("batch_executed", { batch_id: batchId, result });
           return jsonResponse({ ok: true, result, batch: updated });
         }
@@ -1082,6 +1139,9 @@ export async function startDaemon(opts?: DaemonOptions): Promise<RunningDaemon> 
           server.timeout(req, 0);
           const result = await imap.undoActionBatch(batchId);
           const updated = repo.getActionBatchDetail(batchId);
+          if (updated && updated.action_type === "rename_label") {
+            folderListCache.delete(updated.account_id);
+          }
           broadcast("batch_undone", { batch_id: batchId, result });
           return jsonResponse({ ok: true, result, batch: updated });
         }
@@ -1143,6 +1203,212 @@ export async function startDaemon(opts?: DaemonOptions): Promise<RunningDaemon> 
             preview: snippet,
             paused_for_bandwidth: res.paused_for_bandwidth,
             not_found_in_folder: !snippet && !res.paused_for_bandwidth,
+          });
+        }
+
+        // ---------- Full-Body Reader Fetch (Reader Mode & Shuffle) ----------
+        if (req.method === "POST" && path === "/api/messages/reader") {
+          const body = (await req.json()) as {
+            account_id?: string;
+            folder?: string;
+            uid?: number;
+          };
+          if (!body.account_id || !body.uid) {
+            return errorResponse("account_id and uid are required.", 400);
+          }
+          const folder = body.folder ?? "INBOX";
+          const uid = Number(body.uid);
+          if (!Number.isInteger(uid) || uid <= 0) {
+            return errorResponse("uid must be a positive integer.", 400);
+          }
+
+          if (typeof imap.fetchReaderBody === "function") {
+            const reader = await imap.fetchReaderBody(
+              body.account_id,
+              folder,
+              uid
+            );
+            return jsonResponse({ ok: true, reader });
+          }
+
+          // Graceful fallback for minimal mock IMAP engines in tests
+          const res = await imap.fetchEphemeralSnippets(
+            body.account_id,
+            folder,
+            [uid],
+            { max_chars: 2000 }
+          );
+          const sn = res.snippets[0] ?? null;
+          return jsonResponse({
+            ok: true,
+            reader: {
+              account_id: body.account_id,
+              folder,
+              uid,
+              uidvalidity: sn?.uidvalidity ?? 0,
+              plain_text: sn?.plain_snippet ?? "",
+              sanitized_html: sn?.sanitized_html ?? "",
+              external_image_count: sn?.blocked_image_count ?? 0,
+              trackers_blocked: 0,
+              inline_image_count: 0,
+              truncated: false,
+              attachment_names: [],
+              bytes_downloaded: res.bytes_downloaded,
+              daily_bytes_remaining: res.daily_bytes_remaining,
+              paused_for_bandwidth: res.paused_for_bandwidth,
+              not_found_in_folder: !sn && !res.paused_for_bandwidth,
+            },
+          });
+        }
+
+        // ---------- Shuffle Random Slow-Triage Sampler ----------
+        if (req.method === "POST" && path === "/api/shuffle/next") {
+          const body = (await req.json()) as {
+            account_id?: string;
+            lens?: ShuffleLens;
+            scope?: ShuffleScope;
+            exclude_keys?: string[];
+          };
+          if (!body.account_id) {
+            return errorResponse("account_id is required.", 400);
+          }
+          const acct = repo.getAccount(body.account_id);
+          if (!acct) return errorResponse("Account not found.", 404);
+          const allowedLenses = new Set<ShuffleLens>([
+            "worth_a_look",
+            "on_this_day",
+            "five_plus_years",
+            "surprise_me",
+          ]);
+          const lens: ShuffleLens =
+            body.lens && allowedLenses.has(body.lens)
+              ? body.lens
+              : "worth_a_look";
+          const scope: ShuffleScope = body.scope === "all" ? "all" : "inbox";
+          const excludeKeys = Array.isArray(body.exclude_keys)
+            ? body.exclude_keys.slice(-200).map(String)
+            : [];
+          const sample = repo.pickShuffleMessage(body.account_id, {
+            lens,
+            scope,
+            exclude_keys: excludeKeys,
+          });
+          return jsonResponse({ ok: true, ...sample });
+        }
+
+        // ---------- Direct Single-Message Action (Reader & Shuffle, with full Undo) ----------
+        if (req.method === "POST" && path === "/api/messages/action") {
+          const body = (await req.json()) as {
+            account_id?: string;
+            folder?: string;
+            uid?: number;
+            action_type?: "trash" | "archive" | "label" | "label_and_archive";
+            target_label?: string | null;
+            source_batch_id?: string | null;
+            origin?: "reader" | "shuffle";
+          };
+          if (!body.account_id || !body.uid || !body.action_type) {
+            return errorResponse(
+              "account_id, uid, and action_type are required.",
+              400
+            );
+          }
+          const allowedActions = new Set([
+            "trash",
+            "archive",
+            "label",
+            "label_and_archive",
+          ]);
+          if (!allowedActions.has(body.action_type)) {
+            return errorResponse(
+              `Unsupported single-message action_type "${String(body.action_type)}".`,
+              400
+            );
+          }
+          if (deletingAccounts.has(body.account_id)) {
+            return errorResponse("Account is currently being removed.", 409);
+          }
+          const folder = (body.folder ?? "INBOX").trim() || "INBOX";
+          const uid = Number(body.uid);
+          if (!Number.isInteger(uid) || uid <= 0) {
+            return errorResponse("uid must be a positive integer.", 400);
+          }
+          const origin = body.origin === "reader" ? "reader" : "shuffle";
+
+          const singleBatch = repo.createDirectSingleActionBatch({
+            account_id: body.account_id,
+            folder,
+            uid,
+            action_type: body.action_type,
+            target_label: body.target_label ?? null,
+            origin,
+          });
+
+          server.timeout(req, 0);
+          let result;
+          try {
+            result = await imap.executeActionBatch(singleBatch.id, {
+              expectedRevision: singleBatch.approval_revision,
+              bypassAiProtection: true,
+            });
+          } catch (err) {
+            // Never leave a failed 1-item direct action stranded as a pending batch in Review Queue
+            repo.markBatchDismissed(singleBatch.id);
+            throw err;
+          }
+
+          const updatedBatch = repo.getActionBatchDetail(singleBatch.id);
+          let affectedBatchIds: string[] = [];
+          if (
+            result.executed_count > 0 &&
+            (body.action_type === "trash" ||
+              body.action_type === "archive" ||
+              body.action_type === "label_and_archive")
+          ) {
+            const actedUv = singleBatch.items[0]?.uidvalidity ?? 0;
+            affectedBatchIds = repo.markPendingBatchItemsActed({
+              account_id: body.account_id,
+              folder,
+              uid,
+              uidvalidity: actedUv,
+              exclude_batch_id: singleBatch.id,
+              reason:
+                origin === "reader"
+                  ? "Acted on directly from Reader"
+                  : "Acted on directly from Shuffle",
+            });
+          }
+
+          if (
+            result.executed_count > 0 &&
+            (body.action_type === "label" ||
+              body.action_type === "label_and_archive")
+          ) {
+            folderListCache.delete(body.account_id);
+          }
+
+          broadcast("batch_executed", {
+            batch_id: singleBatch.id,
+            result,
+            origin,
+          });
+          for (const bid of affectedBatchIds) {
+            broadcast("batch_updated", { batch_id: bid });
+          }
+
+          const sourceBatch =
+            body.source_batch_id
+              ? repo.getActionBatchDetail(body.source_batch_id, {
+                  includeBodies: false,
+                })
+              : null;
+
+          return jsonResponse({
+            ok: true,
+            result,
+            batch: updatedBatch,
+            source_batch: sourceBatch,
+            affected_batch_ids: affectedBatchIds,
           });
         }
 

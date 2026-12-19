@@ -79,6 +79,24 @@ export interface ImapBatchUndoResult {
   errors: string[];
 }
 
+export interface ImapReaderBodyResult {
+  account_id: string;
+  folder: string;
+  uid: number;
+  uidvalidity: number;
+  plain_text: string;
+  sanitized_html: string;
+  external_image_count: number;
+  trackers_blocked: number;
+  inline_image_count: number;
+  truncated: boolean;
+  attachment_names: string[];
+  bytes_downloaded: number;
+  daily_bytes_remaining: number;
+  paused_for_bandwidth: boolean;
+  not_found_in_folder: boolean;
+}
+
 export interface ImapEngineInterface {
   verifyAndDiscover(
     account: AccountRecord,
@@ -123,10 +141,17 @@ export interface ImapEngineInterface {
     paused_for_bandwidth: boolean;
   }>;
 
+  fetchReaderBody?(
+    accountId: string,
+    folder: string,
+    uid: number
+  ): Promise<ImapReaderBodyResult>;
+
   executeActionBatch(
     batchId: string | ActionBatchDetail,
     opts?: {
       expectedRevision?: string;
+      bypassAiProtection?: boolean;
       onProgress?: (progress: {
         batch_id: string;
         processed: number;

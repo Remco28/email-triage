@@ -324,3 +324,26 @@ export const MAX_SNIPPET_CHARS = 2000;
 export const MAX_BATCH_STAGE_ITEMS = 1000;
 export const IMAP_MUTATION_CHUNK_SIZE = 50;
 export const MAX_BODY_FETCH_BYTES = 65_536;
+
+export type ShuffleLens =
+  | "worth_a_look"
+  | "on_this_day"
+  | "five_plus_years"
+  | "surprise_me";
+
+export type ShuffleScope = "inbox" | "all";
+
+export interface ShuffleMessageView extends MessageRecord {
+  has_user_reply: boolean;
+  thread_message_count: number;
+  year: number | null;
+  years_ago: number | null;
+}
+
+export interface ShuffleSampleResult {
+  message: ShuffleMessageView | null;
+  pool_count: number;
+  lens_used: ShuffleLens;
+  match_note: string;
+  scope_note: string;
+}

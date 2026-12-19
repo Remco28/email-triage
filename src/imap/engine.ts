@@ -35,7 +35,7 @@ import {
 import { executeActionBatchOperation } from "./operations/execute.ts";
 import type { ImapOperationContext } from "./operations/rename.ts";
 import { undoActionBatchOperation } from "./operations/undo.ts";
-import { sanitizeEmailBody } from "./sanitizer.ts";
+import { sanitizeEmailBody, sanitizeEmailBodyForReader } from "./sanitizer.ts";
 import type {
   ImapBatchExecutionResult,
   ImapBatchUndoResult,
@@ -43,6 +43,7 @@ import type {
   ImapEngineInterface,
   ImapFolderInfo,
   ImapHeaderSyncResult,
+  ImapReaderBodyResult,
   ImapVerifyResult,
 } from "./types.ts";
 
@@ -1282,6 +1283,418 @@ export class ImapEngine implements ImapEngineInterface {
     });
   }
 
+  /**
+   * Full-body HTML + inline cid: image fetch for Reader & Shuffle views.
+   * Downloads up to 512 KB raw source for typical emails, or selectively downloads ONLY
+   * text/html, text/plain, and small inline cid: images via BODYSTRUCTURE for larger emails
+   * (avoiding multi-megabyte binary attachments). Never persists large HTML into SQLite.
+   */
+  async fetchReaderBody(
+    accountId: string,
+    folder = "INBOX",
+    uid: number
+  ): Promise<ImapReaderBodyResult> {
+    const account = this.requireAccount(accountId);
+    const pauseLimit =
+      this.opts?.bandwidthPauseBytes ?? BANDWIDTH_HARD_PAUSE_BYTES;
+    const MAX_DIRECT_SOURCE_BYTES = 512 * 1024;
+    const MAX_INLINE_IMAGE_BYTES = 512 * 1024;
+    const MAX_READER_TOTAL_BYTES = 1536 * 1024;
+
+    const extractFromParsed = async (rawBuf: Buffer) => {
+      let parsedHtml: string | null = null;
+      let parsedText: string | null = null;
+      const cidImages = new Map<string, string>();
+      const attachmentNames: string[] = [];
+      let totalCidBytes = 0;
+
+      try {
+        const parsed = await simpleParser(rawBuf);
+        parsedHtml = typeof parsed.html === "string" ? parsed.html : null;
+        parsedText = typeof parsed.text === "string" ? parsed.text : null;
+
+        for (const att of parsed.attachments ?? []) {
+          const mime = (att.contentType ?? "").toLowerCase();
+          const cidRaw = (att.cid ?? att.contentId ?? "")
+            .trim()
+            .replace(/^<|>$/g, "")
+            .toLowerCase();
+          const isAllowedImg = /^image\/(png|jpeg|jpg|gif|webp)$/.test(mime);
+          if (
+            cidRaw &&
+            isAllowedImg &&
+            Buffer.isBuffer(att.content) &&
+            att.content.length <= MAX_INLINE_IMAGE_BYTES &&
+            totalCidBytes + att.content.length <= MAX_READER_TOTAL_BYTES
+          ) {
+            totalCidBytes += att.content.length;
+            const normMime = mime === "image/jpg" ? "image/jpeg" : mime;
+            cidImages.set(
+              cidRaw,
+              `data:${normMime};base64,${att.content.toString("base64")}`
+            );
+          } else if (att.filename) {
+            attachmentNames.push(att.filename);
+          }
+        }
+      } catch {
+        parsedText = rawBuf.toString("utf8");
+      }
+
+      const reader = sanitizeEmailBodyForReader({
+        html: parsedHtml,
+        text: parsedText,
+        cidImages,
+      });
+      return { reader, attachmentNames };
+    };
+
+    const readStreamToBuffer = async (
+      stream: NodeJS.ReadableStream,
+      maxBytes: number
+    ): Promise<Buffer> => {
+      const chunks: Buffer[] = [];
+      let total = 0;
+      for await (const chunk of stream) {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        const take = Math.min(buf.length, Math.max(0, maxBytes - total));
+        if (take > 0) {
+          chunks.push(take === buf.length ? buf : buf.subarray(0, take));
+          total += take;
+        }
+        if (total >= maxBytes) break;
+      }
+      return Buffer.concat(chunks);
+    };
+
+    type BodyNode = {
+      part?: string;
+      type?: string;
+      disposition?: string;
+      dispositionParameters?: Record<string, string>;
+      parameters?: Record<string, string>;
+      id?: string;
+      size?: number;
+      childNodes?: BodyNode[];
+    };
+
+    const collectBodyParts = (root: BodyNode | undefined) => {
+      const htmlParts: BodyNode[] = [];
+      const textParts: BodyNode[] = [];
+      const inlineImages: BodyNode[] = [];
+      const attachments: string[] = [];
+
+      const walk = (node: BodyNode | undefined) => {
+        if (!node) return;
+        const mime = (node.type ?? "").toLowerCase();
+        const disp = (node.disposition ?? "").toLowerCase();
+        const fname =
+          node.dispositionParameters?.["filename"] ??
+          node.parameters?.["name"] ??
+          "";
+
+        if (node.childNodes && node.childNodes.length > 0) {
+          for (const child of node.childNodes) walk(child);
+          return;
+        }
+        if (!node.part) return;
+
+        if (mime === "text/html" && disp !== "attachment") {
+          htmlParts.push(node);
+        } else if (mime === "text/plain" && disp !== "attachment") {
+          textParts.push(node);
+        } else if (
+          /^image\/(png|jpeg|jpg|gif|webp)$/.test(mime) &&
+          (node.id || disp === "inline") &&
+          (node.size ?? 0) <= MAX_INLINE_IMAGE_BYTES
+        ) {
+          inlineImages.push(node);
+        } else if (fname) {
+          attachments.push(fname);
+        }
+      };
+
+      walk(root);
+      return { htmlParts, textParts, inlineImages, attachments };
+    };
+
+    return this.enqueue(accountId, async (session) => {
+      const startMetrics = this.repo.getTodayMetrics(accountId);
+      if (startMetrics.bytes_downloaded >= pauseLimit) {
+        return {
+          account_id: accountId,
+          folder,
+          uid,
+          uidvalidity: this.repo.getFolderState(accountId, folder)?.uidvalidity ?? 0,
+          plain_text: "",
+          sanitized_html: "",
+          external_image_count: 0,
+          trackers_blocked: 0,
+          inline_image_count: 0,
+          truncated: false,
+          attachment_names: [],
+          bytes_downloaded: 0,
+          daily_bytes_remaining: 0,
+          paused_for_bandwidth: true,
+          not_found_in_folder: false,
+        };
+      }
+
+      let lastErr: unknown;
+      for (let attempt = 0; attempt <= BACKOFF_MS.length; attempt++) {
+        const currentMetrics = this.repo.getTodayMetrics(accountId);
+        const remainingBudget = Math.max(
+          0,
+          pauseLimit - currentMetrics.bytes_downloaded
+        );
+        if (remainingBudget <= 0) {
+          return {
+            account_id: accountId,
+            folder,
+            uid,
+            uidvalidity: this.repo.getFolderState(accountId, folder)?.uidvalidity ?? 0,
+            plain_text: "",
+            sanitized_html: "",
+            external_image_count: 0,
+            trackers_blocked: 0,
+            inline_image_count: 0,
+            truncated: false,
+            attachment_names: [],
+            bytes_downloaded: 0,
+            daily_bytes_remaining: 0,
+            paused_for_bandwidth: true,
+            not_found_in_folder: false,
+          };
+        }
+
+        let bytesDownloaded = 0;
+        let fetchedBody = 0;
+        let lock: Awaited<ReturnType<ImapFlow["getMailboxLock"]>> | null = null;
+
+        try {
+          const client = await this.ensureConnected(session, account);
+          lock = await client.getMailboxLock(folder);
+          const liveUidValidity = requireLiveUidValidity(client);
+          this.repo.upsertFolderState({
+            account_id: accountId,
+            folder,
+            uidvalidity: liveUidValidity,
+          });
+
+          const cachedMsg = this.repo.getMessage(accountId, folder, uid);
+          const knownLarge =
+            cachedMsg !== null && cachedMsg.size_bytes > MAX_DIRECT_SOURCE_BYTES;
+
+          // For large messages (>512 KB), inspect BODYSTRUCTURE first so giant attachments are skipped
+          if (knownLarge) {
+            let bodyStruct: BodyNode | undefined;
+            let foundMeta = false;
+            try {
+              for await (const meta of client.fetch(
+                String(uid),
+                { uid: true, bodyStructure: true, size: true },
+                { uid: true }
+              )) {
+                foundMeta = true;
+                bodyStruct = meta.bodyStructure as BodyNode | undefined;
+              }
+            } catch {
+              // Fallback to bounded direct source fetch below if BODYSTRUCTURE is unsupported
+            }
+
+            if (foundMeta && bodyStruct) {
+              const parts = collectBodyParts(bodyStruct);
+              if (parts.htmlParts.length > 0 || parts.textParts.length > 0) {
+                let htmlStr: string | null = null;
+                let textStr: string | null = null;
+                const cidImages = new Map<string, string>();
+                const maxBudget = Math.min(MAX_READER_TOTAL_BYTES, remainingBudget);
+
+                const htmlPart = parts.htmlParts[0];
+                if (htmlPart?.part && bytesDownloaded < maxBudget) {
+                  const dl = await client.download(String(uid), htmlPart.part, {
+                    uid: true,
+                    maxBytes: Math.min(512 * 1024, maxBudget - bytesDownloaded),
+                  });
+                  if (dl?.content) {
+                    const buf = await readStreamToBuffer(
+                      dl.content,
+                      Math.min(512 * 1024, maxBudget - bytesDownloaded)
+                    );
+                    bytesDownloaded += buf.length;
+                    htmlStr = buf.toString("utf8");
+                  }
+                }
+
+                const textPart = parts.textParts[0];
+                if (!htmlStr && textPart?.part && bytesDownloaded < maxBudget) {
+                  const dl = await client.download(String(uid), textPart.part, {
+                    uid: true,
+                    maxBytes: Math.min(128 * 1024, maxBudget - bytesDownloaded),
+                  });
+                  if (dl?.content) {
+                    const buf = await readStreamToBuffer(
+                      dl.content,
+                      Math.min(128 * 1024, maxBudget - bytesDownloaded)
+                    );
+                    bytesDownloaded += buf.length;
+                    textStr = buf.toString("utf8");
+                  }
+                }
+
+                for (const imgPart of parts.inlineImages) {
+                  if (!imgPart.part || !imgPart.id) continue;
+                  const avail = maxBudget - bytesDownloaded;
+                  if (avail <= 1024) break;
+                  try {
+                    const dl = await client.download(String(uid), imgPart.part, {
+                      uid: true,
+                      maxBytes: Math.min(MAX_INLINE_IMAGE_BYTES, avail),
+                    });
+                    if (dl?.content) {
+                      const buf = await readStreamToBuffer(
+                        dl.content,
+                        Math.min(MAX_INLINE_IMAGE_BYTES, avail)
+                      );
+                      bytesDownloaded += buf.length;
+                      const cidKey = imgPart.id
+                        .trim()
+                        .replace(/^<|>$/g, "")
+                        .toLowerCase();
+                      const rawMime = (imgPart.type ?? "image/png").toLowerCase();
+                      const normMime =
+                        rawMime === "image/jpg" ? "image/jpeg" : rawMime;
+                      cidImages.set(
+                        cidKey,
+                        `data:${normMime};base64,${buf.toString("base64")}`
+                      );
+                    }
+                  } catch {
+                    // Skip broken inline image part
+                  }
+                }
+
+                fetchedBody = 1;
+                const reader = sanitizeEmailBodyForReader({
+                  html: htmlStr,
+                  text: textStr,
+                  cidImages,
+                });
+                const updatedMetrics = this.repo.getTodayMetrics(accountId);
+                return {
+                  account_id: accountId,
+                  folder,
+                  uid,
+                  uidvalidity: liveUidValidity,
+                  ...reader,
+                  attachment_names: parts.attachments,
+                  bytes_downloaded: bytesDownloaded,
+                  daily_bytes_remaining: Math.max(
+                    0,
+                    pauseLimit - (updatedMetrics.bytes_downloaded + bytesDownloaded)
+                  ),
+                  paused_for_bandwidth: false,
+                  not_found_in_folder: false,
+                };
+              }
+            }
+          }
+
+          // Standard single-round-trip fetch bounded at 512 KB (or remaining daily budget)
+          const cap = Math.max(
+            4096,
+            Math.min(MAX_DIRECT_SOURCE_BYTES, remainingBudget)
+          );
+          let rawBuf: Buffer | null = null;
+          for await (const msg of client.fetch(
+            String(uid),
+            { uid: true, source: { start: 0, maxLength: cap } },
+            { uid: true }
+          )) {
+            rawBuf = Buffer.isBuffer(msg.source)
+              ? msg.source
+              : Buffer.alloc(0);
+            bytesDownloaded += rawBuf.length;
+            fetchedBody = 1;
+          }
+
+          if (!rawBuf) {
+            const updatedMetrics = this.repo.getTodayMetrics(accountId);
+            return {
+              account_id: accountId,
+              folder,
+              uid,
+              uidvalidity: liveUidValidity,
+              plain_text: "",
+              sanitized_html: "",
+              external_image_count: 0,
+              trackers_blocked: 0,
+              inline_image_count: 0,
+              truncated: false,
+              attachment_names: [],
+              bytes_downloaded: bytesDownloaded,
+              daily_bytes_remaining: Math.max(
+                0,
+                pauseLimit - updatedMetrics.bytes_downloaded
+              ),
+              paused_for_bandwidth: false,
+              not_found_in_folder: true,
+            };
+          }
+
+          const { reader, attachmentNames } = await extractFromParsed(rawBuf);
+          const updatedMetrics = this.repo.getTodayMetrics(accountId);
+          return {
+            account_id: accountId,
+            folder,
+            uid,
+            uidvalidity: liveUidValidity,
+            ...reader,
+            attachment_names: attachmentNames,
+            bytes_downloaded: bytesDownloaded,
+            daily_bytes_remaining: Math.max(
+              0,
+              pauseLimit - (updatedMetrics.bytes_downloaded + bytesDownloaded)
+            ),
+            paused_for_bandwidth: false,
+            not_found_in_folder: false,
+          };
+        } catch (err) {
+          lastErr = err;
+          if (attempt < BACKOFF_MS.length && isRetryableImapError(err)) {
+            if (session.client) {
+              try {
+                session.client.close();
+              } catch {
+                // ignore
+              }
+              session.client = null;
+            }
+            await sleep(BACKOFF_MS[attempt]!);
+            continue;
+          }
+          throw err;
+        } finally {
+          if (lock) {
+            try {
+              lock.release();
+            } catch {
+              // ignore
+            }
+          }
+          if (bytesDownloaded > 0 || fetchedBody > 0) {
+            this.repo.recordMetrics(accountId, {
+              bytes_downloaded: bytesDownloaded,
+              bodies_fetched: fetchedBody,
+            });
+          }
+        }
+      }
+
+      throw lastErr;
+    });
+  }
+
   // ---------- Safe, Chunked, Persisted Execution & Undo ----------
 
   private getOperationContext(): ImapOperationContext {
@@ -1303,6 +1716,7 @@ export class ImapEngine implements ImapEngineInterface {
     batchOrId: string | ActionBatchDetail,
     opts?: {
       expectedRevision?: string;
+      bypassAiProtection?: boolean;
       onProgress?: (progress: {
         batch_id: string;
         processed: number;
