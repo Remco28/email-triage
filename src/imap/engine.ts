@@ -1292,7 +1292,8 @@ export class ImapEngine implements ImapEngineInterface {
   async fetchReaderBody(
     accountId: string,
     folder = "INBOX",
-    uid: number
+    uid: number,
+    expectedUidValidity?: number
   ): Promise<ImapReaderBodyResult> {
     const account = this.requireAccount(accountId);
     const pauseLimit =
@@ -1420,6 +1421,35 @@ export class ImapEngine implements ImapEngineInterface {
 
     return this.enqueue(accountId, async (session) => {
       const startMetrics = this.repo.getTodayMetrics(accountId);
+      const cachedFs = this.repo.getFolderState(accountId, folder);
+      if (
+        expectedUidValidity !== undefined &&
+        expectedUidValidity > 0 &&
+        cachedFs &&
+        cachedFs.uidvalidity !== expectedUidValidity
+      ) {
+        return {
+          account_id: accountId,
+          folder,
+          uid,
+          uidvalidity: cachedFs.uidvalidity,
+          plain_text: "",
+          sanitized_html: "",
+          external_image_count: 0,
+          trackers_blocked: 0,
+          inline_image_count: 0,
+          truncated: false,
+          attachment_names: [],
+          bytes_downloaded: 0,
+          daily_bytes_remaining: Math.max(
+            0,
+            pauseLimit - startMetrics.bytes_downloaded
+          ),
+          paused_for_bandwidth: false,
+          not_found_in_folder: false,
+          uidvalidity_mismatch: true,
+        };
+      }
       if (startMetrics.bytes_downloaded >= pauseLimit) {
         return {
           account_id: accountId,
@@ -1475,11 +1505,39 @@ export class ImapEngine implements ImapEngineInterface {
           const client = await this.ensureConnected(session, account);
           lock = await client.getMailboxLock(folder);
           const liveUidValidity = requireLiveUidValidity(client);
-          this.repo.upsertFolderState({
+          const fsRes = this.repo.upsertFolderState({
             account_id: accountId,
             folder,
             uidvalidity: liveUidValidity,
           });
+          if (
+            fsRes.uidvalidityChanged ||
+            (expectedUidValidity !== undefined &&
+              expectedUidValidity > 0 &&
+              liveUidValidity !== expectedUidValidity)
+          ) {
+            return {
+              account_id: accountId,
+              folder,
+              uid,
+              uidvalidity: liveUidValidity,
+              plain_text: "",
+              sanitized_html: "",
+              external_image_count: 0,
+              trackers_blocked: 0,
+              inline_image_count: 0,
+              truncated: false,
+              attachment_names: [],
+              bytes_downloaded: 0,
+              daily_bytes_remaining: Math.max(
+                0,
+                pauseLimit - currentMetrics.bytes_downloaded
+              ),
+              paused_for_bandwidth: false,
+              not_found_in_folder: false,
+              uidvalidity_mismatch: true,
+            };
+          }
 
           const cachedMsg = this.repo.getMessage(accountId, folder, uid);
           const knownLarge =

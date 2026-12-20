@@ -95,6 +95,7 @@ export interface ImapReaderBodyResult {
   daily_bytes_remaining: number;
   paused_for_bandwidth: boolean;
   not_found_in_folder: boolean;
+  uidvalidity_mismatch?: boolean;
 }
 
 export interface ImapEngineInterface {
@@ -144,7 +145,8 @@ export interface ImapEngineInterface {
   fetchReaderBody?(
     accountId: string,
     folder: string,
-    uid: number
+    uid: number,
+    expectedUidValidity?: number
   ): Promise<ImapReaderBodyResult>;
 
   executeActionBatch(

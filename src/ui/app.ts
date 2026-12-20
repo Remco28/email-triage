@@ -247,7 +247,8 @@ interface AppState {
   readerErrors: Record<string, string>;
   loadingReaderKey: string | null;
   readerReadKeys: Record<string, boolean>;
-  readerImagesOff: Record<string, boolean>;
+  readerAutoLoadImages: boolean;
+  readerImagesPerMsg: Record<string, boolean>;
   busySingleAction: boolean;
   // Shuffle mode state
   shuffleLens: ShuffleLens;
@@ -322,7 +323,9 @@ const state: AppState = {
   readerErrors: {},
   loadingReaderKey: null,
   readerReadKeys: {},
-  readerImagesOff: {},
+  readerAutoLoadImages:
+    localStorage.getItem("email-triage:reader-autoload-images") === "1",
+  readerImagesPerMsg: {},
   busySingleAction: false,
   shuffleLens: "worth_a_look",
   shuffleScope: "inbox",
@@ -515,7 +518,7 @@ function clearPrivateState(): void {
   state.readerErrors = {};
   state.loadingReaderKey = null;
   state.readerReadKeys = {};
-  state.readerImagesOff = {};
+  state.readerImagesPerMsg = {};
   state.busySingleAction = false;
   state.shuffleMessage = null;
   state.shuffleSeenKeys = [];
@@ -1366,6 +1369,30 @@ function buildReaderSrcdoc(
 </html>`;
 }
 
+function areReaderImagesEnabled(key: string): boolean {
+  if (!key) return state.readerAutoLoadImages;
+  if (key in state.readerImagesPerMsg) {
+    return Boolean(state.readerImagesPerMsg[key]);
+  }
+  return state.readerAutoLoadImages;
+}
+
+function renderRemoteImagesNotice(
+  key: string,
+  body: ReaderBodyData | null,
+  imagesEnabled: boolean
+): string {
+  if (!body || imagesEnabled || body.external_image_count <= 0) return "";
+  const n = body.external_image_count;
+  return `<div class="reading-img-notice">
+    <span>Remote images blocked (${n} hidden; senders can log opens when loaded).</span>
+    <span class="reading-img-notice-actions">
+      <button type="button" class="row-btn" data-show-images-once="${esc(key)}">Load for this email</button>
+      <button type="button" class="row-btn" data-enable-autoload-images="1">Always show in Reader &amp; Shuffle</button>
+    </span>
+  </div>`;
+}
+
 async function fetchReaderBodyForTarget(
   target: {
     account_id: string;
@@ -1385,12 +1412,16 @@ async function fetchReaderBodyForTarget(
   delete state.readerErrors[key];
   render();
 
-  const res = await api<{ reader?: ReaderBodyData }>("/api/messages/reader", {
+  const res = await api<{
+    reader?: ReaderBodyData;
+    uidvalidity_mismatch?: boolean;
+  }>("/api/messages/reader", {
     method: "POST",
     body: JSON.stringify({
       account_id: target.account_id,
       folder: target.folder,
       uid: target.uid,
+      uidvalidity: target.uidvalidity,
     }),
   });
 
@@ -1410,6 +1441,11 @@ async function fetchReaderBodyForTarget(
       state.readerCache[key] = res.reader;
       delete state.readerErrors[key];
     }
+  } else if (res.status === 409 || res.uidvalidity_mismatch) {
+    state.readerErrors[key] =
+      res.error ||
+      `Folder "${target.folder}" changed on the mail server (UIDVALIDITY mismatch). Reload and re-sync before viewing or acting on this email.`;
+    showToast(state.readerErrors[key]!);
   } else {
     state.readerErrors[key] =
       res.error || `Could not load full email (HTTP ${res.status ?? "?"}).`;
@@ -1655,6 +1691,7 @@ async function executeSingleMessageAction(input: {
   account_id: string;
   folder: string;
   uid: number;
+  uidvalidity: number;
   subject: string;
   action_type: "trash" | "archive" | "label" | "label_and_archive";
   target_label?: string | null;
@@ -1675,12 +1712,14 @@ async function executeSingleMessageAction(input: {
       errors: string[];
     };
     source_batch?: BatchDetail | null;
+    uidvalidity_mismatch?: boolean;
   }>("/api/messages/action", {
     method: "POST",
     body: JSON.stringify({
       account_id: input.account_id,
       folder: input.folder,
       uid: input.uid,
+      uidvalidity: input.uidvalidity,
       action_type: input.action_type,
       target_label: input.target_label ?? null,
       origin: input.origin,
@@ -1691,8 +1730,17 @@ async function executeSingleMessageAction(input: {
   state.busySingleAction = false;
 
   if (!res.ok) {
-    showToast(`Action failed: ${res.error}`);
-    render();
+    showToast(
+      res.status === 409 || res.uidvalidity_mismatch
+        ? res.error ||
+            "Mailbox changed since this view loaded — reload and re-sync before acting."
+        : `Action failed: ${res.error}`
+    );
+    if (res.status === 409 || res.uidvalidity_mismatch) {
+      await refreshAll({ forceActiveDetail: true });
+    } else {
+      render();
+    }
     return false;
   }
 
@@ -1751,7 +1799,7 @@ function renderReaderView(batch: BatchDetail, acct: AccountInfo | null): string 
   const curBody = curKey ? state.readerCache[curKey] ?? null : null;
   const curErr = curKey ? state.readerErrors[curKey] ?? null : null;
   const isLoadingBody = curKey !== "" && state.loadingReaderKey === curKey;
-  const imagesEnabled = curKey ? !state.readerImagesOff[curKey] : true;
+  const imagesEnabled = areReaderImagesEnabled(curKey);
   const plainAdaptive = curBody ? isPlainTextReaderBody(curBody) : false;
 
   const isAlreadyTrashed = selectedItem?.execution_state === "skipped";
@@ -1857,6 +1905,7 @@ function renderReaderView(batch: BatchDetail, acct: AccountInfo | null): string 
                       : ""
                   }</span>
                 </div>
+                ${renderRemoteImagesNotice(curKey, curBody, imagesEnabled)}
               </header>
               <div class="reading-sheet-body${plainAdaptive ? " plain-adaptive" : ""}">
                 ${
@@ -1899,7 +1948,7 @@ function renderShuffleView(acct: AccountInfo | null): string {
   const body = msgKey ? state.readerCache[msgKey] ?? null : null;
   const err = msgKey ? state.readerErrors[msgKey] ?? null : null;
   const isLoadingBody = msgKey !== "" && state.loadingReaderKey === msgKey;
-  const imagesEnabled = msgKey ? !state.readerImagesOff[msgKey] : true;
+  const imagesEnabled = areReaderImagesEnabled(msgKey);
   const plainAdaptive = body ? isPlainTextReaderBody(body) : false;
   const isFullscreen = Boolean(document.fullscreenElement);
 
@@ -2037,6 +2086,7 @@ function renderShuffleView(acct: AccountInfo | null): string {
                         : ""
                     }</span>
                   </div>
+                  ${renderRemoteImagesNotice(msgKey, body, imagesEnabled)}
                 </header>
 
                 <div class="reading-sheet-body${plainAdaptive ? " plain-adaptive" : ""}">
@@ -2899,7 +2949,18 @@ function render(opts?: { scrollSelected?: boolean }): void {
   const root = document.getElementById("app");
   if (!root) return;
 
-  // Preserve scroll positions across full re-renders so keyboard navigation doesn't jump to top
+  // Preserve scroll positions and active search input focus/selection across full re-renders
+  const activeBeforeRender = document.activeElement as HTMLInputElement | null;
+  const preservedInput =
+    activeBeforeRender &&
+    (activeBeforeRender.id === "labelSearchInput" ||
+      activeBeforeRender.id === "tableSearch")
+      ? {
+          id: activeBeforeRender.id,
+          start: activeBeforeRender.selectionStart,
+          end: activeBeforeRender.selectionEnd,
+        }
+      : null;
   const prevWinScrollY = window.scrollY;
   const prevTableScroll =
     root.querySelector<HTMLElement>(".table-wrap")?.scrollTop ?? 0;
@@ -3053,6 +3114,30 @@ function render(opts?: { scrollSelected?: boolean }): void {
 
   bindReaderIframeKeyBridge(root);
   bindToastHoverPause();
+
+  // Restore search input focus & selection so async loads never drop typing into global shortcuts
+  const restoreId =
+    preservedInput?.id ?? (state.labelPopoverOpen ? "labelSearchInput" : null);
+  if (restoreId) {
+    const inp = document.getElementById(restoreId) as HTMLInputElement | null;
+    if (inp) {
+      inp.focus();
+      const len = inp.value.length;
+      const start =
+        preservedInput && preservedInput.id === restoreId && preservedInput.start !== null
+          ? Math.min(preservedInput.start, len)
+          : len;
+      const end =
+        preservedInput && preservedInput.id === restoreId && preservedInput.end !== null
+          ? Math.min(preservedInput.end, len)
+          : len;
+      try {
+        inp.setSelectionRange(start, end);
+      } catch {
+        // ignore input types without selection range
+      }
+    }
+  }
 }
 
 function renderToastHtml(toast: { text: string; undoBatchId?: string }): string {
@@ -3381,6 +3466,7 @@ document.addEventListener("click", async (ev) => {
       account_id: item.account_id,
       folder: item.folder,
       uid: item.uid,
+      uidvalidity: item.uidvalidity,
       subject: item.subject,
       action_type: "trash",
       origin: "reader",
@@ -3408,12 +3494,35 @@ document.addEventListener("click", async (ev) => {
     return;
   }
 
+  const showOnceBtn = target.closest<HTMLElement>("[data-show-images-once]");
+  if (showOnceBtn) {
+    const key = showOnceBtn.dataset["showImagesOnce"]!;
+    state.readerImagesPerMsg[key] = true;
+    render();
+    return;
+  }
+
+  if (target.closest("[data-enable-autoload-images]")) {
+    state.readerAutoLoadImages = true;
+    localStorage.setItem("email-triage:reader-autoload-images", "1");
+    state.readerImagesPerMsg = {};
+    showToast("Remote images enabled for Reader & Shuffle (toggle off anytime in the left rail).");
+    render();
+    return;
+  }
+
   const toggleReaderImgBtn = target.closest<HTMLElement>(
     "[data-toggle-reader-images]"
   );
   if (toggleReaderImgBtn) {
     const key = toggleReaderImgBtn.dataset["toggleReaderImages"]!;
-    state.readerImagesOff[key] = !state.readerImagesOff[key];
+    const currentlyOn = areReaderImagesEnabled(key);
+    if (currentlyOn && state.readerAutoLoadImages) {
+      // Turning off when global auto-load is on disables global auto-load as well
+      state.readerAutoLoadImages = false;
+      localStorage.setItem("email-triage:reader-autoload-images", "0");
+    }
+    state.readerImagesPerMsg[key] = !currentlyOn;
     render();
     return;
   }
@@ -3472,6 +3581,7 @@ document.addEventListener("click", async (ev) => {
       account_id: msg.account_id,
       folder: msg.folder,
       uid: msg.uid,
+      uidvalidity: msg.uidvalidity,
       subject: msg.subject,
       action_type: act,
       origin: "shuffle",
@@ -3524,6 +3634,7 @@ document.addEventListener("click", async (ev) => {
       account_id: msg.account_id,
       folder: msg.folder,
       uid: msg.uid,
+      uidvalidity: msg.uidvalidity,
       subject: msg.subject,
       action_type: alsoArchive ? "label_and_archive" : "label",
       target_label: labelName,
@@ -4073,62 +4184,66 @@ async function handleGlobalKeydown(
     : (document.activeElement as HTMLElement | null);
   const activeTag = activeEl?.tagName.toLowerCase();
 
-  // Keyboard navigation inside Searchable Label Popover input
-  if (activeEl?.id === "labelSearchInput" && state.labelPopoverOpen) {
-    const acct = getSelectedAccount();
+  // ALWAYS suppress mailbox shortcuts whenever the searchable Label popover is open
+  if (state.labelPopoverOpen) {
     if (ev.key === "Escape") {
       ev.preventDefault();
+      if (fromEmailIframe) window.focus();
       state.labelPopoverOpen = false;
       render();
       return;
     }
-    if (!acct) return;
-    const entries = getFilteredLabelEntries(acct.id);
-    if (ev.key === "ArrowDown" && entries.length > 0) {
-      ev.preventDefault();
-      state.labelHighlightIdx = (state.labelHighlightIdx + 1) % entries.length;
-      updateLabelPopoverListDom();
-      document
-        .querySelector<HTMLElement>("#labelPopoverList .label-option.highlighted")
-        ?.scrollIntoView({ block: "nearest" });
-      return;
-    }
-    if (ev.key === "ArrowUp" && entries.length > 0) {
-      ev.preventDefault();
-      state.labelHighlightIdx =
-        (state.labelHighlightIdx - 1 + entries.length) % entries.length;
-      updateLabelPopoverListDom();
-      document
-        .querySelector<HTMLElement>("#labelPopoverList .label-option.highlighted")
-        ?.scrollIntoView({ block: "nearest" });
-      return;
-    }
-    if (ev.key === "Enter" && entries.length > 0 && state.shuffleMessage) {
-      ev.preventDefault();
-      const chosen = entries[state.labelHighlightIdx] ?? entries[0];
-      if (!chosen) return;
-      const msg = state.shuffleMessage;
-      const canArchiveHere =
-        acct.provider_kind !== "gmail" || msg.folder.toLowerCase() === "inbox";
-      const alsoArchive = canArchiveHere && state.labelAlsoArchive;
-      const ok = await executeSingleMessageAction({
-        account_id: msg.account_id,
-        folder: msg.folder,
-        uid: msg.uid,
-        subject: msg.subject,
-        action_type: alsoArchive ? "label_and_archive" : "label",
-        target_label: chosen.value,
-        origin: "shuffle",
-      });
-      if (ok) {
-        state.shuffleStats.revisited++;
-        state.shuffleStats.labeled++;
-        if (alsoArchive) {
-          state.shuffleStats.archived++;
-          void fetchNextShuffle();
-        }
+    if (activeEl?.id === "labelSearchInput") {
+      const acct = getSelectedAccount();
+      if (!acct) return;
+      const entries = getFilteredLabelEntries(acct.id);
+      if (ev.key === "ArrowDown" && entries.length > 0) {
+        ev.preventDefault();
+        state.labelHighlightIdx = (state.labelHighlightIdx + 1) % entries.length;
+        updateLabelPopoverListDom();
+        document
+          .querySelector<HTMLElement>("#labelPopoverList .label-option.highlighted")
+          ?.scrollIntoView({ block: "nearest" });
+        return;
       }
-      return;
+      if (ev.key === "ArrowUp" && entries.length > 0) {
+        ev.preventDefault();
+        state.labelHighlightIdx =
+          (state.labelHighlightIdx - 1 + entries.length) % entries.length;
+        updateLabelPopoverListDom();
+        document
+          .querySelector<HTMLElement>("#labelPopoverList .label-option.highlighted")
+          ?.scrollIntoView({ block: "nearest" });
+        return;
+      }
+      if (ev.key === "Enter" && !ev.repeat && entries.length > 0 && state.shuffleMessage) {
+        ev.preventDefault();
+        const chosen = entries[state.labelHighlightIdx] ?? entries[0];
+        if (!chosen) return;
+        const msg = state.shuffleMessage;
+        const canArchiveHere =
+          acct.provider_kind !== "gmail" || msg.folder.toLowerCase() === "inbox";
+        const alsoArchive = canArchiveHere && state.labelAlsoArchive;
+        const ok = await executeSingleMessageAction({
+          account_id: msg.account_id,
+          folder: msg.folder,
+          uid: msg.uid,
+          uidvalidity: msg.uidvalidity,
+          subject: msg.subject,
+          action_type: alsoArchive ? "label_and_archive" : "label",
+          target_label: chosen.value,
+          origin: "shuffle",
+        });
+        if (ok) {
+          state.shuffleStats.revisited++;
+          state.shuffleStats.labeled++;
+          if (alsoArchive) {
+            state.shuffleStats.archived++;
+            void fetchNextShuffle();
+          }
+        }
+        return;
+      }
     }
     return;
   }
@@ -4149,7 +4264,7 @@ async function handleGlobalKeydown(
     (state.tab === "queue" && Boolean(state.readerBatchId)) ||
     (state.tab === "shuffle" && state.accounts.length > 0);
   if (inSanctuary) {
-    if (ev.key === "b" || ev.key === "B" || ev.key === "[") {
+    if ((ev.key === "b" || ev.key === "B" || ev.key === "[") && !ev.repeat) {
       ev.preventDefault();
       state.readerDrawerOpen = !state.readerDrawerOpen;
       localStorage.setItem(
@@ -4159,7 +4274,7 @@ async function handleGlobalKeydown(
       render();
       return;
     }
-    if (ev.key === "f" || ev.key === "F") {
+    if ((ev.key === "f" || ev.key === "F") && !ev.repeat) {
       ev.preventDefault();
       if (document.fullscreenElement) {
         void document.exitFullscreen().catch(() => undefined);
@@ -4209,6 +4324,9 @@ async function handleGlobalKeydown(
     }
   }
 
+  // Ignore held-key repeats for all mailbox/navigation actions below
+  if (ev.repeat) return;
+
   // Reader mode keyboard shortcuts
   if (state.tab === "queue" && state.readerBatchId) {
     const batch = state.batchDetails[state.readerBatchId];
@@ -4253,6 +4371,7 @@ async function handleGlobalKeydown(
       }
     } else if (
       (ev.key === "x" || ev.key === "X") &&
+      !state.busySingleAction &&
       cur &&
       cur.execution_state === "pending"
     ) {
@@ -4263,6 +4382,7 @@ async function handleGlobalKeydown(
         ?.click();
     } else if (
       (ev.key === "d" || ev.key === "D") &&
+      !state.busySingleAction &&
       cur &&
       cur.execution_state === "pending"
     ) {

@@ -1501,6 +1501,7 @@ export class TriageRepository {
     account_id: string;
     folder: string;
     uid: number;
+    expected_uidvalidity: number;
     action_type: "trash" | "archive" | "label" | "label_and_archive";
     target_label?: string | null;
     origin: "reader" | "shuffle";

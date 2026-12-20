@@ -1212,26 +1212,58 @@ export async function startDaemon(opts?: DaemonOptions): Promise<RunningDaemon> 
             account_id?: string;
             folder?: string;
             uid?: number;
+            uidvalidity?: number;
           };
           if (!body.account_id || !body.uid) {
             return errorResponse("account_id and uid are required.", 400);
           }
           const folder = body.folder ?? "INBOX";
           const uid = Number(body.uid);
+          const expectedUidValidity = Number(body.uidvalidity);
           if (!Number.isInteger(uid) || uid <= 0) {
             return errorResponse("uid must be a positive integer.", 400);
+          }
+          if (!Number.isInteger(expectedUidValidity) || expectedUidValidity <= 0) {
+            return errorResponse(
+              "uidvalidity must be a positive integer matching the displayed message.",
+              400
+            );
           }
 
           if (typeof imap.fetchReaderBody === "function") {
             const reader = await imap.fetchReaderBody(
               body.account_id,
               folder,
-              uid
+              uid,
+              expectedUidValidity
             );
+            if (reader.uidvalidity_mismatch) {
+              return jsonResponse(
+                {
+                  ok: false,
+                  uidvalidity_mismatch: true,
+                  error:
+                    `Folder "${folder}" changed on the mail server (UIDVALIDITY mismatch). Reload and re-sync before viewing this email.`,
+                },
+                409
+              );
+            }
             return jsonResponse({ ok: true, reader });
           }
 
           // Graceful fallback for minimal mock IMAP engines in tests
+          const fs = repo.getFolderState(body.account_id, folder);
+          if (fs && fs.uidvalidity !== expectedUidValidity) {
+            return jsonResponse(
+              {
+                ok: false,
+                uidvalidity_mismatch: true,
+                error:
+                  `Folder "${folder}" changed on the mail server (UIDVALIDITY mismatch). Reload before viewing this email.`,
+              },
+              409
+            );
+          }
           const res = await imap.fetchEphemeralSnippets(
             body.account_id,
             folder,
@@ -1239,13 +1271,24 @@ export async function startDaemon(opts?: DaemonOptions): Promise<RunningDaemon> 
             { max_chars: 2000 }
           );
           const sn = res.snippets[0] ?? null;
+          if (sn && sn.uidvalidity !== expectedUidValidity) {
+            return jsonResponse(
+              {
+                ok: false,
+                uidvalidity_mismatch: true,
+                error:
+                  `Folder "${folder}" changed on the mail server (UIDVALIDITY mismatch). Reload before viewing this email.`,
+              },
+              409
+            );
+          }
           return jsonResponse({
             ok: true,
             reader: {
               account_id: body.account_id,
               folder,
               uid,
-              uidvalidity: sn?.uidvalidity ?? 0,
+              uidvalidity: sn?.uidvalidity ?? expectedUidValidity,
               plain_text: sn?.plain_snippet ?? "",
               sanitized_html: sn?.sanitized_html ?? "",
               external_image_count: sn?.blocked_image_count ?? 0,
@@ -1302,6 +1345,7 @@ export async function startDaemon(opts?: DaemonOptions): Promise<RunningDaemon> 
             account_id?: string;
             folder?: string;
             uid?: number;
+            uidvalidity?: number;
             action_type?: "trash" | "archive" | "label" | "label_and_archive";
             target_label?: string | null;
             source_batch_id?: string | null;
@@ -1330,8 +1374,15 @@ export async function startDaemon(opts?: DaemonOptions): Promise<RunningDaemon> 
           }
           const folder = (body.folder ?? "INBOX").trim() || "INBOX";
           const uid = Number(body.uid);
+          const expectedUidValidity = Number(body.uidvalidity);
           if (!Number.isInteger(uid) || uid <= 0) {
             return errorResponse("uid must be a positive integer.", 400);
+          }
+          if (!Number.isInteger(expectedUidValidity) || expectedUidValidity <= 0) {
+            return errorResponse(
+              "uidvalidity must be a positive integer matching the displayed message.",
+              400
+            );
           }
           const origin = body.origin === "reader" ? "reader" : "shuffle";
 
@@ -1339,6 +1390,7 @@ export async function startDaemon(opts?: DaemonOptions): Promise<RunningDaemon> 
             account_id: body.account_id,
             folder,
             uid,
+            expected_uidvalidity: expectedUidValidity,
             action_type: body.action_type,
             target_label: body.target_label ?? null,
             origin,
@@ -1355,6 +1407,19 @@ export async function startDaemon(opts?: DaemonOptions): Promise<RunningDaemon> 
             // Never leave a failed 1-item direct action stranded as a pending batch in Review Queue
             repo.markBatchDismissed(singleBatch.id);
             throw err;
+          }
+
+          if (result.uidvalidity_mismatch && result.executed_count === 0) {
+            return jsonResponse(
+              {
+                ok: false,
+                uidvalidity_mismatch: true,
+                result,
+                error:
+                  `Folder "${folder}" changed on the mail server (UIDVALIDITY mismatch). Reload and re-sync before acting on this message.`,
+              },
+              409
+            );
           }
 
           const updatedBatch = repo.getActionBatchDetail(singleBatch.id);

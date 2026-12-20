@@ -463,11 +463,24 @@ describe("End-to-End Reader, Shuffle & Searchable Label APIs", () => {
     };
     const newsletterBatchId = stagedData.result.batch_id;
 
-    // 6. Open UID 1 in Reader (full HTML + external image rewrite + tracker blocking)
-    const readerRes = await fetch(`${daemon.url}/api/messages/reader`, {
+    // 6. Open UID 1 in Reader (requires valid UIDVALIDITY; missing uidvalidity -> 400)
+    const missingUvReader = await fetch(`${daemon.url}/api/messages/reader`, {
       method: "POST",
       headers: humanHeaders,
       body: JSON.stringify({ account_id: accountId, folder: "INBOX", uid: 1 }),
+    });
+    expect(missingUvReader.status).toBe(400);
+
+    const inboxUv = mockImap.mailboxes.get("INBOX")!.uidValidity;
+    const readerRes = await fetch(`${daemon.url}/api/messages/reader`, {
+      method: "POST",
+      headers: humanHeaders,
+      body: JSON.stringify({
+        account_id: accountId,
+        folder: "INBOX",
+        uid: 1,
+        uidvalidity: inboxUv,
+      }),
     });
     expect(readerRes.status).toBe(200);
     const readerJson = (await readerRes.json()) as {
@@ -488,6 +501,20 @@ describe("End-to-End Reader, Shuffle & Searchable Label APIs", () => {
     expect(readerJson.reader.sanitized_html).not.toContain("open.gif");
 
     // 7. Trash UID 1 immediately from Reader -> removes from INBOX, marks skipped in source batch!
+    const missingUvAction = await fetch(`${daemon.url}/api/messages/action`, {
+      method: "POST",
+      headers: humanHeaders,
+      body: JSON.stringify({
+        account_id: accountId,
+        folder: "INBOX",
+        uid: 1,
+        action_type: "trash",
+        origin: "reader",
+        source_batch_id: newsletterBatchId,
+      }),
+    });
+    expect(missingUvAction.status).toBe(400);
+
     const trashNowRes = await fetch(`${daemon.url}/api/messages/action`, {
       method: "POST",
       headers: humanHeaders,
@@ -495,6 +522,7 @@ describe("End-to-End Reader, Shuffle & Searchable Label APIs", () => {
         account_id: accountId,
         folder: "INBOX",
         uid: 1,
+        uidvalidity: inboxUv,
         action_type: "trash",
         origin: "reader",
         source_batch_id: newsletterBatchId,
@@ -562,6 +590,7 @@ describe("End-to-End Reader, Shuffle & Searchable Label APIs", () => {
         account_id: accountId,
         folder: "INBOX",
         uid: 3,
+        uidvalidity: inboxUv,
         action_type: "label_and_archive",
         target_label: "Kids/Nico",
         origin: "shuffle",
@@ -598,5 +627,109 @@ describe("End-to-End Reader, Shuffle & Searchable Label APIs", () => {
       result: { restored_count: number };
     };
     expect(undoLabelJson.result.restored_count).toBe(1);
+
+    // 11. Regression: mailbox UIDVALIDITY reset + UID 1 reuse must NEVER leak replacement body or trash replacement email!
+    const inboxBox = mockImap.mailboxes.get("INBOX")!;
+    const oldUv = inboxBox.uidValidity;
+    inboxBox.uidValidity = oldUv + 1;
+    inboxBox.nextUid = 1;
+    inboxBox.messages = [];
+    mockImap.addEmail("INBOX", {
+      gmThrid: "replacement-1",
+      flags: [],
+      from: "doctor@clinic.example",
+      to: ["frank@gmail.com"],
+      subject: "Important Lab Results (Replacement UID 1)",
+      date: "Sat, 19 Dec 2026 19:00:00 +0000",
+      messageId: "<replacement-1@clinic.example>",
+      textBody: "Confidential replacement email body.",
+      htmlBody: "<p>Confidential replacement email body.</p>",
+    });
+    const trashCountBefore = mockImap.mailboxes.get("[Gmail]/Trash")!.messages.length;
+
+    // 11a. Stale Reader fetch BEFORE resync -> 409 Conflict, no replacement body returned!
+    const staleReaderRes = await fetch(`${daemon.url}/api/messages/reader`, {
+      method: "POST",
+      headers: humanHeaders,
+      body: JSON.stringify({
+        account_id: accountId,
+        folder: "INBOX",
+        uid: 1,
+        uidvalidity: oldUv,
+      }),
+    });
+    expect(staleReaderRes.status).toBe(409);
+    const staleReaderText = await staleReaderRes.text();
+    expect(staleReaderText).not.toContain("Confidential replacement");
+
+    // 11b. Resync INBOX under new UIDVALIDITY -> old tab replaying Trash with oldUv still gets 409 and replacement UID 1 stays in INBOX!
+    const resyncRes = await fetch(`${daemon.url}/api/mcp/call`, {
+      method: "POST",
+      headers: mcpHeaders,
+      body: JSON.stringify({
+        tool: "sync_headers_batch",
+        arguments: { account_id: accountId, folder: "INBOX", batch_size: 50 },
+      }),
+    });
+    expect(resyncRes.status).toBe(200);
+
+    const staleActionRes = await fetch(`${daemon.url}/api/messages/action`, {
+      method: "POST",
+      headers: humanHeaders,
+      body: JSON.stringify({
+        account_id: accountId,
+        folder: "INBOX",
+        uid: 1,
+        uidvalidity: oldUv,
+        action_type: "trash",
+        origin: "reader",
+      }),
+    });
+    expect(staleActionRes.status).toBe(409);
+    expect(
+      mockImap.mailboxes.get("INBOX")!.messages.map((m) => m.uid)
+    ).toContain(1);
+    expect(mockImap.mailboxes.get("[Gmail]/Trash")!.messages.length).toBe(
+      trashCountBefore
+    );
+
+    // 11c. Fresh Reader fetch with NEW uidvalidity succeeds cleanly
+    const freshReaderRes = await fetch(`${daemon.url}/api/messages/reader`, {
+      method: "POST",
+      headers: humanHeaders,
+      body: JSON.stringify({
+        account_id: accountId,
+        folder: "INBOX",
+        uid: 1,
+        uidvalidity: oldUv + 1,
+      }),
+    });
+    expect(freshReaderRes.status).toBe(200);
+    const freshReaderJson = (await freshReaderRes.json()) as {
+      reader: { sanitized_html: string };
+    };
+    expect(freshReaderJson.reader.sanitized_html).toContain(
+      "Confidential replacement email body"
+    );
+  });
+
+  test("UI source enforces label popover shortcut suppression, focus preservation, repeat guard, UIDVALIDITY binding, and opt-in remote images", async () => {
+    const appSrc = await Bun.file(
+      join(import.meta.dir, "..", "src", "ui", "app.ts")
+    ).text();
+    // Remote images default to opt-in (false unless user explicitly enables reader-autoload-images)
+    expect(appSrc).toContain(
+      'localStorage.getItem("email-triage:reader-autoload-images") === "1"'
+    );
+    // Label popover suppresses all global mailbox shortcuts when open
+    expect(appSrc).toContain("if (state.labelPopoverOpen)");
+    // Focus + selection range preserved across async renders for labelSearchInput
+    expect(appSrc).toContain('activeBeforeRender.id === "labelSearchInput"');
+    expect(appSrc).toContain("inp.setSelectionRange(start, end)");
+    // Held-key repeats ignored on mutating shortcuts
+    expect(appSrc).toContain("if (ev.repeat) return;");
+    // Both /api/messages/reader and /api/messages/action send displayed uidvalidity
+    expect(appSrc).toContain("uidvalidity: target.uidvalidity");
+    expect(appSrc).toContain("uidvalidity: input.uidvalidity");
   });
 });

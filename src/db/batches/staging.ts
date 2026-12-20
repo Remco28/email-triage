@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
+import { ConflictError } from "../../imap/helpers.ts";
 import {
   collectProtectionReasons,
   isDescendantLabel,
@@ -597,6 +598,7 @@ export function createDirectSingleActionBatchInDb(
     account_id: string;
     folder: string;
     uid: number;
+    expected_uidvalidity: number;
     action_type: "trash" | "archive" | "label" | "label_and_archive";
     target_label?: string | null;
     origin: "reader" | "shuffle";
@@ -607,11 +609,36 @@ export function createDirectSingleActionBatchInDb(
     throw new Error(`Account not found: ${input.account_id}`);
   }
 
+  if (
+    !Number.isInteger(input.expected_uidvalidity) ||
+    input.expected_uidvalidity <= 0
+  ) {
+    throw new ConflictError(
+      "Missing or invalid folder generation (UIDVALIDITY). Reload the view before acting on this message."
+    );
+  }
+
   const folder = input.folder.trim() || "INBOX";
+  const folderRow = repo.db
+    .query(
+      "SELECT uidvalidity FROM folder_state WHERE account_id = ? AND folder = ?"
+    )
+    .get(input.account_id, folder) as { uidvalidity: number } | null;
+  if (folderRow && folderRow.uidvalidity !== input.expected_uidvalidity) {
+    throw new ConflictError(
+      `Folder "${folder}" generation (UIDVALIDITY) changed since this view loaded (expected ${input.expected_uidvalidity}, current ${folderRow.uidvalidity}). Reload before acting on this message.`
+    );
+  }
+
   const msg = repo.getMessage(input.account_id, folder, input.uid);
   if (!msg) {
-    throw new Error(
-      `Message UID ${input.uid} in "${folder}" was not found in local cache.`
+    throw new ConflictError(
+      `Message UID ${input.uid} in "${folder}" is no longer in local cache. Reload before acting on this message.`
+    );
+  }
+  if (msg.uidvalidity !== input.expected_uidvalidity) {
+    throw new ConflictError(
+      `Message UID ${input.uid} in "${folder}" belongs to a newer folder generation (UIDVALIDITY ${msg.uidvalidity}, view expected ${input.expected_uidvalidity}). Reload before acting on this message.`
     );
   }
 
