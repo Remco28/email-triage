@@ -20,6 +20,8 @@ The mailbox is fictional. The review screen, confidence scores, and Undo demonst
 
 - **Find the biggest senders.** Count messages and group them by sender using headers before downloading any message bodies.
 - **Review a batch of 1 to 1,000 messages.** Search by subject, sender, or year. Preview a message, exclude individual items, or dismiss the whole batch.
+- **Read before you act (Reader).** Open any staged batch in **Reader** for a full-height reading view with full HTML and images (scripts and 1×1 tracking pixels stripped). Keep an issue out of the batch (**X**) or move just that one to Trash immediately (**D**) with Undo, while leaving the rest of the batch ready in the queue.
+- **Slow-triage random mail (Shuffle).** Open **Shuffle** to surface random emails from your local header cache with zero AI tokens across four lenses (**Worth a Look**, **On This Day**, **5+ Years Ago**, **Surprise Me**) in Inbox or All Mail. Archive (**E**), apply or create nested labels from the searchable **Label…** picker (**L**), or Trash (**D**) one message at a time — all with Undo.
 - **Organize mail.** Archive old newsletters, label travel confirmations, or move promotions to Trash. On Gmail you can also rename and nest labels. Archive and Label + Archive apply to Inbox messages.
 - **Check the result.** Open **History & Undo** to see what succeeded, inspect failures, or undo a batch. Undo depends on the messages still being available on the server.
 
@@ -76,7 +78,7 @@ You can ask for different questions, a higher threshold, or a smaller batch. A s
 
 | Component | What it can access |
 | --- | --- |
-| Local app | Connects to your mail server. Stores headers, rules, batch history, and temporary previews in a local SQLite database. Remote images are blocked by default. |
+| Local app | Connects to your mail server. Stores headers, rules, batch history, and temporary previews in a local SQLite database. Review Queue previews block remote images by default; **Reader** and **Shuffle** show images on demand (with scripts and 1×1 tracking pixels stripped and a quick Images toggle) without saving full HTML to SQLite. |
 | Connected assistant | Can read synced metadata, request message snippets and thread history, manage its own sender rules, and stage batches. Your assistant’s provider may receive this content. |
 | Google Decisions (optional) | Receives the scoring instructions, message metadata, thread context, and, by default, a short body snippet for messages it evaluates. Ask for header-only scoring to omit snippets. |
 
