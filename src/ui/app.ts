@@ -317,7 +317,7 @@ const state: AppState = {
   readerDrawerOpen:
     localStorage.getItem("email-triage:reader-drawer") !== null
       ? localStorage.getItem("email-triage:reader-drawer") === "1"
-      : typeof window !== "undefined" && window.innerWidth >= 1120,
+      : typeof window !== "undefined" && window.innerWidth >= 820,
   readerCache: {},
   readerErrors: {},
   loadingReaderKey: null,
@@ -1337,10 +1337,11 @@ function buildReaderSrcdoc(
     padding: 0;
     background: ${paperBg};
     color: ${paperFg};
-    overflow: hidden;
+    overflow-x: auto;
+    overflow-y: hidden;
   }
   body {
-    padding: ${plainAdaptive ? "34px 48px 44px" : "28px 36px 40px"};
+    padding: ${plainAdaptive ? "28px 40px 36px" : "24px 36px 36px"};
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
     font-size: ${plainAdaptive ? "16px" : "15px"};
     line-height: ${plainAdaptive ? "1.75" : "1.65"};
@@ -1361,7 +1362,7 @@ function buildReaderSrcdoc(
   }
 </style>
 </head>
-<body>${html || `<pre>${esc(body.plain_text || "(Empty message body)")}</pre>`}</body>
+<body>${html || `<pre>${esc(body.plain_text || "(Empty message body)")}</pre>`}<style>html, body { height: auto !important; min-height: 0 !important; max-height: none !important; overflow-y: visible !important; }</style></body>
 </html>`;
 }
 
@@ -1763,32 +1764,37 @@ function renderReaderView(batch: BatchDetail, acct: AccountInfo | null): string 
     : "Toggle remote images";
 
   return `<div class="sanctuary-shell">
-    <header class="sanctuary-bar">
-      <div class="sanctuary-bar-left">
-        <button class="sanctuary-ghost-btn" data-close-reader="1" type="button" title="Back to Review Queue (Esc)">← Queue</button>
-        <span class="sanctuary-bar-divider"></span>
-        <button class="sanctuary-ghost-btn${state.readerDrawerOpen ? " active" : ""}" data-toggle-reader-drawer="1" type="button" title="Toggle message list (B)">≡ ${items.length}</button>
-        <span class="sanctuary-batch-title" title="${esc(batch.title)}">${esc(batch.title)}</span>
-        <span class="sanctuary-quiet-stat">${remainingCount} left${keptCount > 0 ? ` · ${keptCount} kept` : ""}</span>
-      </div>
-      <div class="sanctuary-bar-right">
-        ${
-          selectedItem
-            ? `<button type="button" class="sanctuary-ghost-btn" data-toggle-reader-images="${esc(curKey)}" title="${esc(trackerTitle)}">
-                <span class="sanctuary-img-dot${imagesEnabled ? "" : " off"}"></span>
-                ${imagesEnabled ? "Images" : "Images off"}
-              </button>`
-            : ""
-        }
-        <button class="sanctuary-ghost-btn" id="themeToggle" type="button">${state.theme === "dark" ? "Light" : "Dark"}</button>
-        <button class="sanctuary-ghost-btn" data-toggle-fullscreen="1" type="button" title="Toggle full screen (F or F11)">${isFullscreen ? "Exit full screen" : "Full screen"}</button>
-      </div>
-    </header>
+    ${
+      state.readerDrawerOpen
+        ? `<aside class="sanctuary-rail reader-rail-wide">
+            <div class="sanctuary-rail-head">
+              <button class="sanctuary-ghost-btn" data-close-reader="1" type="button" title="Back to Review Queue (Esc)">← Queue</button>
+              <button class="sanctuary-ghost-btn" data-toggle-reader-drawer="1" type="button" title="Hide sidebar (B)">«</button>
+            </div>
 
-    <div class="sanctuary-body">
-      ${
-        state.readerDrawerOpen
-          ? `<aside class="sanctuary-drawer" id="readerRail">
+            <div class="sanctuary-rail-section">
+              <div class="sanctuary-batch-title" title="${esc(batch.title)}">${esc(batch.title)}</div>
+              <div class="sanctuary-quiet-stat">${remainingCount} left${keptCount > 0 ? ` · ${keptCount} kept` : ""} · ${items.length} total</div>
+              ${
+                selectedItem
+                  ? `<div class="rail-nav-strip" style="margin-top:4px;">
+                      <button type="button" class="rail-action-btn" data-reader-step="-1" title="Previous message (K)">← Prev</button>
+                      <span class="sanctuary-quiet-stat">${curIdx + 1} / ${items.length}</span>
+                      <button type="button" class="rail-action-btn" data-reader-step="1" title="Next message (J)">Next →</button>
+                    </div>
+                    <div class="rail-action-grid" style="margin-top:2px;">
+                      <button type="button" class="rail-action-btn ok${isKept ? " is-kept" : ""}" data-reader-keep="${selectedItem.uid}" data-folder="${esc(selectedItem.folder)}" data-excluded="${isKept ? "0" : "1"}" ${isAlreadyTrashed || state.busySingleAction ? "disabled" : ""}>
+                        <span>${isKept ? "✓ Kept" : "Keep"}</span><span class="kbd-hint">X</span>
+                      </button>
+                      <button type="button" class="rail-action-btn trash" data-reader-trash-now="${selectedItem.uid}" data-folder="${esc(selectedItem.folder)}" ${isAlreadyTrashed || state.busySingleAction ? "disabled" : ""} title="Move to ${esc(trashName)} now (Undo available)">
+                        <span>${isAlreadyTrashed ? "Trashed" : state.busySingleAction ? "…" : "Trash"}</span><span class="kbd-hint">D</span>
+                      </button>
+                    </div>`
+                  : ""
+              }
+            </div>
+
+            <div class="sanctuary-rail-section grow" id="readerRail">
               ${items
                 .map((it) => {
                   const k = itemSelectionKey(it);
@@ -1816,64 +1822,60 @@ function renderReaderView(batch: BatchDetail, acct: AccountInfo | null): string 
                   </button>`;
                 })
                 .join("")}
-            </aside>`
-          : ""
+            </div>
+
+            <div class="sanctuary-rail-foot">
+              <div class="sanctuary-foot-row">
+                ${
+                  selectedItem
+                    ? `<button type="button" class="sanctuary-ghost-btn" data-toggle-reader-images="${esc(curKey)}" title="${esc(trackerTitle)}">
+                        <span class="sanctuary-img-dot${imagesEnabled ? "" : " off"}"></span>
+                        ${imagesEnabled ? "Images" : "Off"}
+                      </button>`
+                    : ""
+                }
+                <button class="sanctuary-ghost-btn" id="themeToggle" type="button">${state.theme === "dark" ? "Light" : "Dark"}</button>
+                <button class="sanctuary-ghost-btn" data-toggle-fullscreen="1" type="button" title="Toggle full screen (F or F11)">${isFullscreen ? "Exit" : "Full"}</button>
+              </div>
+            </div>
+          </aside>`
+        : `<button type="button" class="sanctuary-expand-btn" data-toggle-reader-drawer="1" title="Show Reader controls (B)">» Controls</button>`
+    }
+
+    <main class="sanctuary-stage" id="sanctuaryScroll">
+      ${
+        !selectedItem
+          ? `<div class="empty-state" style="padding-top:96px;"><h3>No messages in this batch</h3></div>`
+          : `<article class="reading-sheet">
+              <header class="reading-sheet-head">
+                <h1 class="reading-title">${esc(selectedItem.subject || "(no subject)")}</h1>
+                <div class="reading-byline">
+                  <span><strong>${esc(selectedItem.sender_address)}</strong></span>
+                  <span>${esc(formatDateFull(selectedItem.sent_at))}${
+                    curBody?.attachment_names?.length
+                      ? ` · ${curBody.attachment_names.length} attachment${curBody.attachment_names.length === 1 ? "" : "s"}`
+                      : ""
+                  }</span>
+                </div>
+              </header>
+              <div class="reading-sheet-body${plainAdaptive ? " plain-adaptive" : ""}">
+                ${
+                  curBody
+                    ? `<iframe class="reader-iframe" scrolling="no" sandbox="allow-same-origin allow-popups allow-popups-to-escape-sandbox" srcdoc="${esc(buildReaderSrcdoc(curBody, imagesEnabled))}" title="Full email reader"></iframe>`
+                    : isLoadingBody
+                      ? `<div class="empty-state" style="padding:72px 24px;"><h3>Loading email...</h3><p>Fetching full message &amp; inline images over IMAP.</p></div>`
+                      : curErr
+                        ? `<div class="empty-state" style="padding:72px 24px;">
+                            <h3 class="warn-strong">Could not load email</h3>
+                            <p style="max-width:440px;">${esc(curErr)}</p>
+                            <button type="button" class="btn btn-sm btn-solid" data-retry-reader="${esc(curKey)}">Retry load</button>
+                          </div>`
+                        : `<div class="empty-state" style="padding:72px 24px;"><p>Preparing reader...</p></div>`
+                }
+              </div>
+            </article>`
       }
-
-      <main class="sanctuary-stage">
-        <div class="sanctuary-scroll" id="sanctuaryScroll">
-          ${
-            !selectedItem
-              ? `<div class="empty-state" style="margin:auto;"><h3>No messages in this batch</h3></div>`
-              : `<article class="reading-sheet">
-                  <header class="reading-sheet-head">
-                    <h1 class="reading-title">${esc(selectedItem.subject || "(no subject)")}</h1>
-                    <div class="reading-byline">
-                      <span><strong>${esc(selectedItem.sender_address)}</strong></span>
-                      <span>${esc(formatDateFull(selectedItem.sent_at))}${
-                        curBody?.attachment_names?.length
-                          ? ` · ${curBody.attachment_names.length} attachment${curBody.attachment_names.length === 1 ? "" : "s"}`
-                          : ""
-                      }</span>
-                    </div>
-                  </header>
-                  <div class="reading-sheet-body${plainAdaptive ? " plain-adaptive" : ""}">
-                    ${
-                      curBody
-                        ? `<iframe class="reader-iframe" scrolling="no" sandbox="allow-same-origin allow-popups allow-popups-to-escape-sandbox" srcdoc="${esc(buildReaderSrcdoc(curBody, imagesEnabled))}" title="Full email reader"></iframe>`
-                        : isLoadingBody
-                          ? `<div class="empty-state" style="padding:72px 24px;"><h3>Loading email...</h3><p>Fetching full message &amp; inline images over IMAP.</p></div>`
-                          : curErr
-                            ? `<div class="empty-state" style="padding:72px 24px;">
-                                <h3 class="warn-strong">Could not load email</h3>
-                                <p style="max-width:440px;">${esc(curErr)}</p>
-                                <button type="button" class="btn btn-sm btn-solid" data-retry-reader="${esc(curKey)}">Retry load</button>
-                              </div>`
-                            : `<div class="empty-state" style="padding:72px 24px;"><p>Preparing reader...</p></div>`
-                    }
-                  </div>
-                </article>`
-          }
-        </div>
-
-        ${
-          selectedItem
-            ? `<div class="reading-dock" role="toolbar" aria-label="Reader actions">
-                <button type="button" class="dock-btn" data-reader-step="-1" title="Previous message (K)">←</button>
-                <span class="dock-counter">${curIdx + 1} / ${items.length}</span>
-                <button type="button" class="dock-btn" data-reader-step="1" title="Next message (J)">→</button>
-                <span class="dock-sep"></span>
-                <button type="button" class="dock-btn dock-btn-ok${isKept ? " is-kept" : ""}" data-reader-keep="${selectedItem.uid}" data-folder="${esc(selectedItem.folder)}" data-excluded="${isKept ? "0" : "1"}" ${isAlreadyTrashed || state.busySingleAction ? "disabled" : ""}>
-                  ${isKept ? "✓ Kept" : "Keep"} <span class="kbd-hint">X</span>
-                </button>
-                <button type="button" class="dock-btn dock-btn-trash" data-reader-trash-now="${selectedItem.uid}" data-folder="${esc(selectedItem.folder)}" ${isAlreadyTrashed || state.busySingleAction ? "disabled" : ""} title="Move to ${esc(trashName)} now (Undo available)">
-                  ${isAlreadyTrashed ? "Trashed" : state.busySingleAction ? "Trashing..." : "Trash"} <span class="kbd-hint">D</span>
-                </button>
-              </div>`
-            : ""
-        }
-      </main>
-    </div>
+    </main>
   </div>`;
 }
 
@@ -1919,132 +1921,145 @@ function renderShuffleView(acct: AccountInfo | null): string {
       : "";
 
   return `<div class="sanctuary-shell">
-    <header class="sanctuary-bar">
-      <div class="sanctuary-bar-left">
-        <button class="sanctuary-ghost-btn" data-nav="queue" type="button" title="Back to Triage Queue">← Triage</button>
-        ${
-          state.accounts.length > 1
-            ? `<select class="sanctuary-acct-select" id="accountSwitcher" aria-label="Active account">
-                ${state.accounts
-                  .map(
-                    (a) =>
-                      `<option value="${esc(a.id)}"${a.id === acct.id ? " selected" : ""}>${esc(a.label)}</option>`
-                  )
-                  .join("")}
-              </select>`
-            : ""
-        }
-      </div>
+    ${
+      state.readerDrawerOpen
+        ? `<aside class="sanctuary-rail">
+            <div class="sanctuary-rail-head">
+              <button class="sanctuary-ghost-btn" data-nav="queue" type="button" title="Back to Triage Queue">← Triage</button>
+              <button class="sanctuary-ghost-btn" data-toggle-reader-drawer="1" type="button" title="Hide sidebar (B)">«</button>
+            </div>
 
-      <nav class="sanctuary-bar-center" aria-label="Shuffle lenses">
-        <button type="button" class="sanctuary-lens-tab${state.shuffleLens === "worth_a_look" ? " active" : ""}" data-shuffle-lens="worth_a_look">Worth a Look</button>
-        <button type="button" class="sanctuary-lens-tab${state.shuffleLens === "on_this_day" ? " active" : ""}" data-shuffle-lens="on_this_day">On This Day (${esc(todayShort)})</button>
-        <button type="button" class="sanctuary-lens-tab${state.shuffleLens === "five_plus_years" ? " active" : ""}" data-shuffle-lens="five_plus_years">5+ Years Ago</button>
-        <button type="button" class="sanctuary-lens-tab${state.shuffleLens === "surprise_me" ? " active" : ""}" data-shuffle-lens="surprise_me">Surprise Me</button>
-      </nav>
-
-      <div class="sanctuary-bar-right">
-        <div class="sanctuary-scope-pill" role="group" aria-label="Mailbox scope">
-          <button type="button" class="${state.shuffleScope === "inbox" ? "active" : ""}" data-shuffle-scope="inbox">Inbox</button>
-          <button type="button" class="${state.shuffleScope === "all" ? "active" : ""}" data-shuffle-scope="all">All Mail</button>
-        </div>
-        ${
-          state.shuffleStats.revisited > 0
-            ? `<span class="sanctuary-quiet-stat" title="${state.shuffleStats.archived} archived · ${state.shuffleStats.trashed} trashed · ${state.shuffleStats.labeled} labeled">${state.shuffleStats.revisited} read</span>`
-            : ""
-        }
-        ${
-          msg
-            ? `<button type="button" class="sanctuary-ghost-btn" data-toggle-reader-images="${esc(msgKey)}" title="${esc(trackerTitle)}">
-                <span class="sanctuary-img-dot${imagesEnabled ? "" : " off"}"></span>
-                ${imagesEnabled ? "Images" : "Images off"}
-              </button>`
-            : ""
-        }
-        <button class="sanctuary-ghost-btn" id="themeToggle" type="button">${state.theme === "dark" ? "Light" : "Dark"}</button>
-        <button class="sanctuary-ghost-btn" data-toggle-fullscreen="1" type="button" title="Toggle full screen (F or F11)">${isFullscreen ? "Exit" : "Full screen"}</button>
-      </div>
-    </header>
-
-    <div class="sanctuary-body">
-      <main class="sanctuary-stage">
-        <div class="sanctuary-scroll" id="sanctuaryScroll">
-          ${
-            state.shuffleLoading && !msg
-              ? `<div class="empty-state" style="margin:auto;"><h3>Shuffling your mailbox...</h3></div>`
-              : !msg
-                ? `<div class="reading-sheet" style="max-width:540px;margin:auto;">
-                    <div class="empty-state" style="padding:52px 32px;">
-                      <h3>No matching emails in local cache</h3>
-                      <p style="margin:0;">${esc(state.shuffleMatchNote || "This lens")} found 0 cached emails in ${esc(state.shuffleScopeNote || state.shuffleScope)}. Try another lens, switch scope, or ask your agent to sync headers first.</p>
-                      <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:6px;">
-                        ${state.shuffleLens !== "surprise_me" ? `<button type="button" class="btn btn-sm btn-solid" data-shuffle-lens="surprise_me">Try Surprise Me</button>` : ""}
-                        ${state.shuffleScope !== "all" ? `<button type="button" class="btn btn-sm" data-shuffle-scope="all">Switch to All Mail</button>` : ""}
-                      </div>
-                    </div>
+            ${
+              state.accounts.length > 1
+                ? `<div class="sanctuary-rail-section">
+                    <select class="sanctuary-acct-select" id="accountSwitcher" aria-label="Active account">
+                      ${state.accounts
+                        .map(
+                          (a) =>
+                            `<option value="${esc(a.id)}"${a.id === acct.id ? " selected" : ""}>${esc(a.label)}</option>`
+                        )
+                        .join("")}
+                    </select>
                   </div>`
-                : `<article class="reading-sheet">
-                    <header class="reading-sheet-head">
-                      <h1 class="reading-title">${esc(msg.subject || "(no subject)")}</h1>
-                      <div class="reading-byline">
-                        <span><strong>${esc(msg.sender_address)}</strong>${msg.folder.toUpperCase() !== "INBOX" ? ` · ${esc(msg.folder)}` : ""}${msg.has_user_reply ? " · Replied" : ""}</span>
-                        <span>${esc(formatDateFull(msg.sent_at))}${ageLabel ? ` · <span class="reading-age">${esc(ageLabel)}</span>` : ""}${
-                          body?.attachment_names?.length
-                            ? ` · ${body.attachment_names.length} attachment${body.attachment_names.length === 1 ? "" : "s"}`
-                            : ""
-                        }</span>
-                      </div>
-                    </header>
+                : ""
+            }
 
-                    <div class="reading-sheet-body${plainAdaptive ? " plain-adaptive" : ""}">
-                      ${
-                        body
-                          ? `<iframe class="reader-iframe" scrolling="no" sandbox="allow-same-origin allow-popups allow-popups-to-escape-sandbox" srcdoc="${esc(buildReaderSrcdoc(body, imagesEnabled))}" title="Shuffle full email reader"></iframe>`
-                          : isLoadingBody
-                            ? `<div class="empty-state" style="padding:72px 24px;"><h3>Loading email...</h3><p>Fetching full message &amp; inline images over IMAP.</p></div>`
-                            : err
-                              ? `<div class="empty-state" style="padding:72px 24px;">
-                                  <h3 class="warn-strong">Could not load email</h3>
-                                  <p style="max-width:440px;">${esc(err)}</p>
-                                  <div style="display:flex;gap:8px;">
-                                    <button type="button" class="btn btn-sm" data-retry-reader="${esc(msgKey)}">Retry load</button>
-                                    <button type="button" class="btn btn-sm btn-solid" data-shuffle-next="1">Next →</button>
-                                  </div>
-                                </div>`
-                              : `<div class="empty-state" style="padding:72px 24px;"><p>Loading email...</p></div>`
-                      }
+            <div class="sanctuary-rail-section">
+              <div class="sanctuary-rail-label">Shuffle lens</div>
+              <button type="button" class="sanctuary-lens-item${state.shuffleLens === "worth_a_look" ? " active" : ""}" data-shuffle-lens="worth_a_look">Worth a Look</button>
+              <button type="button" class="sanctuary-lens-item${state.shuffleLens === "on_this_day" ? " active" : ""}" data-shuffle-lens="on_this_day">On This Day (${esc(todayShort)})</button>
+              <button type="button" class="sanctuary-lens-item${state.shuffleLens === "five_plus_years" ? " active" : ""}" data-shuffle-lens="five_plus_years">5+ Years Ago</button>
+              <button type="button" class="sanctuary-lens-item${state.shuffleLens === "surprise_me" ? " active" : ""}" data-shuffle-lens="surprise_me">Surprise Me</button>
+              <div class="sanctuary-scope-pill" role="group" aria-label="Mailbox scope" style="margin-top:6px;">
+                <button type="button" class="${state.shuffleScope === "inbox" ? "active" : ""}" data-shuffle-scope="inbox">Inbox</button>
+                <button type="button" class="${state.shuffleScope === "all" ? "active" : ""}" data-shuffle-scope="all">All Mail</button>
+              </div>
+            </div>
+
+            ${
+              msg
+                ? `<div class="sanctuary-rail-section">
+                    <div class="sanctuary-rail-label">This email</div>
+                    <div class="rail-action-grid">
+                      <button type="button" class="rail-action-btn primary" data-shuffle-next="1" ${state.shuffleLoading || state.busySingleAction ? "disabled" : ""}>
+                        <span>Next</span><span class="kbd-hint">N</span>
+                      </button>
+                      <button type="button" class="rail-action-btn" data-shuffle-roll="1" ${state.shuffleLoading || state.busySingleAction ? "disabled" : ""} title="Roll another random email (R)">
+                        <span>↻ Roll</span><span class="kbd-hint">R</span>
+                      </button>
                     </div>
-                  </article>`
-          }
-        </div>
+                    <button type="button" class="rail-action-btn archive" data-shuffle-action="archive" ${!canArchive || state.busySingleAction ? "disabled" : ""} title="${canArchive ? "Archive (remove from Inbox, keep in All Mail)" : `Archive only applies to INBOX messages on Gmail (this is in ${msg.folder})`}">
+                      <span>Archive</span><span class="kbd-hint">E</span>
+                    </button>
+                    <div class="label-popover-anchor">
+                      <button type="button" class="rail-action-btn" data-toggle-label-popover="1" ${state.busySingleAction ? "disabled" : ""}>
+                        <span>Label…</span><span class="kbd-hint">L</span>
+                      </button>
+                      ${renderLabelPopover(acct, msg)}
+                    </div>
+                    <button type="button" class="rail-action-btn trash" data-shuffle-action="trash" ${state.busySingleAction ? "disabled" : ""}>
+                      <span>Trash</span><span class="kbd-hint">D</span>
+                    </button>
+                  </div>`
+                : ""
+            }
 
-        ${
-          msg
-            ? `<div class="reading-dock" role="toolbar" aria-label="Shuffle actions">
-                <button type="button" class="dock-btn dock-btn-archive" data-shuffle-action="archive" ${!canArchive || state.busySingleAction ? "disabled" : ""} title="${canArchive ? "Archive (remove from Inbox, keep in All Mail)" : `Archive only applies to INBOX messages on Gmail (this is in ${msg.folder})`}">
-                  Archive <span class="kbd-hint">E</span>
-                </button>
-                <div class="label-popover-anchor">
-                  <button type="button" class="dock-btn" data-toggle-label-popover="1" ${state.busySingleAction ? "disabled" : ""}>
-                    Label… <span class="kbd-hint">L</span>
-                  </button>
-                  ${renderLabelPopover(acct, msg)}
+            <div class="sanctuary-rail-foot">
+              <div class="sanctuary-quiet-stat" style="padding:0 6px;">
+                ${
+                  state.shuffleStats.revisited > 0
+                    ? `${state.shuffleStats.revisited} read · ${state.shuffleStats.archived} archived · ${state.shuffleStats.trashed} trashed`
+                    : state.shufflePoolCount > 0
+                      ? `${state.shufflePoolCount.toLocaleString()} emails in pool`
+                      : "Ready to shuffle"
+                }
+              </div>
+              <div class="sanctuary-foot-row">
+                ${
+                  msg
+                    ? `<button type="button" class="sanctuary-ghost-btn" data-toggle-reader-images="${esc(msgKey)}" title="${esc(trackerTitle)}">
+                        <span class="sanctuary-img-dot${imagesEnabled ? "" : " off"}"></span>
+                        ${imagesEnabled ? "Images" : "Off"}
+                      </button>`
+                    : ""
+                }
+                <button class="sanctuary-ghost-btn" id="themeToggle" type="button">${state.theme === "dark" ? "Light" : "Dark"}</button>
+                <button class="sanctuary-ghost-btn" data-toggle-fullscreen="1" type="button" title="Toggle full screen (F or F11)">${isFullscreen ? "Exit" : "Full"}</button>
+              </div>
+            </div>
+          </aside>`
+        : `<button type="button" class="sanctuary-expand-btn" data-toggle-reader-drawer="1" title="Show Shuffle controls (B)">» Controls</button>`
+    }
+
+    <main class="sanctuary-stage" id="sanctuaryScroll">
+      ${
+        state.shuffleLoading && !msg
+          ? `<div class="empty-state" style="padding-top:96px;"><h3>Shuffling your mailbox...</h3></div>`
+          : !msg
+            ? `<div class="reading-sheet" style="max-width:540px;margin-top:48px;">
+                <div class="empty-state" style="padding:52px 32px;">
+                  <h3>No matching emails in local cache</h3>
+                  <p style="margin:0;">${esc(state.shuffleMatchNote || "This lens")} found 0 cached emails in ${esc(state.shuffleScopeNote || state.shuffleScope)}. Try another lens, switch scope, or ask your agent to sync headers first.</p>
+                  <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:6px;">
+                    ${state.shuffleLens !== "surprise_me" ? `<button type="button" class="btn btn-sm btn-solid" data-shuffle-lens="surprise_me">Try Surprise Me</button>` : ""}
+                    ${state.shuffleScope !== "all" ? `<button type="button" class="btn btn-sm" data-shuffle-scope="all">Switch to All Mail</button>` : ""}
+                  </div>
                 </div>
-                <button type="button" class="dock-btn dock-btn-trash" data-shuffle-action="trash" ${state.busySingleAction ? "disabled" : ""}>
-                  Trash <span class="kbd-hint">D</span>
-                </button>
-                <span class="dock-sep"></span>
-                <button type="button" class="dock-btn" data-shuffle-roll="1" ${state.shuffleLoading || state.busySingleAction ? "disabled" : ""} title="Skip to another random email (R)">
-                  ↻ <span class="kbd-hint">R</span>
-                </button>
-                <button type="button" class="dock-btn dock-btn-primary" data-shuffle-next="1" ${state.shuffleLoading || state.busySingleAction ? "disabled" : ""}>
-                  Next <span class="kbd-hint">N</span>
-                </button>
               </div>`
-            : ""
-        }
-      </main>
-    </div>
+            : `<article class="reading-sheet">
+                <header class="reading-sheet-head">
+                  <h1 class="reading-title">${esc(msg.subject || "(no subject)")}</h1>
+                  <div class="reading-byline">
+                    <span><strong>${esc(msg.sender_address)}</strong>${msg.folder.toUpperCase() !== "INBOX" ? ` · ${esc(msg.folder)}` : ""}${msg.has_user_reply ? " · Replied" : ""}</span>
+                    <span>${esc(formatDateFull(msg.sent_at))}${ageLabel ? ` · <span class="reading-age">${esc(ageLabel)}</span>` : ""}${
+                      body?.attachment_names?.length
+                        ? ` · ${body.attachment_names.length} attachment${body.attachment_names.length === 1 ? "" : "s"}`
+                        : ""
+                    }</span>
+                  </div>
+                </header>
+
+                <div class="reading-sheet-body${plainAdaptive ? " plain-adaptive" : ""}">
+                  ${
+                    body
+                      ? `<iframe class="reader-iframe" scrolling="no" sandbox="allow-same-origin allow-popups allow-popups-to-escape-sandbox" srcdoc="${esc(buildReaderSrcdoc(body, imagesEnabled))}" title="Shuffle full email reader"></iframe>`
+                      : isLoadingBody
+                        ? `<div class="empty-state" style="padding:72px 24px;"><h3>Loading email...</h3><p>Fetching full message &amp; inline images over IMAP.</p></div>`
+                        : err
+                          ? `<div class="empty-state" style="padding:72px 24px;">
+                              <h3 class="warn-strong">Could not load email</h3>
+                              <p style="max-width:440px;">${esc(err)}</p>
+                              <div style="display:flex;gap:8px;">
+                                <button type="button" class="btn btn-sm" data-retry-reader="${esc(msgKey)}">Retry load</button>
+                                <button type="button" class="btn btn-sm btn-solid" data-shuffle-next="1">Next →</button>
+                              </div>
+                            </div>`
+                          : `<div class="empty-state" style="padding:72px 24px;"><p>Loading email...</p></div>`
+                  }
+                </div>
+              </article>`
+      }
+    </main>
   </div>`;
 }
 
@@ -3105,12 +3120,14 @@ function bindReaderIframeKeyBridge(root: HTMLElement): void {
     try {
       const doc = iframe.contentDocument;
       if (!doc || !doc.body) return;
+      const bodyRectH = Math.ceil(doc.body.getBoundingClientRect().height);
       const h = Math.max(
-        360,
+        420,
+        bodyRectH,
         doc.body.scrollHeight,
         doc.documentElement?.scrollHeight ?? 0
       );
-      iframe.style.height = `${h + 12}px`;
+      iframe.style.height = `${h + 24}px`;
     } catch {
       // ignore
     }
@@ -3121,6 +3138,9 @@ function bindReaderIframeKeyBridge(root: HTMLElement): void {
       const doc = iframe.contentDocument;
       if (!doc) return;
       resizeToContent();
+      window.requestAnimationFrame(resizeToContent);
+      window.setTimeout(resizeToContent, 150);
+      window.setTimeout(resizeToContent, 600);
       const marked = doc as Document & { __triageKeysBound?: boolean };
       if (!marked.__triageKeysBound) {
         marked.__triageKeysBound = true;
@@ -3900,7 +3920,7 @@ document.addEventListener("fullscreenchange", () => {
     "[data-toggle-fullscreen]"
   );
   if (btn) {
-    btn.textContent = document.fullscreenElement ? "Exit" : "Full screen";
+    btn.textContent = document.fullscreenElement ? "Exit" : "Full";
   }
 });
 
@@ -4129,6 +4149,16 @@ async function handleGlobalKeydown(
     (state.tab === "queue" && Boolean(state.readerBatchId)) ||
     (state.tab === "shuffle" && state.accounts.length > 0);
   if (inSanctuary) {
+    if (ev.key === "b" || ev.key === "B" || ev.key === "[") {
+      ev.preventDefault();
+      state.readerDrawerOpen = !state.readerDrawerOpen;
+      localStorage.setItem(
+        "email-triage:reader-drawer",
+        state.readerDrawerOpen ? "1" : "0"
+      );
+      render();
+      return;
+    }
     if (ev.key === "f" || ev.key === "F") {
       ev.preventDefault();
       if (document.fullscreenElement) {
@@ -4186,16 +4216,6 @@ async function handleGlobalKeydown(
       ev.preventDefault();
       if (fromEmailIframe) window.focus();
       state.readerBatchId = null;
-      render();
-      return;
-    }
-    if (ev.key === "b" || ev.key === "B" || ev.key === "[") {
-      ev.preventDefault();
-      state.readerDrawerOpen = !state.readerDrawerOpen;
-      localStorage.setItem(
-        "email-triage:reader-drawer",
-        state.readerDrawerOpen ? "1" : "0"
-      );
       render();
       return;
     }
