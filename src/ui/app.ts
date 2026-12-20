@@ -49,6 +49,8 @@ interface BatchItem {
   sender_domain: string;
   sent_at: string;
   size_bytes: number;
+  has_attachments?: boolean;
+  attachment_names?: string[];
   thread_key: string;
   has_user_reply: boolean;
   thread_message_count: number;
@@ -159,6 +161,8 @@ interface ShuffleMessage {
   subject: string;
   sent_at: string;
   size_bytes: number;
+  has_attachments?: boolean;
+  attachment_names?: string[];
   has_list_unsubscribe: boolean;
   has_user_reply: boolean;
   thread_message_count: number;
@@ -1228,6 +1232,11 @@ function getFilteredItems(batch: BatchDetail | null): BatchItem[] {
   if (q === ":large") {
     return batch.items.filter((it) => it.size_bytes >= 256 * 1024);
   }
+  if (q === ":attachments") {
+    return batch.items.filter(
+      (it) => Boolean(it.has_attachments) || (it.attachment_names?.length ?? 0) > 0
+    );
+  }
   return batch.items.filter(
     (it) =>
       it.subject.toLowerCase().includes(q) ||
@@ -1235,7 +1244,8 @@ function getFilteredItems(batch: BatchDetail | null): BatchItem[] {
       it.reason.toLowerCase().includes(q) ||
       it.tier.toLowerCase().includes(q) ||
       it.sent_at.toLowerCase().includes(q) ||
-      formatDateWithYear(it.sent_at).toLowerCase().includes(q)
+      formatDateWithYear(it.sent_at).toLowerCase().includes(q) ||
+      (it.attachment_names ?? []).some((n) => n.toLowerCase().includes(q))
   );
 }
 
@@ -1777,6 +1787,71 @@ async function executeSingleMessageAction(input: {
   return true;
 }
 
+function formatAttachmentSummary(names: string[] | undefined): string {
+  const list = (names ?? []).filter(Boolean);
+  if (list.length === 0) return "";
+  const shown = list.slice(0, 3).join(", ");
+  const extra = list.length > 3 ? ` +${list.length - 3} more` : "";
+  return `${list.length} attachment${list.length === 1 ? "" : "s"}: ${shown}${extra}`;
+}
+
+function isDivertedToManualTrash(item: BatchItem): boolean {
+  return Boolean(item.excluded && item.last_error === "Moved to Manual Trash");
+}
+
+function canDivertToManualTrash(
+  batch: Pick<BatchSummary, "action_type" | "status">
+): boolean {
+  return (
+    batch.status === "pending" &&
+    batch.action_type !== "trash" &&
+    batch.action_type !== "rename_label"
+  );
+}
+
+async function divertItemToManualTrash(
+  batch: BatchDetail,
+  item: BatchItem
+): Promise<boolean> {
+  if (state.busySingleAction) return false;
+  state.busySingleAction = true;
+  render();
+
+  const res = await api<{
+    source_batch?: BatchDetail;
+    manual_trash_batch?: BatchDetail;
+    already_in_manual_trash?: boolean;
+  }>(`/api/batches/${encodeURIComponent(batch.id)}/items/manual-trash`, {
+    method: "POST",
+    body: JSON.stringify({
+      folder: item.folder,
+      uid: item.uid,
+      uidvalidity: item.uidvalidity,
+    }),
+  });
+
+  state.busySingleAction = false;
+  if (!res.ok) {
+    showToast(res.error ?? "Could not move message to Manual Trash.");
+    await refreshAll({ forceActiveDetail: true });
+    return false;
+  }
+
+  if (res.source_batch) {
+    state.batchDetails[batch.id] = res.source_batch;
+  }
+  if (res.manual_trash_batch) {
+    state.batchDetails[res.manual_trash_batch.id] = res.manual_trash_batch;
+  }
+  const mtCount = res.manual_trash_batch?.active_count ?? 1;
+  const shortSubj = (item.subject || "(no subject)").slice(0, 36);
+  showToast(
+    `Moved "${shortSubj}" to Manual Trash (${mtCount.toLocaleString()} queued).`
+  );
+  await refreshAll({ forceActiveDetail: true });
+  return true;
+}
+
 function renderReaderView(batch: BatchDetail, acct: AccountInfo | null): string {
   const items = batch.items;
   const selectedItem =
@@ -1803,9 +1878,15 @@ function renderReaderView(batch: BatchDetail, acct: AccountInfo | null): string 
   const plainAdaptive = curBody ? isPlainTextReaderBody(curBody) : false;
 
   const isAlreadyTrashed = selectedItem?.execution_state === "skipped";
-  const isKept = Boolean(selectedItem?.excluded);
+  const isDiverted = selectedItem ? isDivertedToManualTrash(selectedItem) : false;
+  const isKept = Boolean(selectedItem?.excluded && !isDiverted);
+  const canDivert = canDivertToManualTrash(batch);
   const trashName = acct?.trash_folder || "Trash";
   const isFullscreen = Boolean(document.fullscreenElement);
+  const selectedAttachNames =
+    curBody?.attachment_names?.length
+      ? curBody.attachment_names
+      : selectedItem?.attachment_names ?? [];
 
   const trackerTitle = curBody
     ? `${imagesEnabled ? "Images on" : "Images off"} (${curBody.trackers_blocked} tracker${curBody.trackers_blocked === 1 ? "" : "s"} blocked)`
@@ -1831,12 +1912,18 @@ function renderReaderView(batch: BatchDetail, acct: AccountInfo | null): string 
                       <button type="button" class="rail-action-btn" data-reader-step="1" title="Next message (J)">Next →</button>
                     </div>
                     <div class="rail-action-grid" style="margin-top:2px;">
-                      <button type="button" class="rail-action-btn ok${isKept ? " is-kept" : ""}" data-reader-keep="${selectedItem.uid}" data-folder="${esc(selectedItem.folder)}" data-excluded="${isKept ? "0" : "1"}" ${isAlreadyTrashed || state.busySingleAction ? "disabled" : ""}>
+                      <button type="button" class="rail-action-btn ok${isKept ? " is-kept" : ""}" data-reader-keep="${selectedItem.uid}" data-folder="${esc(selectedItem.folder)}" data-excluded="${selectedItem.excluded ? "0" : "1"}" ${isAlreadyTrashed || isDiverted || state.busySingleAction ? "disabled" : ""}>
                         <span>${isKept ? "✓ Kept" : "Keep"}</span><span class="kbd-hint">X</span>
                       </button>
-                      <button type="button" class="rail-action-btn trash" data-reader-trash-now="${selectedItem.uid}" data-folder="${esc(selectedItem.folder)}" ${isAlreadyTrashed || state.busySingleAction ? "disabled" : ""} title="Move to ${esc(trashName)} now (Undo available)">
-                        <span>${isAlreadyTrashed ? "Trashed" : state.busySingleAction ? "…" : "Trash"}</span><span class="kbd-hint">D</span>
-                      </button>
+                      ${
+                        canDivert
+                          ? `<button type="button" class="rail-action-btn trash" data-reader-divert-trash="${selectedItem.uid}" data-folder="${esc(selectedItem.folder)}" ${isAlreadyTrashed || isDiverted || state.busySingleAction ? "disabled" : ""} title="Move to Manual Trash batch (excluded from this batch)">
+                              <span>${isDiverted ? "→ Trash" : state.busySingleAction ? "…" : "→ Trash"}</span><span class="kbd-hint">D</span>
+                            </button>`
+                          : `<button type="button" class="rail-action-btn trash" data-reader-trash-now="${selectedItem.uid}" data-folder="${esc(selectedItem.folder)}" ${isAlreadyTrashed || state.busySingleAction ? "disabled" : ""} title="Move to ${esc(trashName)} now (Undo available)">
+                              <span>${isAlreadyTrashed ? "Trashed" : state.busySingleAction ? "…" : "Trash"}</span><span class="kbd-hint">D</span>
+                            </button>`
+                      }
                     </div>`
                   : ""
               }
@@ -1850,16 +1937,21 @@ function renderReaderView(batch: BatchDetail, acct: AccountInfo | null): string 
                   const isSel = selectedItem && itemSelectionKey(selectedItem) === k;
                   const dt = formatDateTableParts(it.sent_at);
                   const trashed = it.execution_state === "skipped";
+                  const diverted = isDivertedToManualTrash(it);
+                  const hasAtt =
+                    Boolean(it.has_attachments) || (it.attachment_names?.length ?? 0) > 0;
                   const statusHtml = trashed
                     ? `<span class="reader-status-text reader-status-trashed">Trashed</span>`
-                    : it.excluded
-                      ? `<span class="reader-status-text reader-status-kept">Kept</span>`
-                      : state.readerReadKeys[rKey]
-                        ? `<span class="reader-status-text">Read</span>`
-                        : "";
-                  return `<button type="button" class="reader-issue-row${isSel ? " selected" : ""}${trashed ? " trashed" : ""}" data-reader-select="${esc(k)}">
+                    : diverted
+                      ? `<span class="reader-status-text reader-status-trashed">→ Trash</span>`
+                      : it.excluded
+                        ? `<span class="reader-status-text reader-status-kept">Kept</span>`
+                        : state.readerReadKeys[rKey]
+                          ? `<span class="reader-status-text">Read</span>`
+                          : "";
+                  return `<button type="button" class="reader-issue-row${isSel ? " selected" : ""}${trashed || diverted ? " trashed" : ""}" data-reader-select="${esc(k)}">
                     <div class="reader-issue-top">
-                      <span class="reader-issue-yr">${esc(dt.year)}</span>
+                      <span class="reader-issue-yr">${esc(dt.year)}${hasAtt ? " 📎" : ""}</span>
                       <span class="reader-issue-md">${esc(dt.monthDay)}</span>
                     </div>
                     <div class="reader-issue-subj">${esc(it.subject || "(no subject)")}</div>
@@ -1900,9 +1992,11 @@ function renderReaderView(batch: BatchDetail, acct: AccountInfo | null): string 
                 <div class="reading-byline">
                   <span><strong>${esc(selectedItem.sender_address)}</strong></span>
                   <span>${esc(formatDateFull(selectedItem.sent_at))}${
-                    curBody?.attachment_names?.length
-                      ? ` · ${curBody.attachment_names.length} attachment${curBody.attachment_names.length === 1 ? "" : "s"}`
-                      : ""
+                    selectedAttachNames.length > 0
+                      ? ` · 📎 ${esc(formatAttachmentSummary(selectedAttachNames))}`
+                      : selectedItem.has_attachments
+                        ? " · 📎 Has attachments"
+                        : ""
                   }</span>
                 </div>
                 ${renderRemoteImagesNotice(curKey, curBody, imagesEnabled)}
@@ -2080,11 +2174,15 @@ function renderShuffleView(acct: AccountInfo | null): string {
                   <h1 class="reading-title">${esc(msg.subject || "(no subject)")}</h1>
                   <div class="reading-byline">
                     <span><strong>${esc(msg.sender_address)}</strong>${msg.folder.toUpperCase() !== "INBOX" ? ` · ${esc(msg.folder)}` : ""}${msg.has_user_reply ? " · Replied" : ""}</span>
-                    <span>${esc(formatDateFull(msg.sent_at))}${ageLabel ? ` · <span class="reading-age">${esc(ageLabel)}</span>` : ""}${
-                      body?.attachment_names?.length
-                        ? ` · ${body.attachment_names.length} attachment${body.attachment_names.length === 1 ? "" : "s"}`
-                        : ""
-                    }</span>
+                    <span>${esc(formatDateFull(msg.sent_at))}${ageLabel ? ` · <span class="reading-age">${esc(ageLabel)}</span>` : ""}${(() => {
+                      const shufAtts = body?.attachment_names?.length
+                        ? body.attachment_names
+                        : msg.attachment_names ?? [];
+                      if (shufAtts.length > 0) {
+                        return ` · 📎 ${esc(formatAttachmentSummary(shufAtts))}`;
+                      }
+                      return msg.has_attachments ? " · 📎 Has attachments" : "";
+                    })()}</span>
                   </div>
                   ${renderRemoteImagesNotice(msgKey, body, imagesEnabled)}
                 </header>
@@ -2216,6 +2314,10 @@ function renderPreviewPane(
     : batch.sent_sync_verified
       ? " (0 user replies verified)"
       : " (Sent sync UNVERIFIED)";
+  const attNames = item.attachment_names ?? [];
+  const hasAtt = Boolean(item.has_attachments) || attNames.length > 0;
+  const diverted = isDivertedToManualTrash(item);
+  const canDivert = canDivertToManualTrash(batch);
 
   return `<aside class="preview-pane">
     <div class="preview-header">
@@ -2224,10 +2326,30 @@ function renderPreviewPane(
         <span>From: <strong>${esc(item.sender_address)}</strong></span>
         <span><strong>${esc(formatDateFull(item.sent_at))}</strong> · ${esc(item.folder)} UID ${item.uid} · ${item.thread_message_count} msg thread${replyMeta}</span>
       </div>
+      ${
+        hasAtt
+          ? `<div class="preview-attachments">📎 ${esc(
+              attNames.length > 0
+                ? formatAttachmentSummary(attNames)
+                : "Has attachments"
+            )} <span class="status-muted">(not downloaded)</span></div>`
+          : ""
+      }
       <div class="preview-actions">
-        <button class="btn btn-sm" data-exclude-item="${item.uid}" data-folder="${esc(item.folder)}" data-excluded="${item.excluded ? "0" : "1"}" type="button">
-          ${item.excluded ? "Restore to batch" : "Exclude (Keep)"}
-        </button>
+        ${
+          diverted
+            ? `<span class="diverted-badge">→ Queued in Manual Trash</span>`
+            : `<button class="btn btn-sm" data-exclude-item="${item.uid}" data-folder="${esc(item.folder)}" data-excluded="${item.excluded ? "0" : "1"}" type="button">
+                ${item.excluded ? "Restore to batch" : "Exclude (Keep)"}
+              </button>`
+        }
+        ${
+          canDivert && !diverted && item.execution_state === "pending"
+            ? `<button class="btn btn-sm row-btn-trash" data-divert-trash="${item.uid}" data-folder="${esc(item.folder)}" ${state.busySingleAction ? "disabled" : ""} type="button" title="Exclude from this batch and add to Manual Trash (D)">
+                → Manual Trash (D)
+              </button>`
+            : ""
+        }
         <button class="btn btn-sm" data-whitelist-sender="${esc(item.sender_address)}" type="button" title="Whitelist exact sender ${esc(item.sender_address)}">
           Whitelist ${esc(item.sender_address)}
         </button>
@@ -2358,6 +2480,7 @@ function renderQueueView(acct: AccountInfo | null): string {
               ? Math.round((b.high_certainty_count / b.total_count) * 100)
               : 100;
           const isRename = b.action_type === "rename_label";
+          const isManualTrash = b.title === "Manual Trash" && b.action_type === "trash";
           const bYearRange = isRename
             ? ""
             : formatYearRange(b.oldest_sent_at, b.newest_sent_at);
@@ -2368,7 +2491,7 @@ function renderQueueView(acct: AccountInfo | null): string {
             </div>
             <div class="chunk-meta">
               <span class="${actionClass(b.action_type)}">${esc(actionLabel(b))}</span>
-              <span>${isRename ? "IMAP RENAME" : `${bYearRange ? `${esc(bYearRange)} · ` : ""}${bHigh}% AI`}</span>
+              <span>${isRename ? "IMAP RENAME" : `${bYearRange ? `${esc(bYearRange)} · ` : ""}${isManualTrash ? "Manual" : `${bHigh}% AI`}`}</span>
             </div>
           </button>`;
         })
@@ -2429,12 +2552,20 @@ function renderQueueView(acct: AccountInfo | null): string {
                 const largeItems = batch.items.filter(
                   (it) => !it.excluded && it.size_bytes >= 256 * 1024
                 ).length;
+                const attachItems = batch.items.filter(
+                  (it) =>
+                    !it.excluded &&
+                    (Boolean(it.has_attachments) || (it.attachment_names?.length ?? 0) > 0)
+                ).length;
                 const chips: string[] = [];
                 if (flaggedItems > 0) {
                   chips.push(`<button class="row-btn" data-quick-filter=":flagged" type="button" style="border-color:var(--danger);color:var(--danger);">${flaggedItems} conflicting/KEEP</button>`);
                 }
                 if (batch.replied_thread_count > 0) {
                   chips.push(`<button class="row-btn" data-quick-filter=":replied" type="button">${batch.replied_thread_count} replied</button>`);
+                }
+                if (attachItems > 0) {
+                  chips.push(`<button class="row-btn" data-quick-filter=":attachments" type="button">📎 ${attachItems} with attachments</button>`);
                 }
                 if (unscoredItems > 0) {
                   chips.push(`<button class="row-btn" data-quick-filter=":unscored" type="button">${unscoredItems} unscored</button>`);
@@ -2495,7 +2626,7 @@ function renderQueueView(acct: AccountInfo | null): string {
         </div>
       </div>`
           : `<div class="table-toolbar">
-        <input class="input-field search-input" id="tableSearch" type="search" value="${esc(state.searchQuery)}" placeholder="Filter subject, sender, year, or tier (J/K move, X exclude, / search)..." />
+        <input class="input-field search-input" id="tableSearch" type="search" value="${esc(state.searchQuery)}" placeholder="Filter subject, sender, year, attachment, or tier (J/K move, X keep, D trash)..." />
         ${
           state.searchQuery.trim()
             ? `<span class="warn-strong" style="font-size:12px;">Showing ${rows.length.toLocaleString()} of ${batch.total_count.toLocaleString()} — approval applies to all ${batch.active_count.toLocaleString()} active</span>
@@ -2517,8 +2648,8 @@ function renderQueueView(acct: AccountInfo | null): string {
             <tr>
               <th>Subject</th>
               <th style="width:76px;">Date</th>
-              <th style="width:128px;">Confidence</th>
-              <th style="width:82px;">Action</th>
+              <th style="width:120px;">Confidence</th>
+              <th style="width:${canDivertToManualTrash(batch) ? "132px" : "82px"};">Action</th>
             </tr>
           </thead>
           <tbody>
@@ -2539,9 +2670,21 @@ function renderQueueView(acct: AccountInfo | null): string {
                         ? "Rule"
                         : "AI";
                 const dt = formatDateTableParts(r.sent_at);
+                const attNames = r.attachment_names ?? [];
+                const hasAtt = Boolean(r.has_attachments) || attNames.length > 0;
+                const attTitle =
+                  attNames.length > 0
+                    ? `Attachments: ${attNames.join(", ")}`
+                    : "Has attachments";
+                const diverted = isDivertedToManualTrash(r);
+                const allowDivert = canDivertToManualTrash(batch);
                 return `<tr class="${isSel ? "selected " : ""}${r.excluded ? "excluded" : ""}" data-select-item-key="${esc(rKey)}">
                   <td class="subj-cell">
-                    <div class="subj-line" title="${esc(r.subject)}">${esc(r.subject)}</div>
+                    <div class="subj-line" title="${esc(r.subject)}">${esc(r.subject)}${
+                      hasAtt
+                        ? `<span class="attach-pill" title="${esc(attTitle)}">📎${attNames.length > 1 ? ` ${attNames.length}` : ""}</span>`
+                        : ""
+                    }</div>
                     <div class="subj-meta">${esc(r.sender_address)} · ${esc(r.folder)}</div>
                   </td>
                   <td class="date-cell" title="${esc(dt.full)}">
@@ -2555,9 +2698,20 @@ function renderQueueView(acct: AccountInfo | null): string {
                     </span>
                   </td>
                   <td style="white-space:nowrap;">
-                    <button class="row-btn" data-exclude-item="${r.uid}" data-folder="${esc(r.folder)}" data-excluded="${r.excluded ? "0" : "1"}" type="button">
-                      ${r.excluded ? "Restore" : "Exclude"}
-                    </button>
+                    ${
+                      diverted
+                        ? `<span class="diverted-badge" title="Queued in Manual Trash batch">→ Trash</span>`
+                        : `<span class="row-action-cell">
+                            <button class="row-btn" data-exclude-item="${r.uid}" data-folder="${esc(r.folder)}" data-excluded="${r.excluded ? "0" : "1"}" type="button">
+                              ${r.excluded ? "Restore" : "Exclude"}
+                            </button>
+                            ${
+                              allowDivert && !r.excluded && r.execution_state === "pending"
+                                ? `<button class="row-btn row-btn-trash" data-divert-trash="${r.uid}" data-folder="${esc(r.folder)}" type="button" title="Send to Manual Trash batch (D)">Trash</button>`
+                                : ""
+                            }
+                          </span>`
+                    }
                   </td>
                 </tr>`;
               })
@@ -3450,6 +3604,47 @@ document.addEventListener("click", async (ev) => {
     return;
   }
 
+  const readerDivertTrashBtn = target.closest<HTMLElement>(
+    "[data-reader-divert-trash]"
+  );
+  if (readerDivertTrashBtn) {
+    const batch = state.readerBatchId
+      ? state.batchDetails[state.readerBatchId]
+      : null;
+    if (!batch) return;
+    const uid = Number(readerDivertTrashBtn.dataset["readerDivertTrash"]);
+    const folder = readerDivertTrashBtn.dataset["folder"] || "INBOX";
+    const item = batch.items.find(
+      (it) => it.folder === folder && it.uid === uid
+    );
+    if (!item) return;
+
+    const curIdx = batch.items.findIndex(
+      (it) => it.folder === folder && it.uid === uid
+    );
+    const ok = await divertItemToManualTrash(batch, item);
+    if (ok && state.readerBatchId === batch.id) {
+      const updated = state.batchDetails[batch.id];
+      if (updated && updated.items.length > 0) {
+        const nextPending =
+          updated.items
+            .slice(curIdx + 1)
+            .find((it) => !it.excluded && it.execution_state === "pending") ??
+          updated.items.find(
+            (it) => !it.excluded && it.execution_state === "pending"
+          ) ??
+          updated.items[(curIdx + 1) % updated.items.length];
+        if (nextPending) {
+          state.selectedItemKey = itemSelectionKey(nextPending);
+          state.readerReadKeys[readerBodyKey(nextPending)] = true;
+          render({ scrollSelected: true });
+          void fetchReaderBodyForTarget(nextPending);
+        }
+      }
+    }
+    return;
+  }
+
   const readerTrashBtn = target.closest<HTMLElement>("[data-reader-trash-now]");
   if (readerTrashBtn) {
     const batch = state.readerBatchId ? state.batchDetails[state.readerBatchId] : null;
@@ -3703,6 +3898,43 @@ document.addEventListener("click", async (ev) => {
           (i) => itemSelectionKey(i) === state.selectedItemKey
         );
         if (sel) void loadCachedPreviewForItem(detail, sel);
+      }
+    }
+    return;
+  }
+
+  const divertBtn = target.closest<HTMLElement>("[data-divert-trash]");
+  if (divertBtn) {
+    ev.stopPropagation();
+    const batch = getSelectedBatch();
+    if (!batch || !canDivertToManualTrash(batch)) return;
+    const uid = Number(divertBtn.dataset["divertTrash"]);
+    const folder = divertBtn.dataset["folder"] || "INBOX";
+    const item = batch.items.find(
+      (it) => it.folder === folder && it.uid === uid
+    );
+    if (!item) return;
+    const curRows = getFilteredItems(batch);
+    const curIdx = curRows.findIndex(
+      (it) => it.folder === folder && it.uid === uid
+    );
+    const ok = await divertItemToManualTrash(batch, item);
+    if (ok) {
+      const updated = state.batchDetails[batch.id];
+      if (updated) {
+        const nextRows = getFilteredItems(updated);
+        const nextActive =
+          nextRows
+            .slice(Math.max(0, curIdx + 1))
+            .find((it) => !it.excluded && it.execution_state === "pending") ??
+          nextRows.find(
+            (it) => !it.excluded && it.execution_state === "pending"
+          );
+        if (nextActive) {
+          state.selectedItemKey = itemSelectionKey(nextActive);
+          render({ scrollSelected: true });
+          void loadCachedPreviewForItem(updated, nextActive);
+        }
       }
     }
     return;
@@ -4388,9 +4620,10 @@ async function handleGlobalKeydown(
     ) {
       ev.preventDefault();
       if (fromEmailIframe) window.focus();
-      document
-        .querySelector<HTMLButtonElement>("[data-reader-trash-now]")
-        ?.click();
+      const targetBtn =
+        document.querySelector<HTMLButtonElement>("[data-reader-divert-trash]") ??
+        document.querySelector<HTMLButtonElement>("[data-reader-trash-now]");
+      targetBtn?.click();
     }
     return;
   }
@@ -4461,7 +4694,7 @@ async function handleGlobalKeydown(
     }
   } else if (ev.key === "x" || ev.key === "X") {
     const cur = rows[idx];
-    if (!cur) return;
+    if (!cur || isDivertedToManualTrash(cur)) return;
     ev.preventDefault();
     const res = await api(
       `/api/batches/${encodeURIComponent(batch.id)}/items/exclude`,
@@ -4478,6 +4711,35 @@ async function handleGlobalKeydown(
       showToast(res.error ?? "Could not update item exclusion.");
     }
     await refreshAll();
+  } else if (
+    (ev.key === "d" || ev.key === "D") &&
+    canDivertToManualTrash(batch) &&
+    !state.busySingleAction
+  ) {
+    const cur = rows[idx];
+    if (!cur || cur.execution_state !== "pending" || isDivertedToManualTrash(cur)) {
+      return;
+    }
+    ev.preventDefault();
+    const ok = await divertItemToManualTrash(batch, cur);
+    if (ok) {
+      const updated = state.batchDetails[batch.id];
+      if (updated) {
+        const nextRows = getFilteredItems(updated);
+        const nextActive =
+          nextRows
+            .slice(Math.max(0, idx + 1))
+            .find((it) => !it.excluded && it.execution_state === "pending") ??
+          nextRows.find(
+            (it) => !it.excluded && it.execution_state === "pending"
+          );
+        if (nextActive) {
+          state.selectedItemKey = itemSelectionKey(nextActive);
+          render({ scrollSelected: true });
+          void loadCachedPreviewForItem(updated, nextActive);
+        }
+      }
+    }
   } else if (ev.key === "/") {
     ev.preventDefault();
     document.getElementById("tableSearch")?.focus();

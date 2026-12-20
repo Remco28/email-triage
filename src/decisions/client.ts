@@ -47,6 +47,7 @@ function buildCompactContext(
     `Subject: ${msg.subject}`,
     `Sent: ${msg.sent_at}`,
     `Has-List-Unsubscribe: ${msg.has_list_unsubscribe ? "yes" : "no"}`,
+    `Attachments: ${msg.has_attachments && (msg.attachment_names?.length ?? 0) > 0 ? msg.attachment_names!.slice(0, 6).join(", ") : msg.has_attachments ? "yes" : "none"}`,
     `Folder: ${msg.folder}`,
     `Thread-Summary: ${thread.message_count} messages, has_user_reply=${thread.has_user_reply ? "yes" : "no"}, multi_human=${thread.has_multi_human_exchange ? "yes" : "no"}, participants=[${thread.participants.slice(0, 6).join(", ")}]`,
   ];

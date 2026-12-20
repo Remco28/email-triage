@@ -16,6 +16,13 @@ export interface MockEmail {
   listUnsubscribe?: string;
   textBody: string;
   htmlBody?: string;
+  attachments?: Array<{
+    filename: string;
+    contentType?: string;
+    disposition?: "attachment" | "inline";
+    cid?: string;
+    size?: number;
+  }>;
 }
 
 export interface MockMailbox {
@@ -65,6 +72,32 @@ function buildHeaders(m: MockEmail, requestedFields?: string[]): string {
     .filter(([k]) => !wanted || wanted.has(k.toLowerCase()))
     .map(([k, v]) => `${k}: ${v}`);
   return `${lines.join("\r\n")}\r\n\r\n`;
+}
+
+function buildBodyStructure(m: MockEmail): string {
+  const plainPart = `("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" ${Buffer.byteLength(m.textBody, "utf8")} 1)`;
+  const htmlPart = m.htmlBody
+    ? `("TEXT" "HTML" ("CHARSET" "UTF-8") NIL NIL "7BIT" ${Buffer.byteLength(m.htmlBody, "utf8")} 1)`
+    : null;
+  const bodyPart = htmlPart ? `(${plainPart}${htmlPart} "ALTERNATIVE")` : plainPart;
+
+  if (!m.attachments || m.attachments.length === 0) {
+    return bodyPart;
+  }
+
+  const attParts = m.attachments.map((att) => {
+    const [maj = "APPLICATION", sub = "OCTET-STREAM"] = (
+      att.contentType ?? "application/pdf"
+    )
+      .toUpperCase()
+      .split("/");
+    const cid = att.cid ? imapQuote(`<${att.cid}>`) : "NIL";
+    const disp = (att.disposition ?? "attachment").toUpperCase();
+    const size = att.size ?? 4096;
+    return `(${imapQuote(maj)} ${imapQuote(sub)} ("NAME" ${imapQuote(att.filename)}) ${cid} NIL "BASE64" ${size} NIL (${imapQuote(disp)} ("FILENAME" ${imapQuote(att.filename)})))`;
+  });
+
+  return `(${bodyPart}${attParts.join("")} "MIXED")`;
 }
 
 function buildRawRfc822(m: MockEmail): string {
@@ -623,6 +656,9 @@ export class MockImapServer {
             imapQuote(msg.messageId),
           ].join(" ");
           parts.push(`ENVELOPE (${env})`);
+        }
+        if (fetchUpper.includes("BODYSTRUCTURE")) {
+          parts.push(`BODYSTRUCTURE ${buildBodyStructure(msg)}`);
         }
 
         const hdrFieldMatch = fetchSpec.match(

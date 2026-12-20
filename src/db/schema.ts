@@ -253,4 +253,15 @@ export function runMigrations(db: Database): void {
     });
     tx();
   }
+
+  if (currentVersion < 6) {
+    const tx = db.transaction(() => {
+      db.exec(`
+        ALTER TABLE messages ADD COLUMN has_attachments INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE messages ADD COLUMN attachment_names_json TEXT NOT NULL DEFAULT '[]';
+        INSERT INTO schema_migrations (version, applied_at) VALUES (6, datetime('now'));
+      `);
+    });
+    tx();
+  }
 }

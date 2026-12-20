@@ -319,6 +319,8 @@ export function getActionBatchDetailInDb(
         m.sender_domain AS m_sender_domain,
         m.sent_at AS m_sent_at,
         m.size_bytes AS m_size_bytes,
+        m.has_attachments AS m_has_attachments,
+        m.attachment_names_json AS m_attachment_names_json,
         m.thread_key AS m_thread_key,
         ${bodySelect}
       FROM action_batch_items bi
@@ -438,6 +440,15 @@ export function getActionBatchDetailInDb(
       sender_domain: String(r["m_sender_domain"] ?? ""),
       sent_at: String(r["m_sent_at"] ?? ""),
       size_bytes: Number(r["m_size_bytes"] ?? 0),
+      has_attachments: Boolean(r["m_has_attachments"]),
+      attachment_names: (() => {
+        try {
+          const parsed = JSON.parse(String(r["m_attachment_names_json"] ?? "[]"));
+          return Array.isArray(parsed) ? parsed.map(String) : [];
+        } catch {
+          return [];
+        }
+      })(),
       thread_key: threadKey,
       has_user_reply: hasUserReply,
       thread_message_count: threadInfo?.count ?? 1,

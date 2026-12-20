@@ -137,6 +137,7 @@ export async function invokeMcpTool(
         sender_domain: args.sender_domain,
         subject_contains: args.subject_contains,
         status: args.status_filter as TriageStatus | undefined,
+        has_attachments: args.has_attachments,
       };
       const totalCount = deps.repo.countCachedMessages(
         args.account_id,
@@ -171,6 +172,8 @@ export async function invokeMcpTool(
           decision_score: m.decision_score,
           decision_action_type: m.decision_action_type ?? null,
           has_list_unsubscribe: m.has_list_unsubscribe,
+          has_attachments: Boolean(m.has_attachments),
+          attachment_names: m.attachment_names ?? [],
         })),
       };
     }

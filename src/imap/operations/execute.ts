@@ -272,11 +272,19 @@ export async function executeActionBatchOperation(
       }
 
       // F03b: Execute-time re-check of whitelist, replied threads & critical protections!
-      // Only a direct 1-message human action (from Reader or Shuffle) may bypass AI-bulk protection guards.
+      // Only a direct 1-message human action (Reader/Shuffle) or a user-curated Manual Trash batch
+      // (created_by='user', every item explicitly placed via category='manual_trash') may bypass
+      // AI-bulk protection guards; agent-staged batches NEVER bypass protection.
       const allowDirectHumanSingle =
         opts?.bypassAiProtection === true &&
         batch.created_by === "user" &&
         activeItems.length === 1;
+      const allowUserManualTrash =
+        opts?.bypassAiProtection === true &&
+        batch.created_by === "user" &&
+        batch.action_type === "trash" &&
+        activeItems.every((it) => it.category === "manual_trash");
+      const bypassAiGuards = allowDirectHumanSingle || allowUserManualTrash;
       const allowedItems: ActionBatchItemView[] = [];
       const newlyProtectedResults: Array<{
         folder: string;
@@ -286,7 +294,7 @@ export async function executeActionBatchOperation(
       }> = [];
 
       for (const it of activeItems) {
-        if (allowDirectHumanSingle) {
+        if (bypassAiGuards) {
           allowedItems.push(it);
           continue;
         }

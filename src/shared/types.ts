@@ -91,6 +91,8 @@ export interface MessageRecord {
   size_bytes: number;
   flags: string[];
   has_list_unsubscribe: boolean;
+  has_attachments?: boolean;
+  attachment_names?: string[];
   triage_status: TriageStatus;
   decision_score: number | null;
   decision_tier: DecisionTier | null;
@@ -168,6 +170,8 @@ export interface ActionBatchItemView extends ActionBatchItemRecord {
   sender_domain: string;
   sent_at: string;
   size_bytes: number;
+  has_attachments?: boolean;
+  attachment_names?: string[];
   thread_key: string;
   has_user_reply: boolean;
   thread_message_count: number;

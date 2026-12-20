@@ -111,6 +111,7 @@ export const MCP_TOOL_INPUT_SHAPES = {
     sender_domain: z.string().optional(),
     subject_contains: z.string().optional(),
     status_filter: TriageStatusEnum.optional(),
+    has_attachments: z.boolean().optional(),
     limit: z.number().int().min(1).max(500).default(200),
     offset: z.number().int().min(0).default(0),
   },

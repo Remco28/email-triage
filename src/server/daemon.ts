@@ -1061,6 +1061,46 @@ export async function startDaemon(opts?: DaemonOptions): Promise<RunningDaemon> 
           return jsonResponse({ ok: true, batch });
         }
 
+        const batchManualTrashMatch = path.match(
+          /^\/api\/batches\/([^/]+)\/items\/manual-trash$/
+        );
+        if (req.method === "POST" && batchManualTrashMatch) {
+          const sourceBatchId = decodeURIComponent(batchManualTrashMatch[1]!);
+          const body = (await req.json()) as {
+            folder?: string;
+            uid?: number;
+            uidvalidity?: number;
+          };
+          const uid = Number(body.uid);
+          const expectedUv = Number(body.uidvalidity);
+          if (!Number.isInteger(uid) || uid <= 0) {
+            return errorResponse("Positive integer uid is required.", 400);
+          }
+          if (!Number.isInteger(expectedUv) || expectedUv <= 0) {
+            return errorResponse(
+              "Positive integer uidvalidity matching the displayed message is required.",
+              400
+            );
+          }
+          const srcDetail = repo.getActionBatchDetail(sourceBatchId, {
+            includeBodies: false,
+          });
+          if (!srcDetail) return errorResponse("Batch not found.", 404);
+          if (deletingAccounts.has(srcDetail.account_id)) {
+            return errorResponse("Account is currently being removed.", 409);
+          }
+          const res = repo.divertItemToManualTrash({
+            account_id: srcDetail.account_id,
+            source_batch_id: sourceBatchId,
+            folder: body.folder ?? "INBOX",
+            uid,
+            expected_uidvalidity: expectedUv,
+          });
+          broadcast("batch_updated", { batch_id: sourceBatchId });
+          broadcast("batch_updated", { batch_id: res.manual_trash_batch.id });
+          return jsonResponse({ ok: true, ...res });
+        }
+
         const batchRestoreAllMatch = path.match(
           /^\/api\/batches\/([^/]+)\/items\/restore-all$/
         );
@@ -1109,8 +1149,14 @@ export async function startDaemon(opts?: DaemonOptions): Promise<RunningDaemon> 
           }
           // Disable request idle timeout for large chunked IMAP executions (B5)
           server.timeout(req, 0);
+          const isUserManualTrash = Boolean(
+            detail &&
+              detail.created_by === "user" &&
+              detail.action_type === "trash"
+          );
           const result = await imap.executeActionBatch(batchId, {
             expectedRevision,
+            bypassAiProtection: isUserManualTrash,
             onProgress: (progress) => {
               broadcast("batch_progress", progress);
             },

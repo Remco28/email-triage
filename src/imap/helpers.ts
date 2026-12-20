@@ -86,6 +86,106 @@ export function extractDomain(email: string): string {
   return at >= 0 ? email.slice(at + 1).toLowerCase() : "";
 }
 
+interface ImapBodyStructureNode {
+  type?: string;
+  disposition?: string;
+  dispositionParameters?: Record<string, string>;
+  parameters?: Record<string, string>;
+  id?: string;
+  childNodes?: ImapBodyStructureNode[];
+}
+
+/**
+ * Extracts real (non-inline) attachment filenames from an IMAP BODYSTRUCTURE tree
+ * without downloading any attachment bytes. Ignores text/plain, text/html, and inline
+ * cid: images unless explicitly marked disposition=attachment.
+ */
+export function extractAttachmentNamesFromBodyStructure(
+  root: unknown
+): string[] {
+  const names: string[] = [];
+  const seen = new Set<string>();
+
+  const pushName = (raw: string) => {
+    const cleaned = raw.trim().replace(/[\r\n]+/g, " ");
+    if (!cleaned) return;
+    const key = cleaned.toLowerCase();
+    if (seen.has(key) || names.length >= 20) return;
+    seen.add(key);
+    names.push(cleaned);
+  };
+
+  const walk = (node: ImapBodyStructureNode | undefined) => {
+    if (!node || typeof node !== "object") return;
+    if (Array.isArray(node.childNodes) && node.childNodes.length > 0) {
+      for (const child of node.childNodes) walk(child);
+      return;
+    }
+
+    const mime = String(node.type ?? "").toLowerCase();
+    const disp = String(node.disposition ?? "").toLowerCase();
+    const filename =
+      node.dispositionParameters?.["filename"] ??
+      node.dispositionParameters?.["filename*"] ??
+      node.parameters?.["name"] ??
+      node.parameters?.["name*"] ??
+      "";
+    const hasCid = Boolean(node.id && String(node.id).trim().length > 0);
+
+    // Explicit attachment disposition always counts
+    if (disp === "attachment") {
+      if (filename) {
+        pushName(filename);
+      } else {
+        const sub = mime.split("/")[1] || "file";
+        pushName(`attachment.${sub.replace(/[^a-z0-9]/gi, "").slice(0, 8) || "bin"}`);
+      }
+      return;
+    }
+
+    // Skip plain/html email bodies and signature containers
+    if (
+      !mime ||
+      mime === "text/plain" ||
+      mime === "text/html" ||
+      mime.startsWith("multipart/") ||
+      mime === "application/pgp-signature" ||
+      mime === "application/pkcs7-signature"
+    ) {
+      return;
+    }
+
+    // Inline cid: images (newsletter logos, signatures) are NOT user attachments
+    if (mime.startsWith("image/") && (disp === "inline" || hasCid)) {
+      return;
+    }
+
+    // Named non-body files or binary application/audio/video parts count as real attachments
+    if (filename) {
+      pushName(filename);
+    } else if (
+      mime === "application/pdf" ||
+      mime === "text/calendar" ||
+      mime.startsWith("application/vnd.") ||
+      mime.startsWith("application/msword") ||
+      mime.startsWith("application/zip") ||
+      mime.startsWith("audio/") ||
+      mime.startsWith("video/")
+    ) {
+      const ext =
+        mime === "application/pdf"
+          ? "pdf"
+          : mime === "text/calendar"
+            ? "ics"
+            : mime.split("/")[1]?.replace(/[^a-z0-9]/gi, "").slice(0, 8) || "bin";
+      pushName(`attachment.${ext}`);
+    }
+  };
+
+  walk(root as ImapBodyStructureNode | undefined);
+  return names;
+}
+
 export function extractEmailFromHeader(raw: string | undefined): string | null {
   if (!raw) return null;
   const angle = raw.match(/<([^>\s]+@[^>\s]+)>/);

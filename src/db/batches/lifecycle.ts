@@ -353,8 +353,34 @@ export function toggleBatchItemExcludedInDb(
   }
 
   if (!excluded) {
+    // Prevent restoring an item that is actively queued in another pending batch (e.g. Manual Trash)
+    const activeElsewhere = repo.db
+      .query(
+        `SELECT b.title FROM action_batch_items bi
+         JOIN action_batches b ON b.id = bi.batch_id
+         WHERE bi.account_id = ?
+           AND bi.folder = ?
+           AND bi.uid = ?
+           AND bi.uidvalidity = ?
+           AND bi.batch_id <> ?
+           AND b.status IN ('pending', 'executing')
+           AND bi.excluded = 0
+           AND bi.execution_state IN ('pending', 'in_flight')
+         LIMIT 1`
+      )
+      .get(batch.account_id, folder, uid, item.uidvalidity, batchId) as {
+      title: string;
+    } | null;
+    if (activeElsewhere) {
+      return {
+        ok: false,
+        conflict: true,
+        error: `This message is currently queued in "${activeElsewhere.title}". Exclude or dismiss it there first to restore it here.`,
+      };
+    }
+
     const msg = repo.getMessage(batch.account_id, folder, uid);
-    if (msg) {
+    if (msg && !(batch.created_by === "user" && item.category === "manual_trash")) {
       const isWl = repo.isSenderWhitelisted(
         batch.account_id,
         msg.sender_address
@@ -383,11 +409,11 @@ export function toggleBatchItemExcludedInDb(
   const tx = repo.db.transaction(() => {
     const res = repo.db
       .query(
-        `UPDATE action_batch_items SET excluded = ?
+        `UPDATE action_batch_items SET excluded = ?, last_error = CASE WHEN ? = 0 THEN NULL ELSE last_error END
          WHERE batch_id = ? AND folder = ? AND uid = ? AND execution_state = 'pending'
            AND batch_id IN (SELECT id FROM action_batches WHERE status = 'pending')`
       )
-      .run(excluded ? 1 : 0, batchId, folder, uid);
+      .run(excluded ? 1 : 0, excluded ? 1 : 0, batchId, folder, uid);
 
     if (res.changes > 0) {
       repo.db
@@ -455,9 +481,22 @@ export function restoreAllExcludedInBatchInDb(
   }
 
   const updItem = repo.db.query(
-    `UPDATE action_batch_items SET excluded = 0
+    `UPDATE action_batch_items SET excluded = 0, last_error = NULL
      WHERE batch_id = ? AND folder = ? AND uid = ? AND execution_state = 'pending'
        AND batch_id IN (SELECT id FROM action_batches WHERE status = 'pending')`
+  );
+  const checkActiveElsewhere = repo.db.query(
+    `SELECT 1 AS found FROM action_batch_items bi
+     JOIN action_batches b ON b.id = bi.batch_id
+     WHERE bi.account_id = ?
+       AND bi.folder = ?
+       AND bi.uid = ?
+       AND bi.uidvalidity = ?
+       AND bi.batch_id <> ?
+       AND b.status IN ('pending', 'executing')
+       AND bi.excluded = 0
+       AND bi.execution_state IN ('pending', 'in_flight')
+     LIMIT 1`
   );
   const updMsg = repo.db.query(
     `UPDATE messages SET triage_status = 'staged', updated_at = ?
@@ -469,8 +508,20 @@ export function restoreAllExcludedInBatchInDb(
   const ts = nowIso();
   const tx = repo.db.transaction(() => {
     for (const item of excludedItems) {
+      if (
+        checkActiveElsewhere.get(
+          batch.account_id,
+          item.folder,
+          item.uid,
+          item.uidvalidity,
+          batchId
+        )
+      ) {
+        blocked++;
+        continue;
+      }
       const msg = repo.getMessage(batch.account_id, item.folder, item.uid);
-      if (msg) {
+      if (msg && !(batch.created_by === "user" && item.category === "manual_trash")) {
         const isWl = repo.isSenderWhitelisted(
           batch.account_id,
           msg.sender_address

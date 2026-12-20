@@ -68,6 +68,8 @@ export function mapMessageRow(r: Record<string, unknown>): MessageRecord {
     size_bytes: Number(r["size_bytes"]),
     flags: safeParseArray(String(r["flags_json"] ?? "[]")),
     has_list_unsubscribe: Boolean(r["has_list_unsubscribe"]),
+    has_attachments: Boolean(r["has_attachments"]),
+    attachment_names: safeParseArray(String(r["attachment_names_json"] ?? "[]")),
     triage_status: String(r["triage_status"]) as TriageStatus,
     decision_score:
       r["decision_score"] !== null && r["decision_score"] !== undefined

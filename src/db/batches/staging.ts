@@ -734,3 +734,254 @@ export function createDirectSingleActionBatchInDb(
 
   return repo.getActionBatchDetail(batchId)!;
 }
+
+/**
+ * Diverts a single pending item from a non-Trash staged batch (Archive, Label, Label & Archive,
+ * Relabel) into a reusable per-account pending "Manual Trash" batch (`created_by = 'user'`).
+ * Marks the item excluded in the source batch with `last_error = 'Moved to Manual Trash'`
+ * while keeping `triage_status = 'staged'` and enforcing UIDVALIDITY identity binding.
+ */
+export function divertItemToManualTrashInDb(
+  repo: BatchStagingRepoDeps,
+  input: {
+    account_id: string;
+    source_batch_id: string;
+    folder: string;
+    uid: number;
+    expected_uidvalidity: number;
+  }
+): {
+  source_batch: ActionBatchDetail;
+  manual_trash_batch: ActionBatchDetail;
+  already_in_manual_trash: boolean;
+} {
+  const account = repo.getAccount(input.account_id);
+  if (!account) {
+    throw new Error(`Account not found: ${input.account_id}`);
+  }
+  if (!account.trash_folder) {
+    throw new Error(
+      `Cannot move to Manual Trash for "${account.label}": no Trash folder was discovered on this IMAP server.`
+    );
+  }
+  if (
+    !Number.isInteger(input.expected_uidvalidity) ||
+    input.expected_uidvalidity <= 0
+  ) {
+    throw new ConflictError(
+      "Missing or invalid folder generation (UIDVALIDITY). Reload before moving to Manual Trash."
+    );
+  }
+
+  const sourceBatch = repo.getActionBatchDetail(input.source_batch_id, {
+    includeBodies: false,
+  });
+  if (!sourceBatch || sourceBatch.account_id !== input.account_id) {
+    throw new Error("Source batch not found.");
+  }
+  if (sourceBatch.status !== "pending") {
+    throw new ConflictError(
+      `Cannot divert items while source batch status is '${sourceBatch.status}'.`
+    );
+  }
+  if (
+    sourceBatch.action_type === "trash" ||
+    sourceBatch.action_type === "rename_label"
+  ) {
+    throw new ConflictError(
+      "Only non-Trash message batches can divert items to Manual Trash."
+    );
+  }
+
+  const folder = input.folder.trim() || "INBOX";
+  const srcItem = sourceBatch.items.find(
+    (it) => it.folder === folder && it.uid === input.uid
+  );
+  if (!srcItem || srcItem.execution_state !== "pending") {
+    throw new ConflictError("Item is not pending in the source batch.");
+  }
+  if (srcItem.uidvalidity !== input.expected_uidvalidity) {
+    throw new ConflictError(
+      `Source item UIDVALIDITY mismatch (expected ${input.expected_uidvalidity}, batch has ${srcItem.uidvalidity}). Reload before acting.`
+    );
+  }
+
+  const folderRow = repo.db
+    .query(
+      "SELECT uidvalidity FROM folder_state WHERE account_id = ? AND folder = ?"
+    )
+    .get(input.account_id, folder) as { uidvalidity: number } | null;
+  if (folderRow && folderRow.uidvalidity !== input.expected_uidvalidity) {
+    throw new ConflictError(
+      `Folder "${folder}" generation (UIDVALIDITY) changed since this view loaded. Reload before moving to Manual Trash.`
+    );
+  }
+
+  const msg = repo.getMessage(input.account_id, folder, input.uid);
+  if (!msg) {
+    throw new ConflictError(
+      `Message UID ${input.uid} in "${folder}" is no longer in local cache.`
+    );
+  }
+  if (msg.uidvalidity !== input.expected_uidvalidity) {
+    throw new ConflictError(
+      `Message UID ${input.uid} in "${folder}" belongs to a newer folder generation (UIDVALIDITY ${msg.uidvalidity}). Reload before acting.`
+    );
+  }
+
+  // Build informative warning note if the message has replies, attachments, or AI protection triggers
+  const notes: string[] = [];
+  const replyInfo = repo
+    .getThreadReplyMap(input.account_id, [msg.thread_key])
+    .get(msg.thread_key);
+  if (replyInfo?.hasUserReply) {
+    notes.push("Replied thread");
+  }
+  if (msg.has_attachments && (msg.attachment_names?.length ?? 0) > 0) {
+    notes.push(
+      `${msg.attachment_names!.length} attachment${msg.attachment_names!.length === 1 ? "" : "s"}: ${msg.attachment_names!.slice(0, 3).join(", ")}`
+    );
+  }
+  const isWl = repo.isSenderWhitelisted(input.account_id, msg.sender_address);
+  const cachedBody = repo.getEphemeralBody(
+    input.account_id,
+    folder,
+    msg.uid,
+    msg.uidvalidity
+  );
+  const prot = collectProtectionReasons({
+    msg,
+    thread: replyInfo
+      ? {
+          has_user_reply: replyInfo.hasUserReply,
+          has_multi_human_exchange: replyInfo.hasMultiHumanExchange,
+        }
+      : null,
+    snippet: cachedBody?.plain_snippet ?? null,
+    isWhitelisted: isWl,
+    actionType: "trash",
+  });
+  for (const p of prot) {
+    if (!notes.some((n) => p.toLowerCase().includes(n.toLowerCase()))) {
+      notes.push(p);
+    }
+  }
+  const reasonText =
+    notes.length > 0
+      ? `Moved to Manual Trash from "${sourceBatch.title}" [Review note: ${notes.slice(0, 3).join("; ")}]`
+      : `Moved to Manual Trash from "${sourceBatch.title}".`;
+
+  const ts = nowIso();
+  let manualBatchId = "";
+  let alreadyInManualTrash = false;
+
+  const tx = repo.db.transaction(() => {
+    const existingBatch = repo.db
+      .query(
+        `SELECT id FROM action_batches
+         WHERE account_id = ?
+           AND action_type = 'trash'
+           AND created_by = 'user'
+           AND title = 'Manual Trash'
+           AND status = 'pending'
+         ORDER BY created_at DESC
+         LIMIT 1`
+      )
+      .get(input.account_id) as { id: string } | null;
+
+    if (existingBatch) {
+      manualBatchId = existingBatch.id;
+    } else {
+      manualBatchId = randomUUID();
+      repo.db
+        .query(
+          `INSERT INTO action_batches (
+            id, account_id, title, action_type, source_label, target_label, allow_expired_auth_cleanup,
+            summary_reason, status, created_by, created_at
+          ) VALUES (?, ?, 'Manual Trash', 'trash', NULL, NULL, 0, ?, 'pending', 'user', ?)`
+        )
+        .run(
+          manualBatchId,
+          input.account_id,
+          "Emails you manually moved to Trash while reviewing other batches (reversible via Undo).",
+          ts
+        );
+    }
+
+    const existingItem = repo.db
+      .query(
+        `SELECT excluded, execution_state FROM action_batch_items
+         WHERE batch_id = ? AND folder = ? AND uid = ?`
+      )
+      .get(manualBatchId, folder, msg.uid) as {
+      excluded: number;
+      execution_state: string;
+    } | null;
+
+    if (existingItem) {
+      alreadyInManualTrash =
+        existingItem.excluded === 0 && existingItem.execution_state === "pending";
+      repo.db
+        .query(
+          `UPDATE action_batch_items
+           SET excluded = 0, execution_state = 'pending', uidvalidity = ?, category = 'manual_trash', reason = ?, last_error = NULL
+           WHERE batch_id = ? AND folder = ? AND uid = ?`
+        )
+        .run(msg.uidvalidity, reasonText, manualBatchId, folder, msg.uid);
+    } else {
+      const cntRow = repo.db
+        .query("SELECT COUNT(*) AS cnt FROM action_batch_items WHERE batch_id = ?")
+        .get(manualBatchId) as { cnt: number };
+      if (cntRow.cnt >= MAX_BATCH_STAGE_ITEMS) {
+        throw new ConflictError(
+          `Manual Trash batch reached the ${MAX_BATCH_STAGE_ITEMS}-message limit. Approve or dismiss it first.`
+        );
+      }
+      repo.db
+        .query(
+          `INSERT INTO action_batch_items (
+            batch_id, account_id, folder, uid, uidvalidity, confidence, tier, category, reason,
+            excluded, execution_state, original_folder, message_id, gm_msgid
+          ) VALUES (?, ?, ?, ?, ?, 1.0, 'rule', 'manual_trash', ?, 0, 'pending', ?, ?, ?)`
+        )
+        .run(
+          manualBatchId,
+          input.account_id,
+          folder,
+          msg.uid,
+          msg.uidvalidity,
+          reasonText,
+          folder,
+          msg.message_id,
+          msg.gm_msgid
+        );
+    }
+
+    // Mark excluded in source batch with clear diversion tag, and keep message status = 'staged'
+    repo.db
+      .query(
+        `UPDATE action_batch_items
+         SET excluded = 1, last_error = 'Moved to Manual Trash'
+         WHERE batch_id = ? AND folder = ? AND uid = ? AND execution_state = 'pending'`
+      )
+      .run(input.source_batch_id, folder, msg.uid);
+
+    repo.db
+      .query(
+        `UPDATE messages SET triage_status = 'staged', staged_at = COALESCE(staged_at, ?), updated_at = ?
+         WHERE account_id = ? AND folder = ? AND uid = ? AND uidvalidity = ?`
+      )
+      .run(ts, ts, input.account_id, folder, msg.uid, msg.uidvalidity);
+  });
+  tx();
+
+  return {
+    source_batch: repo.getActionBatchDetail(input.source_batch_id, {
+      includeBodies: false,
+    })!,
+    manual_trash_batch: repo.getActionBatchDetail(manualBatchId, {
+      includeBodies: false,
+    })!,
+    already_in_manual_trash: alreadyInManualTrash,
+  };
+}

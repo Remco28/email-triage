@@ -732,4 +732,299 @@ describe("End-to-End Reader, Shuffle & Searchable Label APIs", () => {
     expect(appSrc).toContain("uidvalidity: target.uidvalidity");
     expect(appSrc).toContain("uidvalidity: input.uidvalidity");
   });
+
+  test("BODYSTRUCTURE attachment visibility and Manual Trash diversion + execution + Undo", async () => {
+    const tmp2 = mkdtempSync(join(tmpdir(), "email-triage-mt-att-"));
+    const imap2 = new MockImapServer("frank@gmail.com", "app-pw-5678");
+    imap2.addEmail("INBOX", {
+      gmThrid: "att-1",
+      flags: [],
+      from: "cpa@firm.example",
+      to: ["frank@gmail.com"],
+      subject: "Order #44102 — Tax Filing PDF Attached",
+      date: "Fri, 15 Mar 2024 14:00:00 +0000",
+      messageId: "<att-1@firm.example>",
+      textBody: "See attached tax return.",
+      htmlBody: '<p>See attached <img src="cid:logo@firm.example"></p>',
+      attachments: [
+        {
+          filename: "tax-2024.pdf",
+          contentType: "application/pdf",
+          disposition: "attachment",
+          size: 82_000,
+        },
+        {
+          filename: "logo.png",
+          contentType: "image/png",
+          disposition: "inline",
+          cid: "logo@firm.example",
+          size: 4096,
+        },
+      ],
+    });
+    imap2.addEmail("INBOX", {
+      gmThrid: "att-2",
+      flags: [],
+      from: "updates@club.example",
+      to: ["frank@gmail.com"],
+      subject: "Monthly Club Newsletter",
+      date: "Sat, 16 Mar 2024 14:00:00 +0000",
+      messageId: "<att-2@club.example>",
+      textBody: "Plain club update.",
+    });
+
+    await imap2.start();
+    const d2 = await startDaemon({
+      port: 0,
+      dataDir: join(tmp2, "data"),
+      secrets: new MemorySecretStore(),
+      rejectUnauthorizedTls: false,
+      allowInsecureLocalImapTest: true,
+      unlockThrottleMs: 10,
+    });
+
+    try {
+      const unlockRes = await fetch(`${d2.url}/api/auth/unlock`, {
+        method: "POST",
+        headers: { "content-type": "application/json", origin: d2.url },
+        body: JSON.stringify({ code: d2.uiUnlockCode }),
+      });
+      const { session_token: hTok } = (await unlockRes.json()) as {
+        session_token: string;
+      };
+      const hHeaders = {
+        "content-type": "application/json",
+        authorization: `Bearer ${hTok}`,
+        origin: d2.url,
+      };
+      const mHeaders = {
+        "content-type": "application/json",
+        authorization: `Bearer ${d2.mcpToken}`,
+      };
+
+      const acctRes = await fetch(`${d2.url}/api/accounts`, {
+        method: "POST",
+        headers: hHeaders,
+        body: JSON.stringify({
+          label: "Frank Gmail",
+          username: "frank@gmail.com",
+          password: "app-pw-5678",
+          imap_host: "127.0.0.1",
+          imap_port: imap2.port,
+          use_tls: false,
+          verify: true,
+        }),
+      });
+      const { account } = (await acctRes.json()) as { account: { id: string } };
+      const aid = account.id;
+
+      for (const folder of ["[Gmail]/Sent Mail", "INBOX"]) {
+        const sr = await fetch(`${d2.url}/api/mcp/call`, {
+          method: "POST",
+          headers: mHeaders,
+          body: JSON.stringify({
+            tool: "sync_headers_batch",
+            arguments: { account_id: aid, folder, batch_size: 50 },
+          }),
+        });
+        expect(sr.status).toBe(200);
+      }
+
+      // 1. BODYSTRUCTURE extracted real PDF attachment while ignoring inline cid: logo
+      const attListRes = await fetch(`${d2.url}/api/mcp/call`, {
+        method: "POST",
+        headers: mHeaders,
+        body: JSON.stringify({
+          tool: "list_cached_messages",
+          arguments: { account_id: aid, folder: "INBOX", has_attachments: true },
+        }),
+      });
+      expect(attListRes.status).toBe(200);
+      const attListJson = (await attListRes.json()) as {
+        result: {
+          total_count: number;
+          messages: Array<{
+            uid: number;
+            has_attachments: boolean;
+            attachment_names: string[];
+          }>;
+        };
+      };
+      expect(attListJson.result.total_count).toBe(1);
+      expect(attListJson.result.messages[0]!.uid).toBe(1);
+      expect(attListJson.result.messages[0]!.has_attachments).toBe(true);
+      expect(attListJson.result.messages[0]!.attachment_names).toEqual([
+        "tax-2024.pdf",
+      ]);
+
+      // 2. Stage an Archive batch with both emails -> detail exposes attachment metadata
+      const stageArchive = await fetch(`${d2.url}/api/mcp/call`, {
+        method: "POST",
+        headers: mHeaders,
+        body: JSON.stringify({
+          tool: "stage_action_batch",
+          arguments: {
+            account_id: aid,
+            title: "Archive old mail",
+            action_type: "archive",
+            summary_reason: "Archive older messages",
+            items: [
+              { uid: 1, folder: "INBOX", reason: "Older email", tier: "tier2_agent", confidence: 0.9 },
+              { uid: 2, folder: "INBOX", reason: "Older newsletter", tier: "tier2_agent", confidence: 0.9 },
+            ],
+          },
+        }),
+      });
+      expect(stageArchive.status).toBe(200);
+      const archiveBatchId = (
+        (await stageArchive.json()) as { result: { batch_id: string } }
+      ).result.batch_id;
+
+      const detRes = await fetch(`${d2.url}/api/batches/${archiveBatchId}`, {
+        headers: hHeaders,
+      });
+      const detJson = (await detRes.json()) as {
+        batch: {
+          items: Array<{
+            uid: number;
+            uidvalidity: number;
+            has_attachments?: boolean;
+            attachment_names?: string[];
+          }>;
+        };
+      };
+      const item1 = detJson.batch.items.find((i) => i.uid === 1)!;
+      expect(item1.has_attachments).toBe(true);
+      expect(item1.attachment_names).toEqual(["tax-2024.pdf"]);
+
+      // 3. MCP token cannot call manual-trash (403); missing/stale uidvalidity rejected (400/409)
+      const mcpDivert = await fetch(
+        `${d2.url}/api/batches/${archiveBatchId}/items/manual-trash`,
+        {
+          method: "POST",
+          headers: mHeaders,
+          body: JSON.stringify({
+            folder: "INBOX",
+            uid: 1,
+            uidvalidity: item1.uidvalidity,
+          }),
+        }
+      );
+      expect(mcpDivert.status).toBe(403);
+
+      const staleDivert = await fetch(
+        `${d2.url}/api/batches/${archiveBatchId}/items/manual-trash`,
+        {
+          method: "POST",
+          headers: hHeaders,
+          body: JSON.stringify({
+            folder: "INBOX",
+            uid: 1,
+            uidvalidity: item1.uidvalidity + 99,
+          }),
+        }
+      );
+      expect(staleDivert.status).toBe(409);
+
+      // 4. Divert UID 1 (an Order # email with attachment!) and UID 2 to reusable Manual Trash batch
+      const d1Res = await fetch(
+        `${d2.url}/api/batches/${archiveBatchId}/items/manual-trash`,
+        {
+          method: "POST",
+          headers: hHeaders,
+          body: JSON.stringify({
+            folder: "INBOX",
+            uid: 1,
+            uidvalidity: item1.uidvalidity,
+          }),
+        }
+      );
+      expect(d1Res.status).toBe(200);
+      const d1Json = (await d1Res.json()) as {
+        source_batch: { active_count: number; excluded_count: number };
+        manual_trash_batch: {
+          id: string;
+          title: string;
+          active_count: number;
+          approval_revision: string;
+          items: Array<{ uid: number; reason: string }>;
+        };
+      };
+      expect(d1Json.source_batch.active_count).toBe(1);
+      expect(d1Json.source_batch.excluded_count).toBe(1);
+      expect(d1Json.manual_trash_batch.title).toBe("Manual Trash");
+      expect(d1Json.manual_trash_batch.active_count).toBe(1);
+      expect(d1Json.manual_trash_batch.items[0]!.reason).toContain("tax-2024.pdf");
+
+      // Restoring UID 1 in the Archive batch is blocked while it is queued in Manual Trash!
+      const restoreConflict = await fetch(
+        `${d2.url}/api/batches/${archiveBatchId}/items/exclude`,
+        {
+          method: "POST",
+          headers: hHeaders,
+          body: JSON.stringify({ folder: "INBOX", uid: 1, excluded: false }),
+        }
+      );
+      expect(restoreConflict.status).toBe(409);
+
+      // Diverting UID 2 appends to the SAME Manual Trash batch
+      const d2Res = await fetch(
+        `${d2.url}/api/batches/${archiveBatchId}/items/manual-trash`,
+        {
+          method: "POST",
+          headers: hHeaders,
+          body: JSON.stringify({
+            folder: "INBOX",
+            uid: 2,
+            uidvalidity: item1.uidvalidity,
+          }),
+        }
+      );
+      expect(d2Res.status).toBe(200);
+      const d2Json = (await d2Res.json()) as {
+        manual_trash_batch: {
+          id: string;
+          active_count: number;
+          approval_revision: string;
+        };
+      };
+      expect(d2Json.manual_trash_batch.id).toBe(d1Json.manual_trash_batch.id);
+      expect(d2Json.manual_trash_batch.active_count).toBe(2);
+
+      // 5. Approve Manual Trash -> executes BOTH (including Order #44102 email!) + supports full Undo
+      const execMt = await fetch(
+        `${d2.url}/api/batches/${d2Json.manual_trash_batch.id}/execute`,
+        {
+          method: "POST",
+          headers: hHeaders,
+          body: JSON.stringify({
+            expected_revision: d2Json.manual_trash_batch.approval_revision,
+          }),
+        }
+      );
+      expect(execMt.status).toBe(200);
+      const execMtJson = (await execMt.json()) as {
+        result: { executed_count: number; skipped_count: number };
+      };
+      expect(execMtJson.result.executed_count).toBe(2);
+      expect(execMtJson.result.skipped_count).toBe(0);
+      expect(imap2.mailboxes.get("INBOX")!.messages.length).toBe(0);
+      expect(imap2.mailboxes.get("[Gmail]/Trash")!.messages.length).toBe(2);
+
+      const undoMt = await fetch(
+        `${d2.url}/api/batches/${d2Json.manual_trash_batch.id}/undo`,
+        { method: "POST", headers: hHeaders, body: "{}" }
+      );
+      expect(undoMt.status).toBe(200);
+      const undoMtJson = (await undoMt.json()) as {
+        result: { restored_count: number };
+      };
+      expect(undoMtJson.result.restored_count).toBe(2);
+      expect(imap2.mailboxes.get("INBOX")!.messages.length).toBe(2);
+    } finally {
+      await d2.stop();
+      await imap2.stop();
+      rmSync(tmp2, { recursive: true, force: true });
+    }
+  });
 });

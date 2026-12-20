@@ -21,6 +21,7 @@ import {
   BACKOFF_MS,
   ConflictError,
   buildSearchObject,
+  extractAttachmentNamesFromBodyStructure,
   extractDomain,
   extractEmailFromHeader,
   hasAnySearchCriteria,
@@ -781,6 +782,7 @@ export class ImapEngine implements ImapEngineInterface {
         flags: true,
         size: true,
         envelope: true,
+        bodyStructure: true,
         headers: [
           "from",
           "to",
@@ -847,6 +849,9 @@ export class ImapEngine implements ImapEngineInterface {
             ? new Date(env.date).toISOString()
             : new Date().toISOString();
           const hasListUnsub = hdrMap.has("list-unsubscribe");
+          const attachmentNames = extractAttachmentNamesFromBodyStructure(
+            msg.bodyStructure
+          );
           const hasSentLabel = gmLabels.some(
             (l) => l.toLowerCase() === "\\sent"
           );
@@ -878,6 +883,8 @@ export class ImapEngine implements ImapEngineInterface {
             size_bytes: Number(msg.size ?? 0),
             flags: msg.flags ? Array.from(msg.flags) : [],
             has_list_unsubscribe: hasListUnsub,
+            has_attachments: attachmentNames.length > 0,
+            attachment_names: attachmentNames,
             triage_status: "unprocessed",
             decision_score: null,
             decision_tier: null,
@@ -1633,6 +1640,15 @@ export class ImapEngine implements ImapEngineInterface {
                 }
 
                 fetchedBody = 1;
+                if (parts.attachments.length > 0) {
+                  this.repo.updateMessageAttachments(
+                    accountId,
+                    folder,
+                    uid,
+                    liveUidValidity,
+                    parts.attachments
+                  );
+                }
                 const reader = sanitizeEmailBodyForReader({
                   html: htmlStr,
                   text: textStr,
@@ -1701,6 +1717,15 @@ export class ImapEngine implements ImapEngineInterface {
           }
 
           const { reader, attachmentNames } = await extractFromParsed(rawBuf);
+          if (attachmentNames.length > 0) {
+            this.repo.updateMessageAttachments(
+              accountId,
+              folder,
+              uid,
+              liveUidValidity,
+              attachmentNames
+            );
+          }
           const updatedMetrics = this.repo.getTodayMetrics(accountId);
           return {
             account_id: accountId,

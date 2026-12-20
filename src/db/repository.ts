@@ -40,6 +40,7 @@ import {
 } from "./batches/lifecycle.ts";
 import {
   createDirectSingleActionBatchInDb,
+  divertItemToManualTrashInDb,
   renameCachedFolderStateInDb,
   stageActionBatchInDb,
   stageLabelRenameInDb,
@@ -451,10 +452,11 @@ export class TriageRepository {
         thread_key, message_id, in_reply_to, references_json, is_from_self,
         sender_address, sender_domain, to_addresses_json, cc_addresses_json,
         subject, sent_at, size_bytes, flags_json, has_list_unsubscribe,
+        has_attachments, attachment_names_json,
         triage_status, decision_score, decision_tier, decision_bucket, decision_reason,
         protected_reason, staged_at, updated_at
       ) VALUES (
-        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
       )
       ON CONFLICT(account_id, folder, uid) DO UPDATE SET
         uidvalidity = excluded.uidvalidity,
@@ -490,6 +492,16 @@ export class TriageRepository {
         size_bytes = excluded.size_bytes,
         flags_json = excluded.flags_json,
         has_list_unsubscribe = excluded.has_list_unsubscribe,
+        has_attachments = CASE
+          WHEN excluded.uidvalidity != messages.uidvalidity THEN excluded.has_attachments
+          WHEN excluded.has_attachments = 1 THEN 1
+          ELSE messages.has_attachments
+        END,
+        attachment_names_json = CASE
+          WHEN excluded.uidvalidity != messages.uidvalidity THEN excluded.attachment_names_json
+          WHEN excluded.attachment_names_json != '[]' THEN excluded.attachment_names_json
+          ELSE messages.attachment_names_json
+        END,
         triage_status = CASE
           WHEN excluded.uidvalidity != messages.uidvalidity THEN excluded.triage_status
           ELSE messages.triage_status
@@ -550,6 +562,8 @@ export class TriageRepository {
           m.size_bytes,
           JSON.stringify(m.flags ?? []),
           m.has_list_unsubscribe ? 1 : 0,
+          m.has_attachments || (m.attachment_names?.length ?? 0) > 0 ? 1 : 0,
+          JSON.stringify(m.attachment_names ?? []),
           m.triage_status,
           m.decision_score,
           m.decision_tier,
@@ -606,6 +620,7 @@ export class TriageRepository {
       sender_domain?: string;
       subject_contains?: string;
       status?: TriageStatus;
+      has_attachments?: boolean;
       limit?: number;
       offset?: number;
     }
@@ -632,6 +647,10 @@ export class TriageRepository {
       where.push("triage_status = ?");
       params.push(opts.status);
     }
+    if (opts?.has_attachments !== undefined) {
+      where.push("has_attachments = ?");
+      params.push(opts.has_attachments ? 1 : 0);
+    }
     const limit = Math.min(Math.max(opts?.limit ?? 200, 1), 2000);
     const offset = Math.max(opts?.offset ?? 0, 0);
     const rows = this.db
@@ -650,6 +669,7 @@ export class TriageRepository {
       sender_domain?: string;
       subject_contains?: string;
       status?: TriageStatus;
+      has_attachments?: boolean;
     }
   ): number {
     const where: string[] = ["account_id = ?"];
@@ -674,10 +694,39 @@ export class TriageRepository {
       where.push("triage_status = ?");
       params.push(opts.status);
     }
+    if (opts?.has_attachments !== undefined) {
+      where.push("has_attachments = ?");
+      params.push(opts.has_attachments ? 1 : 0);
+    }
     const row = this.db
       .query(`SELECT COUNT(*) AS cnt FROM messages WHERE ${where.join(" AND ")}`)
       .get(...params) as { cnt: number };
     return row.cnt;
+  }
+
+  updateMessageAttachments(
+    accountId: string,
+    folder: string,
+    uid: number,
+    uidvalidity: number,
+    attachmentNames: string[]
+  ): void {
+    const cleaned = attachmentNames.slice(0, 20);
+    this.db
+      .query(
+        `UPDATE messages
+         SET has_attachments = ?, attachment_names_json = ?, updated_at = ?
+         WHERE account_id = ? AND folder = ? AND uid = ? AND uidvalidity = ?`
+      )
+      .run(
+        cleaned.length > 0 ? 1 : 0,
+        JSON.stringify(cleaned),
+        nowIso(),
+        accountId,
+        folder,
+        uid,
+        uidvalidity
+      );
   }
 
   /**
@@ -1507,6 +1556,20 @@ export class TriageRepository {
     origin: "reader" | "shuffle";
   }): ActionBatchDetail {
     return createDirectSingleActionBatchInDb(this, input);
+  }
+
+  divertItemToManualTrash(input: {
+    account_id: string;
+    source_batch_id: string;
+    folder: string;
+    uid: number;
+    expected_uidvalidity: number;
+  }): {
+    source_batch: ActionBatchDetail;
+    manual_trash_batch: ActionBatchDetail;
+    already_in_manual_trash: boolean;
+  } {
+    return divertItemToManualTrashInDb(this, input);
   }
 
   markPendingBatchItemsActed(input: {
