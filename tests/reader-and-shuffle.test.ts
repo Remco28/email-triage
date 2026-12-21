@@ -731,6 +731,13 @@ describe("End-to-End Reader, Shuffle & Searchable Label APIs", () => {
     // Both /api/messages/reader and /api/messages/action send displayed uidvalidity
     expect(appSrc).toContain("uidvalidity: target.uidvalidity");
     expect(appSrc).toContain("uidvalidity: input.uidvalidity");
+    // Reader & Shuffle keyboard shortcuts run directly (work even with left rail collapsed)
+    expect(appSrc).toContain("void toggleReaderItemKeep(batch, cur);");
+    expect(appSrc).toContain("void trashOrDivertReaderItem(batch, cur);");
+    expect(appSrc).toContain('void executeShuffleAction("archive");');
+    expect(appSrc).toContain('void executeShuffleAction("trash");');
+    expect(appSrc).toContain("toggleShuffleLabelPopover();");
+    expect(appSrc).not.toContain('?.click();');
   });
 
   test("BODYSTRUCTURE attachment visibility and Manual Trash diversion + execution + Undo", async () => {

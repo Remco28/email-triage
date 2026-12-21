@@ -1852,13 +1852,156 @@ async function divertItemToManualTrash(
   return true;
 }
 
-function renderReaderView(batch: BatchDetail, acct: AccountInfo | null): string {
+function getSelectedReaderItem(batch: BatchDetail): BatchItem | null {
   const items = batch.items;
-  const selectedItem =
+  return (
     items.find((it) => itemSelectionKey(it) === state.selectedItemKey) ??
     items.find((it) => !it.excluded && it.execution_state === "pending") ??
     items[0] ??
-    null;
+    null
+  );
+}
+
+function advanceReaderSelection(batchId: string, prevIdx: number): void {
+  if (state.readerBatchId !== batchId) return;
+  const updated = state.batchDetails[batchId];
+  if (!updated || updated.items.length === 0) return;
+  const startIdx = Math.max(0, prevIdx);
+  const nextPending =
+    updated.items
+      .slice(startIdx + 1)
+      .find((it) => !it.excluded && it.execution_state === "pending") ??
+    updated.items.find(
+      (it) => !it.excluded && it.execution_state === "pending"
+    ) ??
+    updated.items[(startIdx + 1) % updated.items.length];
+  if (nextPending) {
+    state.selectedItemKey = itemSelectionKey(nextPending);
+    state.readerReadKeys[readerBodyKey(nextPending)] = true;
+    render({ scrollSelected: true });
+    void fetchReaderBodyForTarget(nextPending);
+  }
+}
+
+async function toggleReaderItemKeep(
+  batch: BatchDetail,
+  item: BatchItem,
+  targetExcluded?: boolean
+): Promise<void> {
+  if (
+    state.busySingleAction ||
+    item.execution_state !== "pending" ||
+    isDivertedToManualTrash(item)
+  ) {
+    return;
+  }
+  const excluded = targetExcluded ?? !item.excluded;
+  state.busySingleAction = true;
+  render();
+  const res = await api(
+    `/api/batches/${encodeURIComponent(batch.id)}/items/exclude`,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        folder: item.folder,
+        uid: item.uid,
+        excluded,
+      }),
+    }
+  );
+  state.busySingleAction = false;
+  if (!res.ok) {
+    showToast(res.error ?? "Could not update item exclusion.");
+  } else {
+    showToast(
+      excluded
+        ? "Excluded (kept in inbox) — will be skipped when you approve this batch."
+        : "Restored back into the batch."
+    );
+  }
+  await refreshAll({ forceActiveDetail: true });
+}
+
+async function trashOrDivertReaderItem(
+  batch: BatchDetail,
+  item: BatchItem
+): Promise<void> {
+  if (state.busySingleAction || item.execution_state !== "pending") return;
+  const curIdx = batch.items.findIndex(
+    (it) => it.folder === item.folder && it.uid === item.uid
+  );
+  if (canDivertToManualTrash(batch)) {
+    if (isDivertedToManualTrash(item)) return;
+    const ok = await divertItemToManualTrash(batch, item);
+    if (ok) {
+      advanceReaderSelection(batch.id, curIdx);
+    }
+    return;
+  }
+  const ok = await executeSingleMessageAction({
+    account_id: item.account_id,
+    folder: item.folder,
+    uid: item.uid,
+    uidvalidity: item.uidvalidity,
+    subject: item.subject,
+    action_type: "trash",
+    origin: "reader",
+    source_batch_id: batch.id,
+  });
+  if (ok) {
+    advanceReaderSelection(batch.id, curIdx);
+  }
+}
+
+async function executeShuffleAction(act: "archive" | "trash"): Promise<void> {
+  const msg = state.shuffleMessage;
+  const acct = getSelectedAccount();
+  if (!msg || !acct || state.busySingleAction) return;
+  if (act === "archive") {
+    const canArchive =
+      acct.provider_kind !== "gmail" || msg.folder.toLowerCase() === "inbox";
+    if (!canArchive) return;
+  }
+  const ok = await executeSingleMessageAction({
+    account_id: msg.account_id,
+    folder: msg.folder,
+    uid: msg.uid,
+    uidvalidity: msg.uidvalidity,
+    subject: msg.subject,
+    action_type: act,
+    origin: "shuffle",
+  });
+  if (ok) {
+    state.shuffleStats.revisited++;
+    if (act === "archive") state.shuffleStats.archived++;
+    else state.shuffleStats.trashed++;
+    void fetchNextShuffle();
+  }
+}
+
+function toggleShuffleLabelPopover(): void {
+  const acct = getSelectedAccount();
+  if (!acct || !state.shuffleMessage || state.busySingleAction) return;
+  const nextOpen = !state.labelPopoverOpen;
+  if (nextOpen && !state.readerDrawerOpen) {
+    state.readerDrawerOpen = true;
+  }
+  state.labelPopoverOpen = nextOpen;
+  state.labelQuery = "";
+  state.labelHighlightIdx = 0;
+  render();
+  if (state.labelPopoverOpen) {
+    void ensureFoldersLoaded(acct.id);
+    const inp = document.getElementById(
+      "labelSearchInput"
+    ) as HTMLInputElement | null;
+    inp?.focus();
+  }
+}
+
+function renderReaderView(batch: BatchDetail, acct: AccountInfo | null): string {
+  const items = batch.items;
+  const selectedItem = getSelectedReaderItem(batch);
 
   const curIdx = selectedItem
     ? items.findIndex((it) => itemSelectionKey(it) === itemSelectionKey(selectedItem))
@@ -3563,10 +3706,15 @@ document.addEventListener("click", async (ev) => {
     const dir = Number(readerStepBtn.dataset["readerStep"] || "1");
     const batch = state.readerBatchId ? state.batchDetails[state.readerBatchId] : null;
     if (batch && batch.items.length > 0) {
-      const curIdx = Math.max(
-        0,
-        batch.items.findIndex((it) => itemSelectionKey(it) === state.selectedItemKey)
-      );
+      const selected = getSelectedReaderItem(batch);
+      const curIdx = selected
+        ? Math.max(
+            0,
+            batch.items.findIndex(
+              (it) => itemSelectionKey(it) === itemSelectionKey(selected)
+            )
+          )
+        : 0;
       const nextIdx = (curIdx + dir + batch.items.length) % batch.items.length;
       const nextItem = batch.items[nextIdx]!;
       state.selectedItemKey = itemSelectionKey(nextItem);
@@ -3584,23 +3732,9 @@ document.addEventListener("click", async (ev) => {
     const uid = Number(readerKeepBtn.dataset["readerKeep"]);
     const folder = readerKeepBtn.dataset["folder"] || "INBOX";
     const excluded = readerKeepBtn.dataset["excluded"] === "1";
-    const res = await api(
-      `/api/batches/${encodeURIComponent(batch.id)}/items/exclude`,
-      {
-        method: "POST",
-        body: JSON.stringify({ folder, uid, excluded }),
-      }
-    );
-    if (!res.ok) {
-      showToast(res.error ?? "Could not update item exclusion.");
-    } else {
-      showToast(
-        excluded
-          ? "Excluded (kept in inbox) — will be skipped when you approve this batch."
-          : "Restored back into the batch."
-      );
-    }
-    await refreshAll({ forceActiveDetail: true });
+    const item = batch.items.find((it) => it.folder === folder && it.uid === uid);
+    if (!item) return;
+    await toggleReaderItemKeep(batch, item, excluded);
     return;
   }
 
@@ -3618,30 +3752,7 @@ document.addEventListener("click", async (ev) => {
       (it) => it.folder === folder && it.uid === uid
     );
     if (!item) return;
-
-    const curIdx = batch.items.findIndex(
-      (it) => it.folder === folder && it.uid === uid
-    );
-    const ok = await divertItemToManualTrash(batch, item);
-    if (ok && state.readerBatchId === batch.id) {
-      const updated = state.batchDetails[batch.id];
-      if (updated && updated.items.length > 0) {
-        const nextPending =
-          updated.items
-            .slice(curIdx + 1)
-            .find((it) => !it.excluded && it.execution_state === "pending") ??
-          updated.items.find(
-            (it) => !it.excluded && it.execution_state === "pending"
-          ) ??
-          updated.items[(curIdx + 1) % updated.items.length];
-        if (nextPending) {
-          state.selectedItemKey = itemSelectionKey(nextPending);
-          state.readerReadKeys[readerBodyKey(nextPending)] = true;
-          render({ scrollSelected: true });
-          void fetchReaderBodyForTarget(nextPending);
-        }
-      }
-    }
+    await trashOrDivertReaderItem(batch, item);
     return;
   }
 
@@ -3653,39 +3764,7 @@ document.addEventListener("click", async (ev) => {
     const folder = readerTrashBtn.dataset["folder"] || "INBOX";
     const item = batch.items.find((it) => it.folder === folder && it.uid === uid);
     if (!item) return;
-
-    const curIdx = batch.items.findIndex(
-      (it) => it.folder === folder && it.uid === uid
-    );
-    const ok = await executeSingleMessageAction({
-      account_id: item.account_id,
-      folder: item.folder,
-      uid: item.uid,
-      uidvalidity: item.uidvalidity,
-      subject: item.subject,
-      action_type: "trash",
-      origin: "reader",
-      source_batch_id: batch.id,
-    });
-    if (ok && state.readerBatchId === batch.id) {
-      const updated = state.batchDetails[batch.id];
-      if (updated && updated.items.length > 0) {
-        const nextPending =
-          updated.items
-            .slice(curIdx + 1)
-            .find((it) => !it.excluded && it.execution_state === "pending") ??
-          updated.items.find(
-            (it) => !it.excluded && it.execution_state === "pending"
-          ) ??
-          updated.items[(curIdx + 1) % updated.items.length];
-        if (nextPending) {
-          state.selectedItemKey = itemSelectionKey(nextPending);
-          state.readerReadKeys[readerBodyKey(nextPending)] = true;
-          render({ scrollSelected: true });
-          void fetchReaderBodyForTarget(nextPending);
-        }
-      }
-    }
+    await trashOrDivertReaderItem(batch, item);
     return;
   }
 
@@ -3771,40 +3850,14 @@ document.addEventListener("click", async (ev) => {
   const shuffleActionBtn = target.closest<HTMLElement>("[data-shuffle-action]");
   if (shuffleActionBtn && state.shuffleMessage) {
     const act = shuffleActionBtn.dataset["shuffleAction"] as "archive" | "trash";
-    const msg = state.shuffleMessage;
-    const ok = await executeSingleMessageAction({
-      account_id: msg.account_id,
-      folder: msg.folder,
-      uid: msg.uid,
-      uidvalidity: msg.uidvalidity,
-      subject: msg.subject,
-      action_type: act,
-      origin: "shuffle",
-    });
-    if (ok) {
-      state.shuffleStats.revisited++;
-      if (act === "archive") state.shuffleStats.archived++;
-      else state.shuffleStats.trashed++;
-      void fetchNextShuffle();
-    }
+    await executeShuffleAction(act);
     return;
   }
 
   // ---------- Searchable Label Popover Events ----------
   if (target.closest("[data-toggle-label-popover]")) {
     ev.stopPropagation();
-    const acct = getSelectedAccount();
-    state.labelPopoverOpen = !state.labelPopoverOpen;
-    state.labelQuery = "";
-    state.labelHighlightIdx = 0;
-    render();
-    if (state.labelPopoverOpen && acct) {
-      void ensureFoldersLoaded(acct.id);
-      const inp = document.getElementById(
-        "labelSearchInput"
-      ) as HTMLInputElement | null;
-      inp?.focus();
-    }
+    toggleShuffleLabelPopover();
     return;
   }
 
@@ -4570,11 +4623,15 @@ async function handleGlobalKeydown(
       return;
     }
     if (!batch || batch.items.length === 0) return;
-    const curIdx = Math.max(
-      0,
-      batch.items.findIndex((it) => itemSelectionKey(it) === state.selectedItemKey)
-    );
-    const cur = batch.items[curIdx];
+    const cur = getSelectedReaderItem(batch);
+    const curIdx = cur
+      ? Math.max(
+          0,
+          batch.items.findIndex(
+            (it) => itemSelectionKey(it) === itemSelectionKey(cur)
+          )
+        )
+      : 0;
     const isNextKey =
       ev.key === "j" ||
       ev.key === "J" ||
@@ -4605,13 +4662,12 @@ async function handleGlobalKeydown(
       (ev.key === "x" || ev.key === "X") &&
       !state.busySingleAction &&
       cur &&
-      cur.execution_state === "pending"
+      cur.execution_state === "pending" &&
+      !isDivertedToManualTrash(cur)
     ) {
       ev.preventDefault();
       if (fromEmailIframe) window.focus();
-      document
-        .querySelector<HTMLButtonElement>("[data-reader-keep]")
-        ?.click();
+      void toggleReaderItemKeep(batch, cur);
     } else if (
       (ev.key === "d" || ev.key === "D") &&
       !state.busySingleAction &&
@@ -4620,10 +4676,7 @@ async function handleGlobalKeydown(
     ) {
       ev.preventDefault();
       if (fromEmailIframe) window.focus();
-      const targetBtn =
-        document.querySelector<HTMLButtonElement>("[data-reader-divert-trash]") ??
-        document.querySelector<HTMLButtonElement>("[data-reader-trash-now]");
-      targetBtn?.click();
+      void trashOrDivertReaderItem(batch, cur);
     }
     return;
   }
@@ -4652,21 +4705,15 @@ async function handleGlobalKeydown(
     } else if (ev.key === "e" || ev.key === "E") {
       ev.preventDefault();
       if (fromEmailIframe) window.focus();
-      document
-        .querySelector<HTMLButtonElement>('[data-shuffle-action="archive"]')
-        ?.click();
+      void executeShuffleAction("archive");
     } else if (ev.key === "d" || ev.key === "D") {
       ev.preventDefault();
       if (fromEmailIframe) window.focus();
-      document
-        .querySelector<HTMLButtonElement>('[data-shuffle-action="trash"]')
-        ?.click();
+      void executeShuffleAction("trash");
     } else if (ev.key === "l" || ev.key === "L") {
       ev.preventDefault();
       if (fromEmailIframe) window.focus();
-      document
-        .querySelector<HTMLButtonElement>("[data-toggle-label-popover]")
-        ?.click();
+      toggleShuffleLabelPopover();
     }
     return;
   }
